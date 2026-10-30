@@ -1,0 +1,331 @@
+diff --git a/patches/README.md b/patches/README.md
+index 6cf6fe5..eedfe53 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,8 +1,8 @@
+ # Client patch groups
+ 
+-The active series contains 499 Client entries, five Protocol patches and two
++The active series contains 500 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+-bundles, followed by a small overlay reconciliation patch. Each file belongs to one functional bundle; the combined output
++bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+ documentation.
+ 
+@@ -20,6 +20,7 @@ The active source bundles cover these ranges:
+ | 2655 | 2655–2660 | Guild/alliance UI, event presence, social icons and test-project Protocol reference |
+ | 2661 | — | Preserve the final social-manager resource overlay |
+ | 2662 | — | Sync event participant contract documentation into the Client Protocol copy |
++| 2663 | 2663 | Highlight exact character mentions in Gateway chat with a configurable, persisted color |
+ 
+ Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
+ contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
+diff --git a/patches/series b/patches/series
+index 0f08b60..bf86b6d 100644
+--- a/patches/series
++++ b/patches/series
+@@ -505,3 +505,4 @@ protocol 2643-protocol-documentation-sync.patch
+ client 2655-social-ui-events-and-protocol-build.patch
+ protocol 2662-sync-event-participant-contract-docs.patch
+ client 2661-preserve-social-manager-overlay.patch
++client 2663-configurable-chat-mention-highlighting.patch
+diff --git a/src/LibreLancer.Tests/ChatSourceTests.cs b/src/LibreLancer.Tests/ChatSourceTests.cs
+index 5c840d4..041e4f3 100644
+--- a/src/LibreLancer.Tests/ChatSourceTests.cs
++++ b/src/LibreLancer.Tests/ChatSourceTests.cs
+@@ -126,4 +126,39 @@ public sealed class ChatSourceTests
+         Assert.Equal(0x56 / 255f, color.B);
+         Assert.Equal(0x78 / 255f, color.A);
+     }
++
++    [Fact]
++    public void GatewayChatHighlightsExactCaseInsensitiveCharacterMentions()
++    {
++        var source = new ChatSource();
++        source.AppendGatewayMessage("[WORLD] Beta: hi @pIlOtAlPhA, but not @PilotAlpha2", LibreLancer.Color4.White,
++            "test", ChatChannelKindV1.World, "PilotAlpha", new LibreLancer.Color4(1f, 0.8f, 0.2f, 1f));
++
++        var nodes = Assert.IsType<ChatSource.DisplayMessage>(Assert.Single(source.GetVisibleMessages()));
++        var text = Assert.IsType<LibreLancer.Graphics.Text.RichTextTextNode>(nodes.Nodes[0]);
++        var mention = Assert.IsType<LibreLancer.Graphics.Text.RichTextTextNode>(nodes.Nodes[1]);
++        var suffix = Assert.IsType<LibreLancer.Graphics.Text.RichTextTextNode>(nodes.Nodes[2]);
++        Assert.Equal("[WORLD] Beta: hi ", text.Contents);
++        Assert.Equal("@pIlOtAlPhA", mention.Contents);
++        Assert.True(mention.Bold);
++        Assert.True(mention.Underline);
++        Assert.True(mention.Background.Enabled);
++        Assert.Equal(", but not @PilotAlpha2", suffix.Contents);
++    }
++
++    [Fact]
++    public void MentionHighlightColorLoadsExportsAndRaisesPersistableChange()
++    {
++        var source = new ChatSource();
++        source.ConfigureMentionHighlightColor("12345678");
++        Assert.Equal("12345678", source.ExportMentionHighlightColor());
++        string? changed = null;
++        source.MentionHighlightColorChanged += value => changed = value;
++
++        Assert.False(source.SetMentionHighlightColor("#ffffff"));
++        Assert.True(source.SetMentionHighlightColor("A1B2C3D4"));
++
++        Assert.Equal("A1B2C3D4", changed);
++        Assert.Equal("A1B2C3D4", source.ExportMentionHighlightColor());
++    }
+ }
+diff --git a/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs b/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs
+index bef70a8..d0e4bac 100644
+--- a/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs
++++ b/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs
+@@ -17,11 +17,13 @@ public sealed class GameConfigChatPreferencesTests
+             var config = GameConfig.Create(loadFile: false, filePath: () => path);
+             config.ChatEnabledChannels = "World|Party";
+             config.ChatChannelColors = "World=102030FF|Party=AABBCCDD";
++            config.ChatMentionHighlightColor = "12345678";
+             config.Save();
+ 
+             var reloaded = GameConfig.Create(filePath: () => path);
+             Assert.Equal("World|Party", reloaded.ChatEnabledChannels);
+             Assert.Equal("World=102030FF|Party=AABBCCDD", reloaded.ChatChannelColors);
++            Assert.Equal("12345678", reloaded.ChatMentionHighlightColor);
+         }
+         finally
+         {
+diff --git a/src/LibreLancer/Client/CGameSession.cs b/src/LibreLancer/Client/CGameSession.cs
+index 8b4aa64..76a0388 100644
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -227,6 +227,7 @@ public partial class CGameSession : IClientPlayer
+         this.returnToMenu = returnToMenu ?? (() => Game.ChangeState(new LuaMenu(Game)));
+         Chats.ConfigureEnabledChannels(g.Config.ChatEnabledChannels);
+         Chats.ConfigureChannelColors(g.Config.ChatChannelColors);
++        Chats.ConfigureMentionHighlightColor(g.Config.ChatMentionHighlightColor);
+         Chats.ChannelFiltersChanged += value =>
+         {
+             g.Config.ChatEnabledChannels = value;
+@@ -237,6 +238,11 @@ public partial class CGameSession : IClientPlayer
+             g.Config.ChatChannelColors = value;
+             g.Config.Save();
+         };
++        Chats.MentionHighlightColorChanged += value =>
++        {
++            g.Config.ChatMentionHighlightColor = value;
++            g.Config.Save();
++        };
+         ResponseHandler = new NetResponseHandler();
+         RpcServer = new RemoteServerPlayer(connection, ResponseHandler);
+         SpaceRpc = new RemoteSpacePlayer(connection, ResponseHandler);
+@@ -639,8 +645,9 @@ public partial class CGameSession : IClientPlayer
+                 lastWhisperCharacterId = message.SenderCharacterId;
+                 lastWhisperCharacterName = message.SenderName;
+             }
+-            Chats.Append(null,
+-                BinaryChatMessage.PlainText($"[{label}] {message.SenderName}: {message.Text}"), color, "Arial", message.Channel);
++            var ownName = connection is GameNetClient gameClient ? gameClient.ClusterCharacterName : "";
++            Chats.AppendGatewayMessage($"[{label}] {message.SenderName}: {message.Text}", color, "Arial",
++                message.Channel, ownName, Chats.GetMentionHighlightColor());
+         });
+     }
+ 
+@@ -750,11 +757,17 @@ public partial class CGameSession : IClientPlayer
+     private void HandleChatCommand(string input)
+     {
+         var parts = input.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
++        if (parts.Length == 3 && parts[1].Equals("highlight", StringComparison.OrdinalIgnoreCase) &&
++            Chats.SetMentionHighlightColor(parts[2]))
++        {
++            QueueGatewayChatNotice("Erwähnungsfarbe gespeichert.");
++            return;
++        }
+         if (parts.Length != 4 || !parts[1].Equals("color", StringComparison.OrdinalIgnoreCase) ||
+             !Enum.TryParse<ChatChannelKindV1>(parts[2], true, out var channel) ||
+             !Enum.IsDefined(channel) || !Chats.SetChannelColor(channel, parts[3]))
+         {
+-            QueueGatewayChatNotice("Verwendung: /chat color <world|region|guild|alliance|party|whisper> <RRGGBBAA>");
++            QueueGatewayChatNotice("Verwendung: /chat color <world|region|guild|alliance|party|whisper> <RRGGBBAA> oder /chat highlight <RRGGBBAA>");
+             return;
+         }
+         QueueGatewayChatNotice("Chatfarbe für " + parts[2] + " gespeichert.");
+diff --git a/src/LibreLancer/GameConfig.cs b/src/LibreLancer/GameConfig.cs
+index 27e6838..cfc17d0 100644
+--- a/src/LibreLancer/GameConfig.cs
++++ b/src/LibreLancer/GameConfig.cs
+@@ -37,6 +37,8 @@ namespace LibreLancer
+         public string ChatEnabledChannels = "World|Region|Guild|Alliance|Party|Whisper";
+         [Entry("chat_channel_colors")]
+         public string ChatChannelColors = "World=FFFFFFFF|Region=6495EDFF|Guild=90EE90FF|Alliance=FFD700FF|Party=9370DBFF|Whisper=FFB6C1FF";
++        [Entry("chat_mention_highlight_color")]
++        public string ChatMentionHighlightColor = "FFD54AFF";
+ 
+         internal HashSet<string> ExplicitSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
+ 
+@@ -195,6 +197,7 @@ namespace LibreLancer
+             writer.WriteLine($"cluster_region = {ClusterRegion}");
+             writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
+             writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
++            writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
+             writer.WriteLine();
+             Settings.Write(writer);
+         }
+diff --git a/src/LibreLancer/GameStates/LuaMenu.cs b/src/LibreLancer/GameStates/LuaMenu.cs
+index 5266c99..4506a07 100644
+--- a/src/LibreLancer/GameStates/LuaMenu.cs
++++ b/src/LibreLancer/GameStates/LuaMenu.cs
+@@ -573,6 +573,7 @@ namespace LibreLancer
+                     client.ClusterSessionId = result.SessionId ?? Guid.Empty;
+                     client.ClusterAccountId = result.AccountId ?? Guid.Empty;
+                     client.ClusterCharacterId = result.CharacterId ?? 0;
++                    client.ClusterCharacterName = pendingGatewayCharacterName ?? "";
+                     client.ClusterGuildAllianceManagementEnabled = result.GuildAllianceManagementEnabled;
+                     client.ClusterMmorpgChatEnabled = result.MmorpgChatEnabled;
+                     client.ClusterPartyManagementEnabled = result.PartyManagementEnabled;
+diff --git a/src/LibreLancer/Interface/ChatSource.cs b/src/LibreLancer/Interface/ChatSource.cs
+index 8c12543..f47f2ef 100644
+--- a/src/LibreLancer/Interface/ChatSource.cs
++++ b/src/LibreLancer/Interface/ChatSource.cs
+@@ -30,11 +30,14 @@ namespace LibreLancer.Interface
+         };
+         private readonly Dictionary<ChatChannelKindV1, Color4> channelColors = new();
+         private readonly object channelLock = new();
++        private Color4 mentionHighlightColor = new(1f, 0.835f, 0.29f, 1f);
+ 
+         [WattleScriptHidden]
+         public event Action<string>? ChannelFiltersChanged;
+         [WattleScriptHidden]
+         public event Action<string>? ChannelColorsChanged;
++        [WattleScriptHidden]
++        public event Action<string>? MentionHighlightColorChanged;
+ 
+         [WattleScriptHidden]
+         public void ConfigureEnabledChannels(string? value)
+@@ -99,6 +102,55 @@ namespace LibreLancer.Interface
+             lock (channelLock) return channelColors.TryGetValue(channel, out var color) ? color : Color4.White;
+         }
+ 
++        [WattleScriptHidden]
++        public void ConfigureMentionHighlightColor(string? value)
++        {
++            if (TryParseRgba(value, out var color))
++                lock (channelLock) mentionHighlightColor = color;
++        }
++
++        [WattleScriptHidden]
++        public Color4 GetMentionHighlightColor()
++        {
++            lock (channelLock) return mentionHighlightColor;
++        }
++
++        [WattleScriptHidden]
++        public string ExportMentionHighlightColor()
++        {
++            lock (channelLock) return ToRgba(mentionHighlightColor);
++        }
++
++        [WattleScriptHidden]
++        public bool SetMentionHighlightColor(string rgbaHex)
++        {
++            if (!TryParseRgba(rgbaHex, out var color)) return false;
++            string setting;
++            lock (channelLock)
++            {
++                mentionHighlightColor = color;
++                setting = ToRgba(color);
++            }
++            MentionHighlightColorChanged?.Invoke(setting);
++            return true;
++        }
++
++        private static bool TryParseRgba(string? value, out Color4 color)
++        {
++            color = default;
++            if (value is not { Length: 8 } ||
++                !uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgba))
++                return false;
++            color = new Color4((byte)(rgba >> 24), (byte)(rgba >> 16), (byte)(rgba >> 8), (byte)rgba);
++            return true;
++        }
++
++        private static string ToRgba(Color4 color) =>
++            ((byte)(color.R * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++            ((byte)(color.G * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++            ((byte)(color.B * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++            ((byte)(color.A * 255)).ToString("X2", CultureInfo.InvariantCulture);
++
+         [WattleScriptHidden]
+         public bool SetChannelColor(ChatChannelKindV1 channel, string rgbaHex)
+         {
+@@ -176,6 +228,61 @@ namespace LibreLancer.Interface
+             }
+         }
+ 
++        [WattleScriptHidden]
++        public void AppendGatewayMessage(string text, Color4 color, string font, ChatChannelKindV1 channel,
++            string? characterName, Color4 highlightColor)
++        {
++            var nodes = new List<RichTextNode>();
++            var marker = string.IsNullOrWhiteSpace(characterName) ? "" : "@" + characterName.Trim();
++            var offset = 0;
++            var searchOffset = 0;
++            while (marker.Length > 1)
++            {
++                var match = text.IndexOf(marker, searchOffset, StringComparison.OrdinalIgnoreCase);
++                if (match < 0) break;
++                var end = match + marker.Length;
++                if ((match > 0 && IsMentionNameCharacter(text[match - 1])) ||
++                    (end < text.Length && IsMentionNameCharacter(text[end])))
++                {
++                    searchOffset = match + 1;
++                    continue;
++                }
++                if (match > offset) nodes.Add(CreateTextNode(text[offset..match], font, color));
++                nodes.Add(new RichTextTextNode
++                {
++                    Contents = text[match..end],
++                    FontName = font,
++                    FontSize = 26,
++                    Color = Color4.Black,
++                    Shadow = new OptionalColor(Color4.Black),
++                    Background = new OptionalColor(highlightColor),
++                    Bold = true,
++                    Underline = true
++                });
++                offset = end;
++                searchOffset = end;
++            }
++            if (offset < text.Length || nodes.Count == 0)
++                nodes.Add(CreateTextNode(text[offset..], font, color));
++            lock (Messages)
++            {
++                Messages.Enqueue(new DisplayMessage { Nodes = nodes, Channel = channel });
++                Version++;
++            }
++        }
++
++        private static bool IsMentionNameCharacter(char value) =>
++            char.IsLetterOrDigit(value) || value is '_' or '-';
++
++        private static RichTextTextNode CreateTextNode(string text, string font, Color4 color) => new()
++        {
++            Contents = text,
++            FontName = font,
++            FontSize = 26,
++            Color = color,
++            Shadow = new OptionalColor(Color4.Black)
++        };
++
+         public bool ToggleChannel(int channel)
+         {
+             if (channel < 0 || channel > byte.MaxValue || !Enum.IsDefined((ChatChannelKindV1)channel)) return false;
+diff --git a/src/LibreLancer/Net/GameNetClient.cs b/src/LibreLancer/Net/GameNetClient.cs
+index e6a1c22..9815620 100644
+--- a/src/LibreLancer/Net/GameNetClient.cs
++++ b/src/LibreLancer/Net/GameNetClient.cs
+@@ -37,6 +37,7 @@ namespace LibreLancer.Net
+         public Guid ClusterSessionId { get; set; }
+         public Guid ClusterAccountId { get; set; }
+         public long ClusterCharacterId { get; set; }
++        public string ClusterCharacterName { get; set; } = "";
+         public bool ClusterGuildAllianceManagementEnabled { get; set; }
+         public bool ClusterMmorpgChatEnabled { get; set; }
+         public bool ClusterPartyManagementEnabled { get; set; }

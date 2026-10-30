@@ -1,8 +1,8 @@
 # Client patch groups
 
-The active series contains 499 Client entries, five Protocol patches and two
+The active series contains 500 Client entries, five Protocol patches and two
 native patches. Client patches 2500–2660 are consolidated into eight source
-bundles, followed by a small overlay reconciliation patch. Each file belongs to one functional bundle; the combined output
+bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
 preserves the integration, upstream compatibility fixes, tests and project
 documentation.
 
@@ -20,6 +20,7 @@ The active source bundles cover these ranges:
 | 2655 | 2655–2660 | Guild/alliance UI, event presence, social icons and test-project Protocol reference |
 | 2661 | — | Preserve the final social-manager resource overlay |
 | 2662 | — | Sync event participant contract documentation into the Client Protocol copy |
+| 2663 | 2663 | Highlight exact character mentions in Gateway chat with a configurable, persisted color |
 
 Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
 contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
