@@ -624,3 +624,6 @@ jump-gate route.
 | 2687 | Synchronize the compiled interface bundle |
 | 2688 | Register ImageFile for dynamically generated social rows |
 | 2689 | Record the social manager icon NAP runtime smoke |
+| 2690 | Age chat messages with session update |
+| 2691 | Retry transient character snapshot writes |
+| 2692 | Reject event presence without an active Gateway lease token |
