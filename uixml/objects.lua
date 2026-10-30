@@ -4,6 +4,7 @@ local objects = {
 	DisplayColor = ClrTypes.LibreLancer_Interface_DisplayColor.__new,
 	DisplayWireBorder = ClrTypes.LibreLancer_Interface_DisplayWireBorder.__new,
     InterfaceModel = ClrTypes.LibreLancer_Interface_InterfaceModel.__new,
+    ImageFile = ClrTypes.LibreLancer_Interface_ImageFile.__new,
     Button = ClrTypes.LibreLancer_Interface_Button.__new,
     ButtonStyle = ClrTypes.LibreLancer_Interface_ButtonStyle.__new,
     ButtonAppearance = ClrTypes.LibreLancer_Interface_ButtonAppearance.__new,
