@@ -619,3 +619,4 @@ jump-gate route.
 | 2682 | Trace Retail exclusion-band render data |
 | 2683 | Render zoned asteroid exclusion bands |
 | 2684 | Partition asteroid-band draw ranges |
+| 2685 | Use dedicated icons in social manager rows |
