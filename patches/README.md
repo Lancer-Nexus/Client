@@ -613,3 +613,4 @@ jump-gate route.
 | 2676 | Document Retail client-asteroid cutoff follow-ups |
 | 2677 | Guard asteroid billboard fades against invalid ranges |
 | 2678 | Skip asteroid billboards when their texture is unavailable |
+| 2679 | Trace Retail dynamic-asteroid particle field |
