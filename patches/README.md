@@ -611,3 +611,4 @@ jump-gate route.
 | 2674 | Apply Retail common-asteroid exclusion density |
 | 2675 | Correct Retail asteroid evidence and TODO wording |
 | 2676 | Document Retail client-asteroid cutoff follow-ups |
+| 2677 | Guard asteroid billboard fades against invalid ranges |
