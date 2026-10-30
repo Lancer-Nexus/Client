@@ -599,3 +599,4 @@ jump-gate route.
 | 2658 | Supply the handler required by the transfer reconnect test fixture |
 | 2659 | Add dedicated guild, alliance and invitation icons to social manager rows |
 | 2660 | Reference the Client Protocol directly from the Client test project |
+| 2665 | Document Retail asteroid band behavior and remaining renderer gaps |
