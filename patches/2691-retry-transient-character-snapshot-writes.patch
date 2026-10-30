@@ -1,0 +1,130 @@
+--- a/src/LibreLancer/Server/GatewayCharacterLeaseClient.cs
++++ b/src/LibreLancer/Server/GatewayCharacterLeaseClient.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.IO;
++using System.Net;
+ using System.Net.Http;
+ using System.Net.Http.Headers;
+ using System.Net.Http.Json;
+@@ -293,20 +294,46 @@
+         };
+         if (!requestBody.IsValid())
+             throw new ArgumentException("Character snapshot write request is invalid.");
+-        using var message = new HttpRequestMessage(HttpMethod.Post,
+-            new Uri(gateway, "api/v1/game/characters/snapshot/write"));
+-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", instanceKey);
+-        message.Content = JsonContent.Create(requestBody);
+-        using var response = await http.SendAsync(message, cancellationToken).ConfigureAwait(false);
+-        if (!response.IsSuccessStatusCode)
+-            throw new HttpRequestException($"Gateway character snapshot write failed with HTTP {(int)response.StatusCode}.");
+-        var result = await response.Content.ReadFromJsonAsync<CharacterSaveSnapshotWriteResultV1>(
+-            cancellationToken: cancellationToken).ConfigureAwait(false);
+-        if (result is null || !result.IsValid() || result.CorrelationId != requestBody.CorrelationId ||
+-            !result.Accepted || result.Revision != revision)
+-            throw new InvalidDataException("Gateway character snapshot write was rejected or invalid.");
+-        return result.Revision!.Value;
+-    }
++        const int maxAttempts = 3;
++        for (var attempt = 0; attempt < maxAttempts; attempt++)
++        {
++            try
++            {
++                using var message = new HttpRequestMessage(HttpMethod.Post,
++                    new Uri(gateway, "api/v1/game/characters/snapshot/write"));
++                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", instanceKey);
++                message.Content = JsonContent.Create(requestBody);
++                using var response = await http.SendAsync(message, cancellationToken).ConfigureAwait(false);
++                if (IsTransientSnapshotStatus(response.StatusCode) && attempt < maxAttempts - 1)
++                {
++                    response.Dispose();
++                    await Task.Delay(TimeSpan.FromMilliseconds(250 * (1 << attempt)), cancellationToken)
++                        .ConfigureAwait(false);
++                    continue;
++                }
++                if (!response.IsSuccessStatusCode)
++                    throw new HttpRequestException(
++                        $"Gateway character snapshot write failed with HTTP {(int)response.StatusCode}.",
++                        null, response.StatusCode);
++                var result = await response.Content.ReadFromJsonAsync<CharacterSaveSnapshotWriteResultV1>(
++                    cancellationToken: cancellationToken).ConfigureAwait(false);
++                if (result is null || !result.IsValid() || result.CorrelationId != requestBody.CorrelationId ||
++                    !result.Accepted || result.Revision != revision)
++                    throw new InvalidDataException("Gateway character snapshot write was rejected or invalid.");
++                return result.Revision!.Value;
++            }
++            catch (HttpRequestException error) when (error.StatusCode is null && attempt < maxAttempts - 1)
++            {
++                await Task.Delay(TimeSpan.FromMilliseconds(250 * (1 << attempt)), cancellationToken)
++                    .ConfigureAwait(false);
++            }
++        }
++        throw new HttpRequestException("Gateway character snapshot write failed after transient retries.");
++    }
++
++    private static bool IsTransientSnapshotStatus(HttpStatusCode statusCode) =>
++        statusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests or
++            HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
+ 
+     private static string? NormalizeSystemId(string? systemId) =>
+         string.IsNullOrWhiteSpace(systemId) ? null : systemId.Trim().ToLowerInvariant();
+--- a/src/LibreLancer.Tests/GatewayCharacterLeaseClientTests.cs
++++ b/src/LibreLancer.Tests/GatewayCharacterLeaseClientTests.cs
+@@ -141,6 +141,23 @@
+     }
+ 
+     [Fact]
++    public async Task RetriesTemporarySnapshotUnavailableWithSameRevisionAndPayload()
++    {
++        var handler = new Handler(transientSnapshotWriteFailures: 1);
++        using var http = new HttpClient(handler);
++        var client = new GatewayCharacterLeaseClient(new Uri("https://gateway.test"), new string('k', 32), http);
++
++        var revision = await client.WriteSnapshotAsync(918, new string('t', 43), 6, 8, [1, 2, 3], "LI03");
++
++        Assert.Equal(8, revision);
++        Assert.Equal(2, handler.SnapshotWriteRequests.Count);
++        Assert.Equal(handler.SnapshotWriteRequests[0].CorrelationId, handler.SnapshotWriteRequests[1].CorrelationId);
++        Assert.Equal(handler.SnapshotWriteRequests[0].Revision, handler.SnapshotWriteRequests[1].Revision);
++        Assert.Equal(handler.SnapshotWriteRequests[0].Payload, handler.SnapshotWriteRequests[1].Payload);
++        Assert.Equal("li03", handler.SnapshotWriteRequests[1].SystemId);
++    }
++
++    [Fact]
+     public async Task ReadsLeaseBoundMarketQuoteAndRetriesPendingCommitWithStableTradeId()
+     {
+         var handler = new Handler(marketCommitStatus: MarketTradeCommitStatusV1.Pending);
+@@ -251,8 +268,10 @@
+ 
+     private sealed class Handler(bool mismatchCorrelation = false, bool rejectIdentity = false,
+         bool rejectDeletion = false, bool noPreview = false,
+-        MarketTradeCommitStatusV1 marketCommitStatus = MarketTradeCommitStatusV1.Committed) : HttpMessageHandler
+-    {
++        MarketTradeCommitStatusV1 marketCommitStatus = MarketTradeCommitStatusV1.Committed,
++        int transientSnapshotWriteFailures = 0) : HttpMessageHandler
++    {
++        private int remainingSnapshotWriteFailures = transientSnapshotWriteFailures;
+         public List<string> Paths { get; } = [];
+         public List<string?> Authorizations { get; } = [];
+         public CharacterLeaseAcquireRequestV1? AcquireRequest { get; private set; }
+@@ -260,6 +279,7 @@
+         public CharacterLeaseReleaseRequestV1? ReleaseRequest { get; private set; }
+         public CharacterSaveSnapshotReadRequestV1? SnapshotReadRequest { get; private set; }
+         public CharacterSaveSnapshotWriteRequestV1? SnapshotWriteRequest { get; private set; }
++        public List<CharacterSaveSnapshotWriteRequestV1> SnapshotWriteRequests { get; } = [];
+         public CharacterRosterRequestV1? RosterRequest { get; private set; }
+         public CharacterBootstrapRequestV1? BootstrapRequest { get; private set; }
+         public CharacterSnapshotPreviewRequestV1? PreviewRequest { get; private set; }
+@@ -431,6 +451,12 @@
+             {
+                 SnapshotWriteRequest = await request.Content!.ReadFromJsonAsync<CharacterSaveSnapshotWriteRequestV1>(
+                     cancellationToken: cancellationToken);
++                SnapshotWriteRequests.Add(SnapshotWriteRequest!);
++                if (remainingSnapshotWriteFailures > 0)
++                {
++                    remainingSnapshotWriteFailures--;
++                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
++                }
+                 return new HttpResponseMessage(HttpStatusCode.OK)
+                 {
+                     Content = JsonContent.Create(new CharacterSaveSnapshotWriteResultV1
