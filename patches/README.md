@@ -620,3 +620,4 @@ jump-gate route.
 | 2683 | Render zoned asteroid exclusion bands |
 | 2684 | Partition asteroid-band draw ranges |
 | 2685 | Use dedicated icons in social manager rows |
+| 2686 | Refresh asteroid-field implementation audit |
