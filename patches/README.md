@@ -621,3 +621,4 @@ jump-gate route.
 | 2684 | Partition asteroid-band draw ranges |
 | 2685 | Use dedicated icons in social manager rows |
 | 2686 | Refresh asteroid-field implementation audit |
+| 2687 | Synchronize the compiled interface bundle |
