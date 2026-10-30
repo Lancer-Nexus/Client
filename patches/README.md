@@ -601,3 +601,4 @@ jump-gate route.
 | 2660 | Reference the Client Protocol directly from the Client test project |
 | 2665 | Document Retail asteroid band behavior and remaining renderer gaps |
 | 2666 | Document Retail asteroid exclusion behavior and Client source gaps |
+| 2667 | Trace Retail asteroid exclusion loader and billboard density setup |
