@@ -55,6 +55,35 @@ Quelle: [Data/TODO-asteroiden.md](../../Data/TODO-asteroiden.md)
   gespeichert, aber nicht gerendert. `ExclusionBand`, mehrere Band-/Billboard-
   Felder sowie die Exclusion-Steuerflags sind derzeit nicht oder nur teilweise
   angebunden. Details stehen im [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung).
+- [x] Retail-Statikabgleich der Exclusion-Zonen in `common.dll`: der Feldparser
+  verknüpft Universe-Zonen und übernimmt getrennte Einstellungen für
+  Billboards, dynamische Asteroiden, Billboard-Anzahl und Würfelhäufigkeit.
+  Der Retail-Manager besitzt getrennte Abfragen für Billboard-, dynamische,
+  Client- und Common-Asteroiden. Zonen-`empty_cube_frequency` wird inzwischen
+  für sichtbare und physische Würfel angewendet, wenn alle überlappenden Zonen
+  denselben Wert setzen; Zonen ohne Wert sperren Würfel weiterhin.
+  `exclude_dynamic_asteroids` wird für Sphere-/Ellipsoid-Zonen innerhalb der
+  Retail-Grenze von 100 Einheiten zur Zonenfläche berücksichtigt. Der Client-
+  Asteroid-Aufruf (Kategorie 0) und Billboard-Aufruf (Kategorie 2) sind statisch
+  bis zum Renderpfad verfolgt. Im Retail-Billboard-Builder verwirft ein wahres
+  Ausschlussergebnis den Kandidaten; andernfalls kann die Zonen-Dichteausgabe
+  die Auswahl beeinflussen. `exclude_billboards` wird nun für Billboards
+  innerhalb der markierten Zone angewendet. Die globale Retail-Normalisierung
+  ist umgesetzt: Der Pool nutzt das Maximum
+  aus Feld- und positiven Zonenzählwerten; die globale Dichte ist Feldzählwert
+  geteilt durch dieses Maximum. Billboard-Zonen mit Ausschlussflag sperren
+  sofort, andernfalls gilt die erste passende positive zonale Dichte; ohne sie
+  bleibt die globale Dichte aktiv. Common-Asteroid-Würfel übernehmen den letzten
+  passenden Dichtewert; ein negativer Sentinel schließt sie aus. Die Auswahl
+  verwendet einen separaten stabilen Positionshash. Dynamische Asteroiden prüfen
+  markierte Zonen in sortierter Distanz bis zur Retail-Grenze. Indirekte
+  Common-Asteroid-Würfel wenden den letzten passenden zonalen Dichtewert an;
+  negative Werte schließen den Würfel aus. Die Auswahl nutzt einen stabilen
+  Positionshash als deterministische Näherung, die Retail-Zufallsfolge ist
+  nicht bekannt. Die Client-Asteroid-Grenze basiert im Retail-Loader auf
+  Feldgrößen-/Skalenwerten, ihre genaue Formel bleibt offen. Weitere indirekte
+  Aufrufstellen, überlappende `empty_cube_frequency`-Priorität und sichtbare
+  Laufzeitparität sind ebenfalls offen. [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
 - [x] Retail-Laufzeitbaseline für BR01 Cornwall aufgenommen: ein isolierter
   Debug-Client mit temporär missionsfreiem Startsave betrat das Zentrum des
   Asteroidenfelds und zeigte Asteroiden in der Szene. Log, Warnungen und
@@ -151,11 +180,17 @@ Quelle: [Data/TODO-blackhole.md](../../Data/TODO-blackhole.md)
   Mehrfach-`NebulaLight`-Abschnitte sind im
   [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung)
   festgehalten.
-- [x] Planetare `ring`-Dateireferenzen bis ins Datenmodell verfolgt; ein
-  Renderer-Verbraucher fehlt im aktuellen Quellbaum. `Zone.ShapeKind.Ring`
-  funktioniert separat als Geometrie für Zonenabfragen.
-- [ ] Nebel- und Ringbefunde im Originalspiel visuell vergleichen; insbesondere
-  die Omega-13-`rock_wisp`-Puffs und die planetaren Ringassets prüfen.
+- [x] Planetare `ring`-Dateireferenzen bis ins Datenmodell und zur
+  Zonenabfrage verfolgt. Der Client rendert Exterior-Textur, `ringdetail`,
+  Ring-Fades sowie gewichtete, bewegte `[Clouds]`-Puffs anhand der Ring-INI.
+  Die Werte `fade_range`/`transition_dist` werden als Kameraentfernungs-Fade
+  interpretiert; `puff_drift` als tangentiale Bewegung in Einheiten pro
+  Sekunde. Diese Semantik ist eine begründete Implementierungsannahme, keine
+  bestätigte Retail-Runtime-Beobachtung. Bericht:
+  [Ring-Paritätsaudit](evidence/renderer/planetary-ring-parity-audit-20261026.md).
+- [ ] Retail-versus-Client-Runtimebilder für Omega-13-`rock_wisp`-Puffs und
+  planetare Ringsysteme aufnehmen; Fade-Kurve, Detail-Layer-Reihenfolge und
+  Puffbewegung visuell mit dem Original verifizieren.
 
 - [ ] Das Omega-13-Schwarze-Loch sowie betroffene Ringsysteme im Client laden und
   Darstellung, Sichtbarkeit, Speicherbedarf und Laufzeitstabilität prüfen.
