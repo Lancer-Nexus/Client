@@ -618,3 +618,4 @@ jump-gate route.
 | 2681 | Correct Retail client-asteroid cutoff evidence |
 | 2682 | Trace Retail exclusion-band render data |
 | 2683 | Render zoned asteroid exclusion bands |
+| 2684 | Partition asteroid-band draw ranges |
