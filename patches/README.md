@@ -614,3 +614,4 @@ jump-gate route.
 | 2677 | Guard asteroid billboard fades against invalid ranges |
 | 2678 | Skip asteroid billboards when their texture is unavailable |
 | 2679 | Trace Retail dynamic-asteroid particle field |
+| 2680 | Match Retail empty-cube frequency priority |
