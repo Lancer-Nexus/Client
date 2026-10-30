@@ -610,3 +610,4 @@ jump-gate route.
 | 2673 | Apply Retail billboard density-zone precedence |
 | 2674 | Apply Retail common-asteroid exclusion density |
 | 2675 | Correct Retail asteroid evidence and TODO wording |
+| 2676 | Document Retail client-asteroid cutoff follow-ups |
