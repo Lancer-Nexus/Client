@@ -1,13 +1,36 @@
 # Client patch groups
 
-The active series contains 389 Client patches and two native patches. Each
-file belongs to one functional bundle; the combined output preserves the
-integration, upstream compatibility fixes, tests and project documentation.
+The active series contains 499 Client entries, five Protocol patches and two
+native patches. Client patches 2500–2660 are consolidated into eight source
+bundles, followed by a small overlay reconciliation patch. Each file belongs to one functional bundle; the combined output
+preserves the integration, upstream compatibility fixes, tests and project
+documentation.
+
+The active source bundles cover these ranges:
+
+| Bundle | Included Client patch range | Responsibility |
+|---|---|---|
+| 2500 | 2500–2546 | Sun lens effects, PBR, shadows, editor and GPU evidence |
+| 2547 | 2547–2554 | Shadow capture follow-ups and renderer audit notes |
+| 2555 | 2555–2568 | Atmosphere, dust, soft particles and retail visual comparisons |
+| 2569 | 2569–2615 | Renderer parity, lighting, collision probes and projectile fades |
+| 2616 | 2616–2633 | Guild, alliance, chat and party client runtime |
+| 2634 | 2634–2644 | Planetary ring rendering and chat runtime corrections |
+| 2645 | 2645–2654 | Transfer reconnect and social-manager corrections |
+| 2655 | 2655–2660 | Guild/alliance UI, event presence, social icons and test-project Protocol reference |
+| 2661 | — | Preserve the final social-manager resource overlay |
+| 2662 | — | Sync event participant contract documentation into the Client Protocol copy |
+
+Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
+contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
+below retains original patch IDs for traceability; those IDs are not all separate
+active series entries.
 
 `base-client-commit`, `base-lancerdecode-commit` and `base-blurgtext-commit`
 pin the source trees used for reconstruction. Update a pin only while porting
-the full corresponding overlay. Protocol contracts remain in the Protocol
-repository and are not duplicated in these bundles.
+the full corresponding overlay. Protocol contract ownership remains in the
+Protocol repository; `protocol`-target patches mirror those additions into the
+Client's pinned Protocol submodule.
 
 | Bundle | Responsibility |
 |---|---|
@@ -361,3 +384,216 @@ jump-gate route.
 | 2402 | Report CMP component VMesh formats when an SDL_GPU part draw cannot be selected |
 | 2403 | Allow selected unmapped CMP components in Surface-disabled SDL_GPU runs |
 | 2404 | Record NAP SDL_GPU CMP part transform Surface-map A/B evidence |
+| 2423 | Record repeated full-quality renderer profiles with NAP-only provenance |
+| 2424 | Capture cumulative dropped simulation ticks in renderer profile CSVs |
+| 2425 | Document the local invulnerability option in renderer smoke evidence |
+| 2426 | Resolve diffuse textures from embedded CMP libraries in SDL_GPU diagnostics |
+| 2427 | Cover ambient-only material lighting without a source-light owner |
+| 2428 | Pass selected light indices directly to material shader binding |
+| 2429 | Grow transparent command and sort buffers past the fixed scene limit |
+| 2430 | Capture transparent command and vertex draw-call counts in frame profiles |
+| 2431 | Record an all-render-options NAP runtime profile and performance evidence |
+| 2432 | Arm a renderer profile for paused F9 capture, route F1 around UI keyboard focus, and record NAP-only evidence |
+
+| 2445 | Include expected and archive versions in NAP manifest mismatch errors |
+
+| 2446 | Remove avoidable LINQ allocations from renderer frame and buffer paths |
+
+| 2447 | Record the offscreen SDL_GPU production pipeline audit |
+| 2448 | Route DetailMap materials with metallic/roughness data through the PBR shader while preserving legacy fallback |
+| 2449 | Route Masked2 detail maps through PBR while preserving alpha selection, tile rates and the second sampler |
+| 2450 | Route IllumDetailMap through PBR while preserving its alpha-weighted illumination layer and feature flags |
+| 2451 | Route DetailMap2Dm1Msk2Pass through PBR while preserving its diffuse-alpha detail mask |
+| 2452 | Record current SDL_GPU PBR material pipeline coverage and the OpenGL NAP capture limit |
+| 2453 | Include NAP manifest identity and resolved paths in package version mismatch errors |
+| 2454 | Record NAP stage package verification and distinguish stale app manifests from display startup failures |
+| 2455 | Route DetailMap MAT normal maps through the lit PBR shader and cover the routing gate |
+| 2456 | Remove unsupported Atmosphere Fade behavior speculation and record binary scan limits |
+| 2457 | Cover MAT normal-map PBR routing for all specialized detail-map materials |
+| 2458 | Preserve asteroid LOD fades in PBR draws and reset per-command material fade state |
+| 2459 | Bind the legacy Nomad BT facing-gradient sampler with compatibility fallbacks |
+
+| 2460 | Reject render-graph callback mutation and reentrant execution |
+
+| 2461 | Split renderer CPU profiles into update and draw plus GPU submit time |
+
+| 2462 | Record Hi02 PBR and HDR runtime captures on Mesa llvmpipe with NAP-only provenance |
+| 2463 | Apply linear nebula fog and XYZ view distances to PBR and legacy materials |
+| 2464 | Record NAP-only PBR and legacy nebula render captures with explicit visual limits |
+| 2465 | Record the NAP version mismatch diagnosis and successful current manifest recheck |
+| 2466 | Record paired Hi02 normal-map option captures and visual limits |
+| 2467 | Avoid redundant asteroid exclusion-zone and cube-distance work during rendering |
+| 2468 | Serialize asteroid culling tasks before reusing shared result buffers |
+| 2469 | Record current NAP-only Hi02 runtime and asteroid profile after culling changes |
+
+| 2470 | Record Freelancer main-executable atmosphere registration trace and remaining Fade uncertainty |
+| 2471 | Extract SDL_GPU device lifetime ownership for the renderer backend |
+| 2472 | Reuse checked SDL_GPU device ownership in the production pipeline audit |
+| 2473 | Add sRGB transfer and alpha regression coverage for HDR color handling |
+| 2474 | Record Hi02 opaque and transparent GPU pass hotspots with measurement limits |
+| 2475 | Add opaque and transparent renderer drawcall group counters to profiles |
+| 2476 | Attribute transparent renderer drawcalls to scene, asteroid, nebula, effect, billboard and fallback groups |
+| 2477 | Split transparent object drawcalls by model, renderer type and batched beams |
+| 2478 | Map SDL3-offscreen NVE7 profiles to Quadro K1100M and correct renderer evidence |
+| 2479 | Reuse particle child-effect update scratch collections |
+| 2480 | Record NAP-only particle child-effect runtime and baseline limits |
+| 2481 | Cull projectile particle effects outside the camera frustum |
+| 2482 | Profile projectile effect culling candidates, finite bounds and skipped draws |
+| 2483 | Compute conservative bounds for live particles in unbounded effects |
+| 2484 | Record live projectile-effect culling bounds and profile evidence |
+| 2485 | Skip redundant square-root work while measuring conservative projectile-effect bounds |
+| 2486 | Skip CPU work for fully transparent particles before GPU submission |
+| 2487 | Preflight active NAP snapshots before runtime launch |
+| 2488 | Fix front-facing PBR spotlight attenuation direction |
+| 2489 | Add an SDL_GPU pixel probe for production PBR spotlights |
+| 2490 | Align PBR uniform layout with compiled SPIR-V |
+| 2491 | Record Hi02 live render after PBR uniform alignment |
+| 2492 | Verify PBR alpha blending and legacy material opacity routing |
+| 2493 | Record M01A retail explosion transient-light runtime evidence |
+| 2494 | Audit retail weapon muzzle-light configuration and hpfire coverage |
+| 2495 | Add weapon muzzle-light budget diagnostics |
+| 2496 | Expose renderer options in freelancer.ini |
+| 2497 | Cover renderer freelancer.ini option completeness |
+| 2498 | Document the retail BeamBolt flash-size limits and open verification |
+| 2499 | Record retail lens-flare parser and runtime gap |
+| 2500 | Implement the retail-configured Sun lens-flare bead renderer |
+| 2501 | Correct PBR feature masks in skinned DFM shader selection tests |
+| 2502 | Align FreelancerIni regression expectations with EXE support paths |
+| 2503 | Record SDL_GPU skinned DFM NAP probe on RTX 5060 |
+| 2504 | Fix unsupported `text` code-fence language in renderer documentation |
+| 2505 | Link the skinned DFM GPU NAP probe from the renderer roadmap |
+| 2506 | Parse NVIDIA OpenGL version strings and record RTX 5060 runtime profiling |
+| 2507 | Record Windows x64 Wine renderer runtime probe and acceptance limits |
+| 2508 | Record production PBR GPU color and blend fixtures |
+| 2509 | Expose the soft-particle renderer toggle in live Effects options |
+| 2510 | Add a Soft Particles depth-fade distance control for visual calibration |
+| 2511 | Compare production PBR linear HDR and sRGB LDR GPU readbacks |
+| 2512 | Record live NAP capture of a retail transparent co-base material |
+| 2513 | Compare retail and opaque co-base material output in a live NAP scene |
+| 2514 | Qualify co-base opacity A/B with inconclusive RTX 5060 hardware results |
+| 2515 | Verify large co-base Root alpha on RTX 5060 with a controlled NAP capture |
+| 2516 | Trace FP7 blue station patches to Cityscape mesh material groups |
+| 2517 | Isolate the FP7 blue station surface to the Freeport CMP object |
+| 2518 | Trace the FP7 blue patch to Freeport Root material CRCs |
+| 2527 | Record live legacy environment-map UI verification and the remaining renderer A/B gate |
+| 2528 | Record paused legacy environment-map captures and their limits |
+| 2529 | Add a live legacy environment-map toggle to the LancerEdit ModelViewer |
+| 2530 | Record same-session legacy environment-map ModelViewer A/B on RTX 5060 |
+| 2531 | Test directional shadow receiver and alpha-cutout shader contracts |
+| 2532 | Include alpha-tested cutout materials in directional shadow casters |
+| 2533 | Record current Release Hi02 shadow-map status and timing on RTX 5060 |
+| 2534 | Record Li01 shadow runtime and NAP alpha-caster target on RTX 5060 |
+| 2535 | Record station-visible Li01 shadow runtime and qualify the ON/OFF capture pair |
+| 2536 | Record same-save Li01 shadow comparison and investigate unexpected lighting delta |
+| 2537 | Qualify same-pose Li01 shadow comparison with transient lights disabled |
+| 2538 | Render alpha-cutout casters inline in depth-only passes |
+| 2539 | Record fresh post-build Li01 shadow captures and their limits |
+| 2540 | Verify production PBR alpha-cutout depth casters against shadow receivers |
+| 2541 | Add cascaded directional shadows and update the PBR smoke |
+| 2547 | Consolidate shadow receiver diagnostics, texture binding and RTX validation |
+| 2553 | Warn locally on entry to atmosphere, radiation and sun death zones |
+| 2554 | Bundle REA atmosphere trace, Atka approach captures and NAP sun-zone boundary verification |
+| 2555 | Record adaptive shield, MMO chat and planetary bank design TODOs plus shield audit |
+| 2556 | Record shield-hit parity gap and linked-shield uncertainty |
+| 2557 | Record Atka atmosphere approach capture and expanded Retail Fade REA trace |
+| 2558 | Record Retail SpaceDust zone transition and atmosphere-immersion REA evidence |
+| 2559 | Render zone and system SpaceDust with Retail scaling and edge transitions |
+| 2560 | Keep system SpaceDust active alongside zonal effects |
+| 2561 | Trace Retail space dust detail control callback and open C# setting parity |
+| 2562 | Confirm Retail space dust detail default and retain unresolved range |
+| 2563 | Persist and apply Retail SpaceDust detail threshold and system scaling |
+| 2564 | Record Patch 2563 NAP runtime smoke and active-manifest evidence |
+| 2565 | Record non-default SpaceDust detail runtime comparison and correct evidence status |
+| 2566 | Match Retail system SpaceDust detail interpolation |
+| 2567 | Correct renderer roadmap after Retail SpaceDust blend reconstruction |
+| 2568 | Record Retail SpaceDust zone dispatch and unresolved weight boundary |
+| 2569 | Trace Retail AtmosphereMaterial render-state binding and retain unresolved Fade semantics |
+| 2570 | Compare Retail and C# particle appearance properties, preserving the unverified Fade curve |
+| 2571 | Trace Retail particle rotation flags and retain unresolved runtime behavior |
+| 2572 | Trace Retail particle flag storage and bound the runtime-consumer gap |
+| 2573 | Trace Retail particle flag property-dispatch slots |
+| 2574 | Match Retail lens-flare radius and color-alpha factors |
+| 2575 | Quantize Retail lens-flare vertex colors to RGBA bytes |
+| 2576 | Separate Retail sampled flare visibility from lens-glow frustum fade |
+| 2577 | Confirm Retail lens-flare center-fade curve and qualify radius-factor inference |
+| 2578 | Add two-second lens-flare radius suppression with Retail scene-query timing |
+| 2579 | Document Retail sun scene-query update boundary and verified fade arithmetic |
+| 2580 | Match Retail asteroid-field zone checks in sun-lens-flare occlusion |
+| 2581 | Match Retail sphere and ellipsoid zone-intersection boundary semantics |
+| 2582 | Identify Retail Nebula zone registry and trace probe-visibility update path |
+| 2583 | Match Retail sun-zone query endpoints, family order and fade scope |
+| 2584 | Use Retail per-star sun-zone fade durations |
+| 2585 | Reconstruct Retail sun visibility from partial scene probes |
+| 2586 | Match sun-probe aspect ratio and center sample |
+| 2587 | Consolidate Retail atmosphere, sun-probe and environmental-zone parity work |
+| 2588 | Record Retail Atka and planetflare atmosphere visual-parity gaps |
+| 2589 | Make standalone space-frame captures deterministic for particle comparisons |
+| 2590 | Register StarArch flare texture shapes and verify the EW06 lens-flare toggle at runtime |
+| 2591 | Document Retail sun-probe projection cutoff and shared detail input |
+| 2592 | Correct renderer plan to mark UI, depth-of-field and cutscene blur as unimplemented |
+| 2593 | Smooth sun lens-flare visibility with per-probe Retail fade state |
+| 2594 | Correct lens-flare audit after per-probe visibility history |
+| 2595 | Document sun-probe occluder QA confound |
+| 2596 | Document controlled sun-probe ship occluder and remaining runtime evidence gap |
+| 2597 | Add sun-probe ray-hit capture diagnostics and update controlled occluder evidence |
+| 2598 | Document negative encounter-density experiments for repeatable sun-probe occlusion |
+| 2599 | Document deterministic Solar-collider sun-probe occlusion evidence |
+| 2600 | Document Retail sun-probe collision candidate qualification and Client parity gap |
+| 2601 | Verify Retail sun-probe numeric collision-filter operands from PE data |
+| 2602 | Identify Retail sun-probe field as CObject class mask, not flags |
+| 2603 | Map Retail sun-probe contextual Solar and Ship class values |
+| 2604 | Ignore the current sun collider in its own lens-flare probe visibility |
+| 2605 | Record current-Sun self-hit runtime confirmation |
+| 2606 | Document Retail sun-probe multi-hit candidate API gap |
+| 2607 | Correct Retail sun-probe contextual class-mask interpretation |
+| 2608 | Document guarded Retail Ship context view-marker evidence |
+| 2609 | Cross-check Retail third-person view marker offset |
+| 2610 | Document particle motion blur scope separately from camera blur |
+| 2611 | Record Atka soft-particle smoke and update renderer roadmap |
+| 2612 | Document soft-particle beam coverage and projectile fade gap |
+| 2613 | Apply soft-particle depth fade to projectile beams |
+| 2614 | Record projectile-beam visual QA and depth-fade comparison limits |
+| 2615 | Document Retail single-player zone-damage import boundary |
+| 2616 | Protocol contracts and compatibility coverage for durable guild/alliance management |
+| 2617 | In-game guild and alliance management backed by Gateway sessions and SQL membership |
+| 2618 | Typed V1 contracts for scoped MMORPG chat send and cursor-based reads |
+| 2619 | Register the MMORPG chat Protocol contract patch |
+| 2620 | Connect Gateway chat to the Client and add channel-colored history filters |
+| 2621 | Register the Gateway-backed in-game MMORPG chat patch |
+| 2622 | Protocol contracts and membership summaries for durable parties |
+| 2623 | Party management and chat, persistent channel/color settings, in-game RGBA color commands and exact-name whispers |
+| 2624 | Register the Party Protocol and Client chat integration patches |
+| 2625 | Reply to the latest incoming Whisper with `/r` or `/reply` |
+| 2626 | Choose Whisper recipients from guild, party and recent incoming contacts |
+| 2627 | Filter the chat Whisper contact list by character name |
+| 2628 | Ensure the current Client Protocol assembly wins in clustered LLServer builds |
+| 2629 | Include WattleScript source locations when an in-game UI scene fails |
+| 2630 | Add guild and alliance access to the multiplayer base HUD |
+| 2631 | Fix guild and alliance list selection and invitation response controls |
+| 2632 | Bind the Social Manager HUD buttons directly to their window |
+| 2633 | Use WattleScript string concatenation in Social Manager |
+| 2634 | Render a procedural exterior surface for objects linked to planetary ring zones |
+| 2635 | Render planetary ring detail tiles, distance fades and drifting cloud puffs |
+| 2636 | Adopt upstream contact reticle picking, selection diagnostics and Blender import flags |
+| 2637 | Record retail and NAP Tradeline asset comparison |
+| 2638 | Record Tradeline retail-texture runtime smoke result and remaining visual comparison gap |
+| 2639 | Apply configured chat-channel filters to the HUD transcript and age hidden messages safely |
+| 2640 | Preserve an all-disabled chat filter across Client restarts |
+| 2641 | Start Gateway chat polling after login assignment initializes the Client session |
+| 2642 | Skip expired chat messages before applying the HUD transcript limit |
+| 2643 | Synchronize Protocol validation documentation |
+| 2644 | Honor Gateway chat rate-limit retry delays |
+| 2645 | Fix transfer reconnect test fixture initialization |
+| 2646 | Test chat cursor continuity across transfer reconnects |
+| 2647 | Consolidate guild/alliance role management, visual refresh, insignias and optional-list guards |
+| 2649 | Report a transfer reconnect failure when the target is offline |
+| 2651 | Exercise the session return-to-menu decision after a failed transfer reconnect |
+| 2652 | Keep the chat contact list compatible with WattleScript syntax |
+| 2653 | Improve social manager contrast, type scale and action spacing |
+| 2654 | Clear stale invitation selection after social membership changes |
+| 2655 | Redesign guild and alliance management cards and add insignia icons |
+| 2656 | Refine guild and alliance management UI with contextual status and purpose icons |
+| 2657 | Report event participant presence from authenticated, live Gateway leases with HTTP and lease matching tests |
+| 2658 | Supply the handler required by the transfer reconnect test fixture |
+| 2659 | Add dedicated guild, alliance and invitation icons to social manager rows |
+| 2660 | Reference the Client Protocol directly from the Client test project |
