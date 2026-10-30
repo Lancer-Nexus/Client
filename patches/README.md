@@ -615,3 +615,4 @@ jump-gate route.
 | 2678 | Skip asteroid billboards when their texture is unavailable |
 | 2679 | Trace Retail dynamic-asteroid particle field |
 | 2680 | Match Retail empty-cube frequency priority |
+| 2681 | Correct Retail client-asteroid cutoff evidence |
