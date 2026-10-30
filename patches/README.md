@@ -603,3 +603,4 @@ jump-gate route.
 | 2666 | Document Retail asteroid exclusion behavior and Client source gaps |
 | 2667 | Trace Retail asteroid exclusion loader and billboard density setup |
 | 2668 | Apply asteroid-zone empty-cube frequency to rendered and physical cubes |
+| 2669 | Respect Retail asteroid dynamic-exclusion flags and distance cutoff |
