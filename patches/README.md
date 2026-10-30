@@ -609,3 +609,4 @@ jump-gate route.
 | 2672 | Normalize Retail global billboard count and document exclusion query behavior |
 | 2673 | Apply Retail billboard density-zone precedence |
 | 2674 | Apply Retail common-asteroid exclusion density |
+| 2675 | Correct Retail asteroid evidence and TODO wording |
