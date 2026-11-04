@@ -1,0 +1,224 @@
+--- a/src/LibreLancer.Media/AudioEventMessage.cs
++++ b/src/LibreLancer.Media/AudioEventMessage.cs
+@@ -23,6 +23,7 @@
+     SetCategoryGain,
+     MusicPlay,
+     MusicStop,
++    ReopenSDL3DeviceForSmoke,
+     Quit
+ }
+ 
+@@ -33,4 +34,5 @@
+     public Stream Stream;
+     public Vector3 Data;
+     public Vector3 Data2;
++    public System.Threading.Tasks.TaskCompletionSource<bool>? Completion;
+ }
+--- a/src/LibreLancer.Media/SDL3AudioDevice.cs
++++ b/src/LibreLancer.Media/SDL3AudioDevice.cs
+@@ -390,6 +390,8 @@
+         return false;
+     }
+ 
++    internal bool ReopenDefaultDeviceForSmoke() => TryReopenDefaultDevice();
++
+     private static int QueuedBytesForVoice(Voice voice)
+     {
+         var queued = SDL3.SDL_GetAudioStreamQueued(voice.LeftStream);
+--- a/src/LibreLancer.Media/AudioManager.cs
++++ b/src/LibreLancer.Media/AudioManager.cs
+@@ -9,6 +9,7 @@
+ using System.Diagnostics;
+ using System.Numerics;
+ using System.Threading;
++using System.Threading.Tasks;
+ using System.Runtime.InteropServices;
+ 
+ namespace LibreLancer.Media;
+@@ -30,6 +31,19 @@
+     public float UpdateTime;
+     public int FreeSources;
+     public int PlayingInstances;
++
++    internal uint SDL3AudioDeviceIdForSmoke => sdlAudio?.DeviceId ?? 0;
++
++    internal Task<bool> ReopenSDL3DeviceForSmoke()
++    {
++        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
++        QueueMessage(new AudioEventMessage
++        {
++            Type = AudioEvent.ReopenSDL3DeviceForSmoke,
++            Completion = completion
++        });
++        return completion.Task;
++    }
+ 
+ 
+     // public API
+@@ -906,6 +920,9 @@
+                     case AudioEvent.MusicStop:
+                         Music.StopInternal(message.Data.X);
+                         break;
++                    case AudioEvent.ReopenSDL3DeviceForSmoke:
++                        message.Completion?.TrySetResult(sdlAudio?.ReopenDefaultDeviceForSmoke() ?? false);
++                        break;
+                     case AudioEvent.Quit:
+                         quitRequested = true;
+                         break;
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -734,6 +734,12 @@
+                     System.Threading.Thread.Sleep(10);
+                 var loopUsedSdl3 = loop.PlayingOnSDL3;
+                 var loopStayedQueued = loopUsedSdl3 && loop.SDL3QueuedBytes > 0;
++                var loopDeviceBeforeReopen = manager.SDL3AudioDeviceIdForSmoke;
++                var loopReopen = manager.ReopenSDL3DeviceForSmoke();
++                var loopDeviceReopened = loopReopen.Wait(TimeSpan.FromSeconds(2)) && loopReopen.Result &&
++                                         manager.SDL3AudioDeviceIdForSmoke != loopDeviceBeforeReopen &&
++                                         loop.Playing && loop.PlayingOnSDL3 && loop.SDL3QueuedBytes > 0;
++                loopStayedQueued &= loopDeviceReopened;
+                 var loopDuration = System.Diagnostics.Stopwatch.StartNew();
+                 while (loopDuration.Elapsed.TotalSeconds < sound.Duration * 2.2)
+                 {
+@@ -745,14 +751,14 @@
+                 timeout.Restart();
+                 while (loop.Playing && timeout.Elapsed < TimeSpan.FromSeconds(2))
+                     System.Threading.Thread.Sleep(10);
+-                if (!loopUsedSdl3 || !loopStayedQueued || !loopStayedActive || loop.Playing)
+-                {
+-                    Console.Error.WriteLine("SDL3 AudioManager loop smoke failed: loop routing, continuity or stop lifecycle was incorrect");
++                if (!loopUsedSdl3 || !loopDeviceReopened || !loopStayedQueued || !loopStayedActive || loop.Playing)
++                {
++                    Console.Error.WriteLine("SDL3 AudioManager loop smoke failed: routing, device rebind, continuity or stop lifecycle was incorrect");
+                     Environment.ExitCode = 1;
+                 }
+                 else
+                 {
+-                    Console.WriteLine("SDL3 AudioManager spatial loop smoke passed: loop survived repeated sample cycles and stopped cleanly");
++                    Console.WriteLine("SDL3 AudioManager spatial loop and device-rebind smoke passed: loop survived device rebind and repeated sample cycles, then stopped cleanly");
+                 }
+ 
+                 using var musicFixture = typeof(Bell).Assembly.GetManifestResourceStream("LibreLancer.ImUI.bell.ogg");
+@@ -781,6 +787,11 @@
+                         Environment.ExitCode = 1;
+                     }
+                     System.Threading.Thread.Sleep(500);
++                    var musicDeviceBeforeReopen = manager.SDL3AudioDeviceIdForSmoke;
++                    var musicReopen = manager.ReopenSDL3DeviceForSmoke();
++                    var musicDeviceReopened = musicReopen.Wait(TimeSpan.FromSeconds(2)) && musicReopen.Result &&
++                                              manager.SDL3AudioDeviceIdForSmoke != musicDeviceBeforeReopen &&
++                                              manager.Music.UsingSDL3 && manager.Music.SDL3QueuedBytes > 0;
+                     var musicStayedQueued = manager.Music.UsingSDL3 && manager.Music.SDL3QueuedBytes > 0;
+                     manager.Music.Stop(0);
+                     timeout.Restart();
+@@ -800,14 +811,14 @@
+                     }
+                     if (oneShotMusicFixture == null || !oneShotMusicUsedSdl3 ||
+                         manager.Music.State != PlayState.Stopped || manager.Music.SDL3QueuedBytes > 0 ||
+-                        !musicStartedOnSdl3 || !musicStayedQueued)
+-                    {
+-                        Console.Error.WriteLine($"SDL3 AudioManager music smoke failed: fixture={oneShotMusicFixture != null}, usedSdl3={oneShotMusicUsedSdl3}, state={manager.Music.State}, queued={manager.Music.SDL3QueuedBytes}, loopStart={musicStartedOnSdl3}, loopRefill={musicStayedQueued}");
++                        !musicStartedOnSdl3 || !musicStayedQueued || !musicDeviceReopened)
++                    {
++                        Console.Error.WriteLine($"SDL3 AudioManager music smoke failed: fixture={oneShotMusicFixture != null}, usedSdl3={oneShotMusicUsedSdl3}, state={manager.Music.State}, queued={manager.Music.SDL3QueuedBytes}, loopStart={musicStartedOnSdl3}, loopRefill={musicStayedQueued}, deviceReopen={musicDeviceReopened}");
+                         Environment.ExitCode = 1;
+                     }
+                     else
+                     {
+-                        Console.WriteLine("SDL3 AudioManager music smoke passed: decoded streams looped, crossfaded, stopped and reached end-of-stream");
++                        Console.WriteLine("SDL3 AudioManager music and device-rebind smoke passed: stream remained queued across device rebind, looped, crossfaded, stopped and reached end-of-stream");
+                     }
+                 }
+             }
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -567,6 +567,11 @@
+   SDL3-Zusage und lokale Prüflogik sind unter
+   [SDL3-Audioevidenz](evidence/renderer/sdl3-data-audio-feasibility-20261101.md#system-default-device-migration)
+   zusammengefasst.
++- [x] Deterministischen SDL3-Geräte-Rebind mit laufendem SFX-Loop und
++  Musikstream auf SDL-Dummy geprüft. Beide Streams blieben nach Öffnen einer
++  neuen logischen Default-Device-Instanz aktiv und mit gefüllter Queue gebunden;
++  der Prozess endete mit Exitcode 0. Das prüft den Wiederanlaufpfad, simuliert
++  aber keinen physischen Geräteverlust. [Messprotokoll](evidence/renderer/sdl3-data-audio-device-rebind-20261101.log)
+ - [x] Die SDL3-Stimmenbegrenzung verwendet dieselbe Prioritätsregel wie der
+   OpenAL-Pfad: Bei 125 belegten SDL3-Stimmen darf ein neuer Sound nur eine
+   Stimme mit niedrigerer Priorität verdrängen; gleiche Priorität behält die
+@@ -574,8 +579,8 @@
+   den vorhandenen Fallback weiterlaufen.
+ - [ ] SDL3 schrittweise als vollständiges produktives Backend für `AudioManager`
+   integrieren. Für Playlistwechsel im echten Spiel, Quellenpriorisierung und
+-  reale Gerätewechsel/-verluste fehlt weiterhin Laufzeitabnahme; die partielle
+-  Integration ist mit synthetischem PCM auf SDL-Dummy und SDL-ALSA/PipeWire ausgeführt. Der
++  reale Gerätewechsel/-verluste fehlt weiterhin Laufzeitabnahme. Der SDL-Dummy-
++  Rebind-Smoke prüft jetzt zusätzlich aktive SFX- und Musikstreams; der
+   Systemausgang war beim Hardwarelauf stummgeschaltet, daher steht der hörende
+   Vergleich weiter aus.
+ - [ ] Vor einer Ablösung mindestens räumliche Stereo-Abmischung sowie Loop-
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -307,6 +307,12 @@
+ device format and stream bindings; if they fail, it opens the system default
+ again and rebinds the active streams.
+ 
+-This is the documented SDL3 contract plus a source-code inspection, not a
+-physical hotplug run. Device unplug/reconnect, route continuity, in-game
+-playlist handoff and audible output still need live acceptance.
++The repeated logical-device rebind path now has a controlled runtime check:
++`--sdl3-audiomanager-smoke` forces a second default-device open while a looping
++SFX stream and later a looping music stream are active. The smoke verifies that
++the logical device ID changes and both SDL queues remain active. It passed with
++`SDL_AUDIO_DRIVER=dummy` and OpenAL unavailable; the log is
++[`sdl3-data-audio-device-rebind-20261101.log`](sdl3-data-audio-device-rebind-20261101.log).
++This does not simulate unplugging a physical device. Device unplug/reconnect,
++route continuity, in-game playlist handoff and audible output still need live
++acceptance.
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -654,5 +654,7 @@
+ Abnahme der räumlichen Abmischung und Playlistwechsel im echten Spiel,
+ Quellenpriorisierung sowie die Laufzeitabnahme von Gerätewechsel und
+ Fehlerbehandlung. SDL3 versucht bei erkanntem Geräte- oder Streamverlust das
+-Standardgerät wieder zu öffnen und aktive Streams neu zu binden. Siehe
++Standardgerät wieder zu öffnen und aktive Streams neu zu binden; ein kontrollierter
++Dummy-Treiber-Smoke bestätigte den Rebind aktiver Loop- und Musikstreams, nicht
++jedoch physischen Hotplug. Siehe
+ [SDL3 TODO](data-client-todo.md#sdl3-für-datenzugriffe-und-audio).
+--- a/patches/series
++++ b/patches/series
+@@ -741,3 +741,4 @@
+ client 2895-report-sdl3-window-resize-dimensions.patch
+ client 2896-use-sdl3-for-client-file-existence-checks.patch
+ client 2897-fix-render-lighting-test-signature.patch
++client 2898-smoke-sdl3-active-stream-device-rebind.patch
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -30,6 +30,7 @@
+ | 2895 | — | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
+ | 2896 | — | Use SDL3 path metadata for client data file-existence checks |
+ | 2897 | — | Update the ambient-light test for the HDR-aware SetLights signature |
++| 2898 | — | Smoke SDL3 device rebinding with active loop and music streams |
+ 
+ Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
+ contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
+@@ -841,3 +842,4 @@
+ | 2895 | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
+ | 2896 | Use SDL3 path metadata for client data file-existence checks |
+ | 2897 | Update the ambient-light test for the HDR-aware SetLights signature |
++| 2898 | Smoke SDL3 device rebinding with active loop and music streams |
+--- /dev/null
++++ b/docs/evidence/renderer/sdl3-data-audio-device-rebind-20261101.log
+@@ -0,0 +1,13 @@
++[Info: 10:01:30] Audio: SDL3 playback device opened at 48000 Hz, 2 channels
++[Info: 10:01:30] Audio: SDL3 handles SFX and music streams; OpenAL remains available as a fallback
++[Info: 10:01:30] Audio: Opening default device
++[Warning: 10:01:30] Audio: alcOpenDevice failed.
++[Info: 10:01:30] Audio: Default device failed, attempting to open first available device
++[Error: 10:01:30] Audio: Unable to open audio device. Sound disabled.
++SDL3 AudioManager smoke passed: synthetic 440 Hz one-shot completed
++SDL3 AudioManager spatial smoke passed: moving mono 3D one-shot completed
++SDL3 AudioManager stereo spatial smoke passed: stereo 3D one-shot completed
++[Info: 10:01:31] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 AudioManager spatial loop and device-rebind smoke passed: loop survived device rebind and repeated sample cycles, then stopped cleanly
++[Info: 10:01:32] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 AudioManager music and device-rebind smoke passed: stream remained queued across device rebind, looped, crossfaded, stopped and reached end-of-stream

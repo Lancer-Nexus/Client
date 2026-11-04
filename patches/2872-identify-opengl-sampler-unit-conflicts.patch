@@ -1,0 +1,107 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+@@ -21,6 +21,8 @@
+     private static delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void> _glGetActiveAttrib;
+     private static delegate* unmanaged<uint,byte*,int> _glGetAttribLocation;
+     private static delegate* unmanaged<uint,void> _glValidateProgram;
++    private static delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void> _glGetActiveUniform;
++    private static delegate* unmanaged<uint,int,int*,void> _glGetUniformiv;
+     private static delegate* unmanaged<uint,uint,int,byte*,void> _glPushDebugGroup;
+     private static delegate* unmanaged<void> _glPopDebugGroup;
+     public static bool RenderDocMaterialMarkersEnabled { get; private set; }
+@@ -138,6 +140,8 @@
+         _glGetActiveAttrib = (delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void>)getProcAddress("glGetActiveAttrib");
+         _glGetAttribLocation = (delegate* unmanaged<uint,byte*,int>)getProcAddress("glGetAttribLocation");
+         _glValidateProgram = (delegate* unmanaged<uint,void>)getProcAddress("glValidateProgram");
++        _glGetActiveUniform = (delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void>)getProcAddress("glGetActiveUniform");
++        _glGetUniformiv = (delegate* unmanaged<uint,int,int*,void>)getProcAddress("glGetUniformiv");
+         var pushDebugGroup = getProcAddress("glPushDebugGroup");
+         if (pushDebugGroup == IntPtr.Zero) pushDebugGroup = getProcAddress("glPushDebugGroupKHR");
+         var popDebugGroup = getProcAddress("glPopDebugGroup");
+@@ -206,6 +210,29 @@
+         ErrorCheck();
+     }
+ 
++    public static (string Name, int Size, int Type, int Location, int Value) GetActiveUniform(uint program, uint index)
++    {
++        int length, size, type;
++        byte* name = stackalloc byte[256];
++        _glGetActiveUniform(program, index, 256, &length, &size, &type, name);
++        ErrorCheck();
++        var uniformName = Encoding.UTF8.GetString(new ReadOnlySpan<byte>(name, length));
++        Span<byte> nameBuffer = stackalloc byte[256];
++        using var utf8 = new UTF8ZHelper(nameBuffer, uniformName);
++        fixed (byte* namePtr = utf8.ToUTF8Z())
++        {
++            var location = _glGetUniformLocation(program, namePtr);
++            ErrorCheck();
++            var value = -1;
++            if (location >= 0)
++            {
++                _glGetUniformiv(program, location, &value);
++                ErrorCheck();
++            }
++            return (uniformName, size, type, location, value);
++        }
++    }
++
+     private static GlDebugProcKHR DebugCallback = DebugCallbackHandler;
+ 
+     private static void DebugCallbackHandler(int source, int type, uint id, int severity, int length, IntPtr message,
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+@@ -133,6 +133,7 @@
+             var currentProgramLinked = -1;
+             var currentProgramAttachedShaders = -1;
+             var shaderAttributes = new StringBuilder();
++            var shaderSamplers = new StringBuilder();
+             var currentProgramValidated = -1;
+             var currentProgramValidationLog = "unavailable";
+             if (currentProgram > 0)
+@@ -146,6 +147,19 @@
+                     if (shaderAttributes.Length > 0) shaderAttributes.Append(';');
+                     shaderAttributes.Append(attribute.Name).Append('@').Append(attribute.Location)
+                         .Append(':').Append(attribute.Size).Append('x').Append(attribute.Type);
++                }
++                GL.GetProgramiv((uint)currentProgram, 0x8B86, out var activeUniformCount); // GL_ACTIVE_UNIFORMS
++                for (uint i = 0; i < activeUniformCount && i < 128; i++)
++                {
++                    var uniform = GL.GetActiveUniform((uint)currentProgram, i);
++                    var isSampler = uniform.Type is >= 0x8B5D and <= 0x8B64 or
++                        >= 0x8DC0 and <= 0x8DC5 or >= 0x8DC9 and <= 0x8DD8 or
++                        >= 0x900C and <= 0x900F or >= 0x9108 and <= 0x910D;
++                    if (!isSampler) continue;
++                    if (shaderSamplers.Length > 0) shaderSamplers.Append(';');
++                    shaderSamplers.Append(uniform.Name).Append('@').Append(uniform.Location)
++                        .Append(':').Append(uniform.Type.ToString("X4"))
++                        .Append("->unit").Append(uniform.Value);
+                 }
+                 try
+                 {
+@@ -227,7 +241,7 @@
+                 $"elementBuffer={requestedElementBuffer}, boundElementBuffer={boundElementBuffer}; " +
+                 $"currentProgram={currentProgram}, linked={currentProgramLinked}, attachedShaders={currentProgramAttachedShaders}, " +
+                 $"validated={currentProgramValidated}, validationLog='{currentProgramValidationLog}', " +
+-                $"shaderAttributes=[{shaderAttributes}]; " +
++                $"shaderAttributes=[{shaderAttributes}], shaderSamplers=[{shaderSamplers}]; " +
+                 $"transformFeedbackActive={transformFeedbackActive}, transformFeedbackPaused={transformFeedbackPaused}; " +
+                 $"attributes=[{vertexAttributes}]; " +
+                 $"startIndex={startIndex}, indexCount={indexElementCount}, allocatedIndices={glElements?.IndexCount ?? 0}, " +
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -807,3 +807,4 @@
+ | 2869 | Log complete OpenGL vertex attributes and geometry mode on draw failure |
+ | 2870 | Log active shader attributes on OpenGL draw failure |
+ | 2871 | Capture OpenGL shader validation status on draw failure |
++| 2872 | Identify OpenGL sampler-unit conflicts on draw failure |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -715,3 +715,4 @@
+ client 2869-log-opengl-attribute-and-program-state.patch
+ client 2870-log-opengl-active-shader-attributes.patch
+ client 2871-log-opengl-program-validation-on-draw-failure.patch
++client 2872-identify-opengl-sampler-unit-conflicts.patch

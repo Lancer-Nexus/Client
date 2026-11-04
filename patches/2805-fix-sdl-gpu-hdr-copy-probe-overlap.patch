@@ -1,0 +1,119 @@
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -1110,10 +1110,12 @@
+                 });
+             var fixtureProbe = prePbrProbe;
+             fixtureProbe.texture = pbrDiffuseTexture;
++            // Keep this RGBA8 probe after the complete 8-byte RGBA16F sample at
++            // offset 40; overlapping these ranges corrupts the reported HDR B/A.
+             SDL3.SDL_DownloadFromGPUTexture(copyPass, fixtureProbe,
+                 new SDL3.SDL_GPUTextureTransferInfo
+                 {
+-                    transfer_buffer = readbackBuffer, offset = 44, pixels_per_row = 0, rows_per_layer = 0
++                    transfer_buffer = readbackBuffer, offset = 48, pixels_per_row = 0, rows_per_layer = 0
+                 });
+             SDL3.SDL_EndGPUCopyPass(copyPass);
+             copyPass = IntPtr.Zero;
+@@ -1571,10 +1573,10 @@
+             var prePbrCenterB = Marshal.ReadByte(mappedPixel, 38);
+             var prePbrCenterA = Marshal.ReadByte(mappedPixel, 39);
+             var sceneProbeHalf = new ReadOnlySpan<Half>((void*)IntPtr.Add(mappedPixel, 40), 4);
+-            var fixtureR = Marshal.ReadByte(mappedPixel, 44);
+-            var fixtureG = Marshal.ReadByte(mappedPixel, 45);
+-            var fixtureB = Marshal.ReadByte(mappedPixel, 46);
+-            var fixtureA = Marshal.ReadByte(mappedPixel, 47);
++            var fixtureR = Marshal.ReadByte(mappedPixel, 48);
++            var fixtureG = Marshal.ReadByte(mappedPixel, 49);
++            var fixtureB = Marshal.ReadByte(mappedPixel, 50);
++            var fixtureA = Marshal.ReadByte(mappedPixel, 51);
+             Console.WriteLine($"SDL_GPU pre-PBR probes: readable corner=({prePbrR},{prePbrG},{prePbrB},{prePbrA}), " +
+                               $"center=({prePbrCenterR},{prePbrCenterG},{prePbrCenterB},{prePbrCenterA}), " +
+                               $"HDR scene=({(float)sceneProbeHalf[0]:F3},{(float)sceneProbeHalf[1]:F3}," +
+diff --git a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+@@ -39,9 +39,11 @@
+   SSAO, and tonemap shaders. Patch 2771 covers SMAA's edge, weight, and
+   neighborhood passes with per-texture samplers. The live `IRenderContext`
+   adapter and visual parity for each shader family remain open.
+-- The default HDR-source smoke still fails its center-pixel expectation:
+-  `(23,118,174,255)` versus `(226,214,230,255)`. The fixture-source control
+-  passes; investigate this HDR probe separately before treating the default
+-  smoke as green.
++- The default HDR-source smoke still fails. Its separate probes now report
++  scene center `(1.600,1.199,1.774,1.000)` and copied center
++  `(23,118,174,255)`; the fixture-source control passes at `(192,172,0,255)`.
++  The prior HDR probe overlapped the RGBA8 fixture probe and corrupted blue and
++  alpha; that diagnostic layout is fixed, but the render-target sampling issue
++  remains open. See [HDR copy probe](sdl-gpu-hdr-copy-probe-20261101.md).
+ - This is synthetic Vulkan evidence; no active NAP manifest or retail scene was
+   used for this check.
+diff --git a/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+@@ -0,0 +1,31 @@
++# SDL_GPU HDR copy probe (2026-11-01)
++
++The live Steam Runtime SDL3 Vulkan smoke still fails when the production copy
++shader samples the RGBA16F scene target. The readable copy target's center is
++`(23,118,174,255)`; the fixture-source control passes at `(192,172,0,255)`.
++The HDR scene center is `(1.600,1.199,1.774,1.000)`, which should produce a
++substantially brighter ACES-mapped result. A temporary raw-sample shader
++diagnostic returned `(20,82,158,255)`, matching the HDR target's clear color
++`(0.08,0.32,0.62)` instead of its rendered center. The production shader was
++restored after this diagnostic.
++
++The investigation also found overlapping CPU readback ranges: the 8-byte
++RGBA16F sample occupied offsets 40–47 while the RGBA8 fixture probe started at
++44. The fixture probe now starts at offset 48, and the corrected HDR value above
++was captured after that fix. This repaired the diagnostic data but did not fix
++the render-target-to-sampler result. The remaining issue is isolated to the
++HDR-target sampling transition or its source binding; no fix is claimed.
++
++Commands:
++
++```sh
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++LANCER_SDL_GPU_COPY_TEXTURE_CONTROL=1 \
++  LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++```
++
++The default command reproduces the HDR center mismatch. The second command
++passes using the uploaded RGBA fixture as the copy shader source. Both runs use
++synthetic data without NAP assets.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1856,3 +1856,12 @@
+ replacement and screenshot channel order on Steam Runtime SDL3/Vulkan. Retail
+ assets, full UI/game rendering, post-processing and other Vulkan drivers remain
+ unverified.
++
++Patch 2805 corrects the SDL_GPU HDR-copy smoke's overlapping readback layout:
++the RGBA16F center now occupies bytes 40–47 and the RGBA8 fixture starts at 48.
++The production HDR center reads `(1.600,1.199,1.774,1.000)`, but the copy target
++still reads `(23,118,174,255)`; an isolated raw-sample diagnostic returned the
++HDR clear color instead. The fixture-source control passes. This narrows the
++remaining failure to the HDR render-target sampling transition or source
++binding, without claiming a renderer fix. See
++[SDL_GPU HDR copy probe](evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md).
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -739,3 +739,4 @@
+ | 2802 | Add experimental SDL_GPU Vulkan client selection |
+ | 2803 | Record Steam Runtime SDL_GPU MSAA and swapchain-blit smoke |
+ | 2804 | Validate live SDL_GPU context presentation and screenshot readback |
++| 2805 | Fix SDL_GPU HDR copy smoke readback probe overlap |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -647,3 +647,4 @@
+ client 2802-add-experimental-sdl-gpu-vulkan-client-selection.patch
+ client 2803-record-steam-runtime-sdl-gpu-msaa-smoke.patch
+ client 2804-validate-live-sdl-gpu-context-presentation.patch
++client 2805-fix-sdl-gpu-hdr-copy-probe-overlap.patch

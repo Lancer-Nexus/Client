@@ -1,0 +1,273 @@
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -624,6 +624,10 @@
+         SDL3GpuTexture? pbrDiffuseTextureOwner = null;
+         SDL3GpuTexture? alphaCutoutTextureOwner = null;
+         SDL3GpuTexture? occludedTextureOwner = null;
++        SDL3GpuTexture? realDiffuseTextureOwner = null;
++        SDL3GpuTexture? realNormalTextureOwner = null;
++        SDL3GpuTexture? realRoughnessTextureOwner = null;
++        SDL3GpuTexture? realMetallicTextureOwner = null;
+         SDL3GpuWindowBinding? swapchain = null;
+         SDL3GpuWorkQueue? gpuWorkQueue = null;
+         try
+@@ -729,22 +733,30 @@
+             Console.WriteLine("Uploaded SDL_GPU RGBA8 diffuse fixture for production PBR draws.");
+             if (realDiffuseDds != null)
+             {
+-                (realDiffuseTexture, realDiffuseUploadBuffer) = CreateDdsTexture(device, uploads, realDiffuseDds);
++                (realDiffuseTextureOwner, realDiffuseUploadBuffer) = CreateDdsTexture(device, uploads,
++                    gpuWorkQueue!, realDiffuseDds);
++                realDiffuseTexture = realDiffuseTextureOwner.Handle;
+                 Console.WriteLine("Uploaded the real MAT diffuse compressed texture and mip chain to SDL_GPU.");
+             }
+             if (realNormalDds != null)
+             {
+-                (realNormalTexture, realNormalUploadBuffer) = CreateDdsTexture(device, uploads, realNormalDds);
++                (realNormalTextureOwner, realNormalUploadBuffer) = CreateDdsTexture(device, uploads,
++                    gpuWorkQueue!, realNormalDds);
++                realNormalTexture = realNormalTextureOwner.Handle;
+                 Console.WriteLine("Uploaded the NAP Surface BC5 normal map and mip chain to SDL_GPU.");
+             }
+             if (realRoughnessDds != null)
+             {
+-                (realRoughnessTexture, realRoughnessUploadBuffer) = CreateDdsTexture(device, uploads, realRoughnessDds);
++                (realRoughnessTextureOwner, realRoughnessUploadBuffer) = CreateDdsTexture(device, uploads,
++                    gpuWorkQueue!, realRoughnessDds);
++                realRoughnessTexture = realRoughnessTextureOwner.Handle;
+                 Console.WriteLine("Uploaded the NAP Surface BC4 roughness map and mip chain to SDL_GPU.");
+             }
+             if (realMetallicDds != null)
+             {
+-                (realMetallicTexture, realMetallicUploadBuffer) = CreateDdsTexture(device, uploads, realMetallicDds);
++                (realMetallicTextureOwner, realMetallicUploadBuffer) = CreateDdsTexture(device, uploads,
++                    gpuWorkQueue!, realMetallicDds);
++                realMetallicTexture = realMetallicTextureOwner.Handle;
+                 Console.WriteLine("Uploaded the NAP Surface BC4 metallic map and mip chain to SDL_GPU.");
+             }
+             (occludedTexture, occludedTextureUploadBuffer) = CreateNormalTexture(device, uploads, 153, 153);
+@@ -1498,6 +1510,10 @@
+                         occludedTextureOwner.Dispose();
+                         occludedTexture = IntPtr.Zero;
+                     }
++                    RetireTexture(ref realDiffuseTextureOwner, ref realDiffuseTexture);
++                    RetireTexture(ref realNormalTextureOwner, ref realNormalTexture);
++                    RetireTexture(ref realRoughnessTextureOwner, ref realRoughnessTexture);
++                    RetireTexture(ref realMetallicTextureOwner, ref realMetallicTexture);
+                     if (normalSamplerOwner != null)
+                     {
+                         normalSamplerOwner.Dispose();
+@@ -2340,8 +2356,8 @@
+         return (texture, transfer);
+     }
+ 
+-    private static unsafe (IntPtr Texture, IntPtr TransferBuffer) CreateDdsTexture(IntPtr device,
+-        SDL3GpuUploadBatch uploads, byte[] ddsData)
++    private static unsafe (SDL3GpuTexture Texture, IntPtr TransferBuffer) CreateDdsTexture(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, byte[] ddsData)
+     {
+         using var stream = new MemoryStream(ddsData, writable: false);
+         var mips = LibreLancer.ImageLib.DDS.ImageFromStream(stream);
+@@ -2447,7 +2463,9 @@
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+             throw;
+         }
+-        return (texture, transfer);
++        return (new SDL3GpuTexture(device, texture, workQueue, format,
++            SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER,
++            (uint)mips[0].Width, (uint)mips[0].Height, 1, (uint)mips.Length), transfer);
+     }
+ 
+     private static unsafe void ClearShadowDepth(IntPtr commandBuffer, IntPtr depthTexture,
+@@ -2664,6 +2682,15 @@
+         handle = IntPtr.Zero;
+     }
+ 
++    private static void RetireTexture(ref SDL3GpuTexture? owner, ref IntPtr handle)
++    {
++        if (owner == null)
++            return;
++        owner.Dispose();
++        owner = null;
++        handle = IntPtr.Zero;
++    }
++
+     private static InvalidOperationException Failure(string message)
+     {
+         var error = SDL3.SDL_GetError();
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -3,6 +3,7 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System;
++using System.Buffers.Binary;
+ using System.Collections.Generic;
+ using System.IO;
+ using System.Linq;
+@@ -608,6 +609,13 @@
+                 hideWindowBeforeAcquire: true);
+             return;
+         }
++        if (args.Length == 1 && args[0] == "--sdl-gpu-dds-upload-smoke")
++        {
++            Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
++                D3DFVF.XYZ | D3DFVF.NORMAL | D3DFVF.TEX1).GetVertexDeclaration(),
++                realDiffuseDds: CreateSyntheticDxt1MipDds());
++            return;
++        }
+         if (args.Length == 1 && args[0] == "--sdl-gpu-pbr-spotlight-smoke")
+         {
+             Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
+@@ -792,6 +800,7 @@
+             Console.WriteLine("       Standalone capture option: --pause-after-space-load (freeze simulation without opening the pause menu)");
+             Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (standalone capture after 120 fixed particle-render updates with deterministic per-effect randomness)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
++            Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dds-upload-smoke (compressed two-mip DDS upload and retirement test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+             Console.WriteLine("       Renderer shadow diagnostic: --sdl-gpu-pbr-alpha-shadow-smoke (production alpha-cutout depth caster and PBR shadow receiver pixel check)");
+@@ -943,6 +952,32 @@
+         }, () => game?.Crashed());
+     }
+ 
++    private static byte[] CreateSyntheticDxt1MipDds()
++    {
++        // Two mip levels, each containing one valid 4x4 DXT1 block.
++        var dds = new byte[128 + 8 + 8];
++        var header = dds.AsSpan(0, 128);
++        BinaryPrimitives.WriteUInt32LittleEndian(header, 0x20534444); // "DDS "
++        BinaryPrimitives.WriteUInt32LittleEndian(header[4..], 124);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[8..], 0x000A1007); // caps, dimensions, pixel format, linear size, mip count
++        BinaryPrimitives.WriteUInt32LittleEndian(header[12..], 4);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[16..], 4);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[20..], 8);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[28..], 2);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[76..], 32);
++        BinaryPrimitives.WriteUInt32LittleEndian(header[80..], 4); // FOURCC
++        BinaryPrimitives.WriteUInt32LittleEndian(header[84..], 0x31545844); // DXT1
++        BinaryPrimitives.WriteUInt32LittleEndian(header[108..], 0x00401008); // texture, complex, mipmap
++
++        // RGB565 yellow/red endpoints, all texels select the yellow endpoint.
++        dds[128] = 0xC0;
++        dds[129] = 0xCC;
++        dds[130] = 0xEF;
++        dds[131] = 0x7B;
++        Array.Copy(dds, 128, dds, 136, 8);
++        return dds;
++    }
++
+     private static VertexDeclaration? ResolveAuditVertexDeclaration(string shaderBundle) => shaderBundle switch
+     {
+         "Basic_FVF" or "PBR" => new FVFVertex(
+diff --git a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+@@ -32,13 +32,20 @@
+ default smoke; the optional skinned DFM path also wraps its vertex and storage
+ buffers. Transfer buffers remain staging allocations and are released after
+ the queue is idle.
++Patch 2744 extends `SDL3GpuTexture` ownership to parsed compressed DDS textures
++and their full mip chains. The new `--sdl-gpu-dds-upload-smoke` command builds a
++synthetic two-level DXT1 file in memory and sends both mips through one upload
++batch; this verifies parsing, BC1 format mapping, texture metadata, sampling
++and deferred release without requiring a Retail/NAP installation.
+ 
+-The Release client built successfully (`lancer.csproj`, 169 warnings, zero
+-errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
++The Release client built successfully (`lancer.csproj`, 22 projects, zero
++warnings and errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
+ driver: it acquired the 640×360 swapchain, drew the embedded production PBR
+ variant, and passed the HDR/LDR color-space readback. It also completed the
+-depth-tested indexed draw and shadow readback. The log reported one copy batch
+-containing five uploads. A second invocation hid the
++depth-tested indexed draw and shadow readback. Its copy batch contained five
++uploads. The DDS fixture smoke passed with seven texture/buffer uploads,
++including both DXT1 mip levels, and PBR/HDR-LDR readback at sRGB `(202, 151, 0)`.
++A second invocation hid the
+ window before acquisition; SDL_GPU returned no drawable swapchain image and
+ the smoke skipped rendering and exited successfully. This validates the
+ non-drawable-window branch, but does not reproduce an operating-system minimize
+@@ -61,8 +68,8 @@
+ 
+ Artifacts and identities:
+ 
+-- Release `LibreLancer.Base.dll` SHA-256: `d20512dfece405b42e16c65f225c3aa382a6b1d37719e98213da8bccaaa74ada`
+-- Release `lancer.dll` SHA-256: `1f8e10fdfe1dc6aa70e7a24f7ec7e7ae31b0e0858dd20c64961165f3933eaaef`
++- Release `LibreLancer.Base.dll` SHA-256: `7ea4c7cd38d520f2e337c008b614a9fb473affadd1f6c303983b40b71f656284`
++- Release `lancer.dll` SHA-256: `2b40720e4de5d5b627f63b5fa86ec9cfb94562cc8eca5256382e975853d2465d`
+ - SDL3 library SHA-256: `34bf2a62cb60030c184d842f0e87a49e9f1f17e680da234822a7cfbd10dac6b5`
+ - Drawable smoke output SHA-256: not captured as a file in this run
+ - Non-drawable smoke output SHA-256: not captured as a file in this run
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -19,7 +19,7 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` record usage/format, dimensions and deferred ownership for probe resources; the smoke covers synthetic vertex/index and texture uploads. DDS-backed typed textures, uniform buffers, render targets and public backend interfaces remain. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Uniform/storage buffer update contracts, render targets and public backend interfaces remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | State cache and immutable SDL_GPU pipeline selection; validate unsupported combinations explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+@@ -30,10 +30,10 @@
+ 1. Add an explicit backend selection/factory in `SDL3Game` while retaining the
+    current OpenGL default; initialize and shut down one owned SDL_GPU device and
+    swapchain without yet routing game draws through it.
+-2. Complete typed resource wrappers for DDS textures, uniform/storage buffers
+-   and render targets, then route all creation/destruction through the validated
++2. Complete resource contracts for uniform buffers, dynamic updates and
++   render targets, then route live creation/destruction through the validated
+    upload batch and deferred-retirement queue. Current wrappers are verified
+-   only by the diagnostic path.
++   only by the diagnostic path; the DDS runtime check uses a synthetic fixture.
+ 3. Implement shader binding, pipeline/state translation, render-pass recording
+    and draw commands behind `IRenderContext`.
+ 4. Add render-target resolve, readback, resize and presentation; then run the
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -701,12 +701,15 @@
+    Freigabe hinter dem letzten GPU-Gebrauch ein.
+    Patch 2743 ergänzt `SDL3GpuBuffer` mit Nutzungsflags, Byte-Größe und Fence-
+    Freigabe für Vertex-, Index- und optionalen DFM-Storage-Buffer.
++   Patch 2744 erweitert den Texture-Owner auf komprimierte DDS-Mipketten; ein
++   synthetischer zweistufiger DXT1-Lauf besteht Parsing, BC1-Upload und PBR-
++   Readback. Der Retail-/NAP-DDS-Pfad braucht weiterhin einen assetbasierten Lauf.
+    Der Smoke bestätigt, dass dieser verzögerte Freigabe-Callback vor dem
+    Ressourcenabbau ausgeführt wird. Ein verborgenes Fenster mit nicht drawable
+    Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
+    OS-Minimierungsereignis, die Integration in den Live-Client und ein
+    vollständiger GPU-Kommandopfad sind weiterhin offen.
+-   Upload-Batch, Fence-Warteschlange und Buffer-/Fixture-Texturwrapper sind
++   Upload-Batch, Fence-Warteschlange und Buffer-/Texturwrapper sind
+    Diagnosepfade, noch keine allgemeinen Renderer-Ressourcenverwalter. Als nächstes kommt eine optionale
+    Backend-Auswahl in `SDL3Game` mit eigenem SDL_GPU-Device-/Fensterlebenszyklus;
+    danach werden Ressourcen und Pipeline-/Pass-Abbildung in den Live-Client
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 580 Client entries, five Protocol patches and two
++The active series contains 581 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -678,3 +678,4 @@
+ | 2741 | Own SDL_GPU resource handles until their retirement fences complete |
+ | 2742 | Track SDL_GPU texture metadata and defer fixture texture release |
+ | 2743 | Own typed SDL_GPU buffers through their queue completion fences |
++| 2744 | Track compressed DDS mip chains as owned SDL_GPU textures |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -586,3 +586,4 @@
+ client 2741-own-sdl-gpu-resource-handles.patch
+ client 2742-track-sdl-gpu-texture-resources.patch
+ client 2743-own-sdl-gpu-buffers.patch
++client 2744-track-sdl-gpu-dds-textures.patch

@@ -1,0 +1,243 @@
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -64,14 +64,24 @@
+         return a.LastUse < b.FirstUse || b.LastUse < a.FirstUse;
+     }
+ 
+-    private static bool CanBeTransient(SystemRenderResourceDescription description) =>
+-        description.Owner == SystemRenderResourceOwner.Renderer &&
+-        description.Aspect == SystemRenderResourceAspect.Color &&
+-        (description.Usage & SystemRenderResourceUsage.ColorAttachment) != 0 &&
+-        description.Extent is SystemRenderResourceExtentKind.Framebuffer or
+-            SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled &&
+-        description.Resolve == SystemRenderResourceResolveBehavior.None &&
+-        description.BackingCount == 1;
++    private static bool CanBeTransient(SystemRenderResourceDescription description)
++    {
++        if (description.Owner != SystemRenderResourceOwner.Renderer ||
++            description.Resolve != SystemRenderResourceResolveBehavior.None || description.BackingCount != 1)
++            return false;
++
++        var colorTarget = description.Aspect == SystemRenderResourceAspect.Color &&
++            (description.Usage & SystemRenderResourceUsage.ColorAttachment) != 0 &&
++            description.Extent is SystemRenderResourceExtentKind.Framebuffer or
++                SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled;
++        var sampleableDepthTarget = description.Aspect == SystemRenderResourceAspect.Depth &&
++            (description.Usage & (SystemRenderResourceUsage.DepthStencilAttachment |
++                                  SystemRenderResourceUsage.Sampled)) ==
++            (SystemRenderResourceUsage.DepthStencilAttachment | SystemRenderResourceUsage.Sampled) &&
++            description.Format == SystemRenderAttachmentFormat.DepthTexture &&
++            description.Extent == SystemRenderResourceExtentKind.ShadowAtlas;
++        return colorTarget || sampleableDepthTarget;
++    }
+ 
+     private static bool SameAllocationRequirements(SystemRenderResourceDescription a,
+         SystemRenderResourceDescription b) =>
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -62,15 +62,27 @@
+             for (var slot = 0; slot < plan.SlotCount; slot++)
+             {
+                 var description = plan.GetSlotDescription(slot);
+-                ValidateColorDescription(description);
+                 if (!SystemRenderResourceExtentResolver.TryResolve(description, extents, out var dimensions))
+                     throw new NotSupportedException(
+                         $"Render resource '{description.Id}' has no resolvable allocation extent.");
+-                var format = ResolveColorFormat(description);
+                 var members = GetSlotMembers(plan, slot);
+                 if (members.Length == 0)
+                     throw new InvalidOperationException($"Allocation slot {slot} has no logical resources.");
+ 
++                if (IsSampleableDepthTexture(description))
++                {
++                    ValidateDepthTextureDescription(description);
++                    var depthTarget = scope.Own(Allocate(members[0],
++                        () => new RenderTarget2D(context, dimensions.Width, dimensions.Height, SurfaceFormat.Depth),
++                        allocationFailure));
++                    foreach (var member in members)
++                        targets.Add(member, depthTarget);
++                    targetCreated?.Invoke(depthTarget);
++                    continue;
++                }
++
++                ValidateColorDescription(description);
++                var format = ResolveColorFormat(description);
+                 var auxiliary = GetAuxiliaryAttachments(members[0]);
+                 for (var i = 1; i < members.Length; i++)
+                     if (GetAuxiliaryAttachments(members[i]) != auxiliary)
+@@ -189,6 +201,21 @@
+         return members.ToArray();
+     }
+ 
++    private static bool IsSampleableDepthTexture(SystemRenderResourceDescription description) =>
++        description.Aspect == SystemRenderResourceAspect.Depth &&
++        description.Format == SystemRenderAttachmentFormat.DepthTexture;
++
++    private static void ValidateDepthTextureDescription(SystemRenderResourceDescription description)
++    {
++        var requiredUsage = SystemRenderResourceUsage.DepthStencilAttachment | SystemRenderResourceUsage.Sampled;
++        if (!IsSampleableDepthTexture(description) || description.Extent != SystemRenderResourceExtentKind.ShadowAtlas ||
++            (description.Usage & requiredUsage) != requiredUsage ||
++            description.Samples != SystemRenderSampleCount.Single ||
++            description.Resolve != SystemRenderResourceResolveBehavior.None || description.BackingCount != 1)
++            throw new NotSupportedException(
++                $"Render resource '{description.Id}' is not a supported single-sample shadow depth texture.");
++    }
++
+     private static void ValidateColorDescription(SystemRenderResourceDescription description)
+     {
+         if (description.Aspect != SystemRenderResourceAspect.Color ||
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -121,11 +121,13 @@
+         private readonly DirectionalShadowCamera shadowCamera = new();
+         private readonly DirectionalShadowCamera shadowFarCamera = new();
+         private readonly RendererTargetResources rendererTargetResources = new();
+-        private RenderTarget2D? shadowTarget
+-        {
+-            get => rendererTargetResources.Get<RenderTarget2D>(nameof(shadowTarget));
+-            set => rendererTargetResources.Set(nameof(shadowTarget), value);
+-        }
++        private SystemRenderResourceTargetSet? shadowTargets
++        {
++            get => rendererTargetResources.Get<SystemRenderResourceTargetSet>(nameof(shadowTargets));
++            set => rendererTargetResources.Set(nameof(shadowTargets), value);
++        }
++        private RenderTarget2D? shadowTarget =>
++            shadowTargets?.GetTarget(SystemRenderResourceId.ShadowDepth);
+         private bool shadowTargetAllocationFailed;
+         public string ShadowMapStatus { get; private set; } = "disabled";
+         private bool shadowCasterDiagnosticsLogged;
+@@ -1429,7 +1431,7 @@
+             if (!Settings.RenderShadows)
+             {
+                 ShadowMapStatus = "disabled";
+-                shadowTarget = null;
++                shadowTargets = null;
+                 shadowTargetAllocationFailed = false;
+                 return false;
+             }
+@@ -1500,10 +1502,17 @@
+             {
+                 try
+                 {
+-                    shadowTarget = new RenderTarget2D(rstate, ShadowMapResolution, ShadowMapResolution * ShadowCascadeCount,
+-                        SurfaceFormat.Depth);
+-                }
+-                catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
++                    var graph = new SystemRenderPassGraph();
++                    graph.AddPass(SystemRenderPass.ShadowMap, static () => { });
++                    var allocations = SystemRenderResourceAllocationPlan.Create(
++                        graph.AnalyzeResourceLifetimes(), includeConditional: true);
++                    var extents = new SystemRenderResourceExtentContext(
++                        ShadowMapResolution, ShadowMapResolution, ShadowMapResolution, ShadowMapResolution,
++                        ShadowMapResolution, ShadowCascadeCount);
++                    shadowTargets = SystemRenderResourceTargetSet.Create(rstate, allocations, extents);
++                }
++                catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or
++                                           ArgumentException or RenderResourceAllocationException)
+                 {
+                     shadowTargetAllocationFailed = true;
+                     ShadowMapStatus = "shadow target unavailable";
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -512,6 +512,32 @@
+         AssertExtent(SystemRenderResourceId.BloomBlurredColor, halfResolution, 240, 136);
+         AssertExtent(SystemRenderResourceId.BloomMediumBlurredColor, halfResolution, 120, 68);
+         AssertExtent(SystemRenderResourceId.BloomWideBlurredColor, halfResolution, 60, 34);
++    }
++
++    [Fact]
++    public void ShadowAtlasDepthTextureUsesTheRendererAllocationPlan()
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddPass(SystemRenderPass.ShadowMap, static () => { });
++        var lifetimes = graph.AnalyzeResourceLifetimes();
++        Assert.True(lifetimes.TryGet(SystemRenderResourceId.ShadowDepth, out var lifetime));
++        Assert.True(lifetime.IsConditional);
++        Assert.True(lifetimes.CanAllocateTransient(SystemRenderResourceId.ShadowDepth,
++            includeConditional: true));
++        var plan = SystemRenderResourceAllocationPlan.Create(lifetimes, includeConditional: true);
++        Assert.Single(plan.Allocations.ToArray());
++        Assert.Equal(SystemRenderResourceId.ShadowDepth, plan.Allocations[0].Resource);
++
++        using var context = new RenderContext(new NullRenderContext());
++        using var targets = SystemRenderResourceTargetSet.Create(context, plan,
++            new SystemRenderResourceExtentContext(640, 360, 640, 360, 1024, 2));
++        var target = targets.GetTarget(SystemRenderResourceId.ShadowDepth);
++
++        Assert.Equal((1024, 2048), (target.Width, target.Height));
++        Assert.Equal(SurfaceFormat.Depth, target.Texture.Format);
++        Assert.True(target.HasDepth);
++        Assert.Null(target.DepthBuffer);
++        Assert.True(targets.EstimatedMemoryBytes > 0);
+     }
+ 
+     [Fact]
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -616,10 +616,14 @@
+    UI hängen und lieferte keinen Frame. Der Fehlerbericht steht im selben
+    [Bloom-Frame-Graph-Laufzeitnachweis]
+    (evidence/renderer/bloom-framegraph-runtime-20261031/README.md). RTX-Start,
+-   visuelle Qualitäts-/Performanceabnahme, tatsächliche Speicherersparnis sowie
+-   weitere Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
+-   Synchronisierung und GPU-Freigabe bleiben offen. SDL_GPU besitzt weiterhin
+-   nur einen separaten Diagnosepfad.
++   Patch 2715 erweitert den Target-Allocator um samplebare Depth-Texturen und
++   migriert den zweistufigen Shadow-Atlas des `SystemRenderer` auf den
++   Frame-Graph-Ressourcenplan. Null-Backend-Tests prüfen Depth-Format, Atlasmaß
++   und bedingte Eligibility. Die Soft-Particle-Depth-Textur, native
++   Schattenlaufzeit und tatsächliche Speicherersparnis bleiben offen. Weitere
++   Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
++   Synchronisierung und GPU-Freigabe bleiben ebenfalls offen. SDL_GPU besitzt
++   weiterhin nur einen separaten Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -137,10 +137,17 @@
+ declared D24S8 backing. The Null backend allocation and attachment contracts
+ are covered; this is not evidence of native GPU rendering or memory savings.
+ 
+-This is an allocation contract inventory, not a resolved allocation plan.
+-Detailed mip/layer views, unsupported backend format resolution, conditional
+-failure recovery, synchronization, GPU retirement, and migrating the remaining
+-renderer targets are still outstanding. No sharing occurs for current SMAA
++Patch 2715 adds sampleable depth-texture allocations to the target set and
++moves the `SystemRenderer` shadow atlas into the graph-derived plan for the
++`ShadowMap` pass. The backend target remains a depth texture with the resolved
++shadow-atlas extent; Null-backend tests cover its 1024×2048 sample allocation.
++The soft-particle depth target and other direct renderer targets have not yet
++migrated.
++
++This remains an allocation contract inventory, not a resolved multi-subresource
++plan. Mip/layer views, unsupported backend format resolution, conditional
++failure recovery, synchronization, GPU retirement, and remaining renderer
++target migrations are still outstanding. No sharing occurs for current SMAA
+ targets because their lifetimes overlap; production memory savings have not
+ been demonstrated.
+ 
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 551 Client entries, five Protocol patches and two
++The active series contains 552 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -649,3 +649,4 @@
+ | 2712 | Record native Intel Bloom frame and NVIDIA startup attempt |
+ | 2713 | Test Bloom frame-graph fallback on backend target allocation failure |
+ | 2714 | Cancel stale GPU retirement callbacks after failed submissions |
++| 2715 | Allocate the directional shadow atlas through the render-resource plan |
+--- a/patches/series
++++ b/patches/series
+@@ -557,3 +557,4 @@
+ client 2712-record-native-intel-bloom-frame-and-nvidia-startup-attempt.patch
+ client 2713-test-bloom-frame-graph-allocation-failure-fallback.patch
+ client 2714-cancel-stale-gpu-retirement-callbacks.patch
++client 2715-allocate-shadow-atlas-through-render-resource-plan.patch

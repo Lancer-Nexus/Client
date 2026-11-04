@@ -1,6 +1,6 @@
 # Client patch groups
 
-The active series contains 501 Client entries, five Protocol patches and two
+The active series contains 777 Client entries, five Protocol patches and two
 native patches. Client patches 2500–2660 are consolidated into eight source
 bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
 preserves the integration, upstream compatibility fixes, tests and project
@@ -22,6 +22,19 @@ The active source bundles cover these ranges:
 | 2662 | — | Sync event participant contract documentation into the Client Protocol copy |
 | 2663 | 2663 | Highlight exact character mentions in Gateway chat with a configurable, persisted color |
 | 2664 | 2664 | Propagate parallel worker exceptions and log server world-update failure context |
+| 2890 | — | Reconcile SDL3 data-access and audio migration status with the current implementation and remaining acceptance work |
+| 2891 | — | Use SDL3 filesystem metadata and directory creation for client data folders |
+| 2892 | — | Reconcile stale SDL3 migration statements in the renderer roadmap |
+| 2893 | — | Record a fresh SDL_GPU offscreen renderer-context smoke |
+| 2894 | — | Record SDL3 OpenGL/Vulkan X11 render-context comparison and ICD resize findings |
+| 2895 | — | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
+| 2896 | — | Use SDL3 path metadata for client data file-existence checks |
+| 2897 | — | Update the ambient-light test for the HDR-aware SetLights signature |
+| 2898 | — | Smoke SDL3 device rebinding with active loop and music streams |
+| 2899 | — | Measure SDL3 and OpenAL Soft spatial panning with a controlled loopback probe |
+| 2900 | — | Use SDL3 enumeration for shallow loose-VFS directory listings |
+| 2901 | — | Add SDL3 and .NET directory enumeration runtime smokes |
+| 2902 | — | Finish SDL3 data access and preserve OpenAL HRTF in automatic audio backend selection |
 
 Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
 contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
@@ -627,3 +640,298 @@ jump-gate route.
 | 2690 | Age chat messages with session update |
 | 2691 | Retry transient character snapshot writes |
 | 2692 | Reject event presence without an active Gateway lease token |
+| 2693 | Record the Retail asteroid-band fade data flow and required visual comparison |
+| 2694 | Audit resource-allocation prerequisites for backend-neutral render graphs |
+| 2695 | Inventory Retail asteroid-band fade profiles for controlled comparisons |
+| 2696 | Apply Retail asteroid-band fade curves and correct band height |
+| 2697 | Introduce typed logical resources for render-graph contracts |
+| 2698 | Migrate render-graph dependency analysis to typed resource sets |
+| 2699 | Declare backend-neutral render-resource allocation requirements |
+| 2700 | Separate resolved scene and post-process color resources |
+| 2701 | Schedule post-process stages in the SystemRenderer frame graph |
+| 2702 | Schedule SMAA GPU subpasses as individual frame-graph actions |
+| 2703 | Analyze conservative render-resource lifetimes and alias candidates |
+| 2704 | Schedule Bloom extraction and blur subpasses in the frame graph |
+| 2705 | Plan backend-neutral slots for compatible transient render resources |
+| 2706 | Allocate SMAA attachments from the render-resource target plan |
+| 2707 | Correct Bloom resource extent resolution |
+| 2708 | Allocate Bloom frame targets through the resource plan |
+| 2709 | Record Bloom frame-graph OpenGL NAP runtime smoke |
+| 2710 | Verify render-resource target cleanup after injected allocation failure |
+| 2711 | Handle backend render-target allocation failures in Bloom |
+| 2712 | Record native Intel Bloom frame and NVIDIA startup attempt |
+| 2713 | Test Bloom frame-graph fallback on backend target allocation failure |
+| 2714 | Cancel stale GPU retirement callbacks after failed submissions |
+| 2715 | Allocate the directional shadow atlas through the render-resource plan |
+| 2716 | Allocate the soft-particle depth target through the render-resource plan |
+| 2717 | Allocate the SSAO depth target through the render-resource plan |
+| 2718 | Record graph-allocated depth targets in the NAP runtime smoke |
+| 2719 | Route typed depth-target failures through the SSAO fallback |
+| 2720 | Test antialias target fallback after injected allocation failures |
+| 2721 | Record remaining direct postprocess target allocations |
+| 2722 | Allocate the SSAO output through the render-resource plan |
+| 2723 | Route standalone Bloom execution through planned targets |
+| 2724 | Allocate antialias resolve and tone-map outputs through the plan |
+| 2725 | Allocate antialias scene color and depth through the plan |
+| 2726 | Allocate the multisample scene target through the plan |
+| 2727 | Wait for GPU completion before replacing renderer targets |
+| 2728 | Add native OpenGL MSAA resize and resolve smoke |
+| 2729 | Verify OpenGL HDR MSAA resolve and tone mapping in the native smoke |
+| 2730 | Verify actual SDL window resizing in the OpenGL render-target smoke |
+| 2731 | Verify HDR MSAA and tone mapping across target resize sizes |
+| 2732 | Record the renewed retail atmosphere Fade trace |
+| 2733 | Clarify the unresolved retail BeamBolt scale argument |
+| 2734 | Record the Retail-NAP renderer runtime smoke |
+| 2735 | Trace the Retail BeamBolt scale value to object fields |
+| 2736 | Retire replaced soft-particle depth target before allocation |
+| 2737 | Record the soft-particle full-renderer resize smoke |
+| 2738 | Establish SDL_GPU upload, window, and command-buffer ownership |
+| 2739 | Audit the SDL_GPU render-context contract and integration sequence |
+| 2740 | Defer SDL_GPU resource retirement until queue fences complete |
+| 2741 | Own SDL_GPU resource handles until their retirement fences complete |
+| 2742 | Track SDL_GPU texture metadata and defer fixture texture release |
+| 2743 | Own typed SDL_GPU buffers through their queue completion fences |
+| 2744 | Track compressed DDS mip chains as owned SDL_GPU textures |
+| 2745 | Validate SDL_GPU uniform pushes against reflected shader slots |
+| 2746 | Map reflected SDL_GPU uniform bindings to push slots |
+| 2747 | Drive SDL_GPU PBR uniform pushes from reflected bindings |
+| 2748 | Record reflected SDL_GPU uniform block sizes in shader metadata |
+| 2749 | Cache and push size-aware SDL_GPU uniform blocks |
+| 2750 | Implement SDL_GPU IShader ownership and uniform pushes |
+| 2751 | Own SDL_GPU graphics pipelines through queue retirement |
+| 2752 | Translate SDL_GPU graphics state |
+| 2753 | Cache SDL_GPU graphics pipelines |
+| 2754 | Record SDL_GPU render passes |
+| 2755 | Bind SDL_GPU samplers by reflection |
+| 2756 | Serialize typed SDL_GPU resource bindings |
+| 2757 | Translate SDL_GPU primitive topology |
+| 2758 | Own SDL_GPU frame acquisition and submission |
+| 2759 | Separate SDL_GPU descriptor and resource slots |
+| 2760 | Bind paired SDL_GPU separate samplers by reflection |
+| 2761 | Set valid disabled SDL_GPU blend factors |
+| 2762 | Use readable color targets for SDL_GPU production smoke readback |
+| 2763 | Probe uploaded SDL_GPU copy-source texture data |
+| 2764 | Exclude cluster-only Events presence tests from standalone builds |
+| 2765 | Bind SDL_GPU sampled textures as combined image samplers |
+| 2766 | Match SDL_GPU copy fixture smoke expectation to its source |
+| 2767 | Compile production PBR samplers as combined SDL_GPU bindings |
+| 2768 | Use combined sampled-image bindings across renderer shaders |
+| 2769 | Record SDL_GPU Vulkan pipeline audit and remaining gaps |
+| 2770 | Audit SDL_GPU pipelines in Base postprocessing shaders |
+| 2771 | Bind SMAA textures with per-resource SDL_GPU samplers |
+| 2772 | Share SDL_GPU buffer creation and staging uploads |
+| 2773 | Dispose renderer backends and native contexts |
+| 2774 | Enforce SDL_GPU resource device ownership |
+| 2775 | Implement SDL_GPU frame sessions, texture uploads and pipeline state |
+| 2776 | Bind SDL_GPU texture wrappers to reflected samplers |
+| 2777 | Add SDL_GPU offscreen render-target sessions |
+| 2778 | Blit SDL_GPU offscreen targets in-frame |
+| 2779 | Select SDL_GPU depth formats per device |
+| 2780 | Match SDL_GPU pipeline depth formats to attachments |
+| 2781 | Translate SDL_GPU stencil pipeline state |
+| 2782 | Enable SDL_GPU depth-only draw passes |
+| 2783 | Add SDL_GPU cubemap texture uploads |
+| 2784 | Resolve SDL_GPU engine texture slots |
+| 2785 | Provide SDL_GPU texture slots to frame sessions |
+| 2786 | Preserve SDL_GPU sampler-unit metadata in shader bundles |
+| 2787 | Validate SDL_GPU sampler-slot metadata in shader bundles |
+| 2788 | Blit SDL_GPU targets into the active swapchain frame |
+| 2789 | Add SDL_GPU multisample targets and resolve textures |
+| 2790 | Smoke SDL_GPU multisample resolve readback and swapchain blit |
+| 2791 | Fix sampler-slot metadata for GL-less combined-image bundles |
+| 2792 | Bind SDL_GPU separate image/sampler pairs from engine slots |
+| 2793 | Record SDL_GPU offscreen passes in the swapchain frame |
+| 2794 | Apply SDL_GPU frame state and reuse swapchain depth attachments |
+| 2795 | Implement SDL_GPU scissored framebuffer clears |
+| 2796 | Add SDL_GPU range-aware storage-buffer binding and streaming |
+| 2797 | Bind SDL_GPU read-only storage images by engine texture slot |
+| 2798 | Create SDL_GPU graphics storage-read textures explicitly |
+| 2799 | Centralize SDL_GPU texture creation by access mode |
+| 2800 | Implement the SDL_GPU render-context contract over swapchain frames |
+| 2801 | Render SDL_GPU screen frames through an owned presentation target |
+| 2802 | Add experimental SDL_GPU Vulkan client selection |
+| 2803 | Record Steam Runtime SDL_GPU MSAA and swapchain-blit smoke |
+| 2804 | Validate live SDL_GPU context presentation and screenshot readback |
+| 2805 | Fix SDL_GPU HDR copy smoke readback probe overlap |
+| 2806 | Add SDL_GPU HDR clear-versus-draw copy control |
+| 2807 | Match SDL_GPU smoke UV input to Freelancer FVF layout |
+| 2808 | Verify live SDL_GPU textured Renderer2D draws |
+| 2809 | Verify SDL_GPU system-font glyph rendering |
+| 2810 | Verify SDL_GPU mixed-style rich-text spans |
+| 2811 | Apply SDL_GPU postprocess state and fix SMAA output UVs |
+| 2812 | Verify SDL_GPU HDR, Bloom and SSAO postprocess passes |
+| 2813 | Verify SDL_GPU SSAO depth occlusion with synthetic geometry |
+| 2814 | Smoke SDL_GPU window minimize, clear and restore |
+| 2815 | Smoke OpenGL window minimize, clear and restore |
+| 2816 | Record SDL3 OpenGL renderer lifecycle and migration checkpoint |
+| 2817 | Verify SDL3 OpenGL Renderer2D and audit SDL3 data/audio migration |
+| 2818 | Bundle the SDL3 Linux x64 runtime |
+| 2819 | Resolve packaged SDL3 from apphost and managed-assembly x64 directories |
+| 2820 | Register native DLL resolution on Windows and filter platform mappings |
+| 2821 | Add an isolated SDL3 audio device and stream output smoke |
+| 2822 | Feed decoded Freelancer PCM through chunked SDL3 audio streams |
+| 2823 | Fix legacy spotlight facing |
+| 2824 | Verify legacy spotlight output with production readback |
+| 2825 | Run the live SDL_GPU context smoke offscreen |
+| 2826 | Stream decoder output incrementally into SDL3 audio |
+| 2827 | Verify SDL3 audio decoder looping |
+| 2828 | Verify SDL3 multistream audio mixing |
+| 2829 | Use SDL3 IOStream for filesystem reads |
+| 2830 | Verify SDL3 audio stream gain and mute |
+| 2831 | Report SDL_GPU BC texture capabilities |
+| 2832 | Preserve SDL_GPU window state when claiming the window fails |
+| 2833 | Document SDL3 data and audio migration TODOs |
+| 2834 | Enable SDL_GPU anisotropic samplers |
+| 2835 | Correct OpenAL listener and source vectors |
+| 2836 | Deduplicate SDL_GPU sampler cache entries |
+| 2837 | Refresh SDL3 migration and renderer status |
+| 2838 | Use SDL3 streams for archive and audio files |
+| 2839 | Use SDL3 IO for Data file readers |
+| 2840 | Record SDL3 OpenGL context probe comparison |
+| 2841 | Record SDL3 data IO benchmark and audio status |
+| 2842 | Use SDL3 IOStream for active NAP payloads |
+| 2843 | Route active NAP manifest reads through the selected stream provider |
+| 2844 | Route non-spatial one-shot effects through SDL3 audio streams |
+| 2845 | Enable the SDL3 Linux ALSA audio driver in native builds |
+| 2846 | Route mono spatial one-shot effects through SDL3 |
+| 2847 | Spatialize stereo one-shot effects through SDL3 |
+| 2848 | Stream looping SFX through SDL3 in bounded chunks |
+| 2849 | Stream music through SDL3 with decoder and crossfade support |
+| 2850 | Recover SDL3 audio playback after device loss |
+| 2851 | Fit SDL_GPU shaders within uniform limits and ignore empty text atlas uploads |
+| 2852 | Clear disposed textures when restoring material state |
+| 2853 | Add SDL_GPU no-cull diagnostic override |
+| 2854 | Preserve sound priority when SDL3 audio reaches its voice limit |
+| 2855 | Trace SDL_GPU frame draw calls by target and shader pair |
+| 2856 | Apply current render state before SDL_GPU vertex-buffer draws |
+| 2857 | Bind inactive legacy Basic material samplers for SDL_GPU |
+| 2858 | Reconcile SDL3 migration and renderer status |
+| 2859 | Identify missing SDL_GPU texture bindings by shader stage |
+| 2860 | Bind particle texture when soft-particle depth is inactive |
+| 2861 | Record SDL_GPU material-state runtime fix |
+| 2862 | Log OpenGL indexed-draw state on failure |
+| 2863 | Record SDL3 AudioManager Debug runtime rerun |
+| 2864 | Log OpenGL index-buffer state on draw failure |
+| 2865 | Log failing OpenGL index values |
+| 2866 | Log OpenGL vertex-buffer state on draw failure |
+
+| 2867 | Log the render material when an OpenGL draw fails |
+| 2868 | Allow a diagnostic OpenGL BaseVertex fallback run |
+| 2869 | Log complete OpenGL vertex attributes and geometry mode on draw failure |
+| 2870 | Log active shader attributes on OpenGL draw failure |
+| 2871 | Capture OpenGL shader validation status on draw failure |
+| 2872 | Identify OpenGL sampler-unit conflicts on draw failure |
+| 2873 | Preserve DXC combined-image bindings in OpenGL sampler metadata |
+| 2874 | Record required render-pass write validation as complete in the roadmap |
+| 2875 | Use SDL3 IOStream for client input-map reads and writes |
+| 2876 | Rebuild shader bundles when the compiler toolchain changes |
+| 2877 | Preserve backend-specific screenshot readback row orientation |
+| 2878 | Use SDL3 IOStream for save and INI file access |
+| 2879 | Use SDL3 IOStream for client save, THN and interface loads |
+| 2880 | Use SDL3 IOStream for client version metadata |
+| 2881 | Use SDL3 IOStream for Linux and macOS font reads |
+| 2882 | Clarify SDL3 system-default audio migration status |
+| 2883 | Use SDL3 IOStream for synchronous LancerEdit file access |
+| 2884 | Use SDL3 IOStream for client screenshot and profile outputs |
+| 2885 | Use SDL3 IOStream for content editor file access |
+| 2886 | Use SDL3 IOStream for CLI asset inputs and script cache |
+| 2887 | Use SDL3 IOStream for SDL_GPU smoke captures |
+| 2888 | Use SDL3 user Pictures folder for screenshots |
+| 2889 | Use SDL3 base path for portable client data |
+| 2890 | Reconcile SDL3 data-access and audio migration status |
+| 2891 | Use SDL3 filesystem metadata and directory creation for client data folders |
+| 2892 | Reconcile stale SDL3 migration statements in the renderer roadmap |
+| 2893 | Record a fresh SDL_GPU offscreen renderer-context smoke |
+| 2894 | Record SDL3 OpenGL/Vulkan X11 render-context comparison and ICD resize findings |
+| 2895 | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
+| 2896 | Use SDL3 path metadata for client data file-existence checks |
+| 2897 | Update the ambient-light test for the HDR-aware SetLights signature |
+| 2898 | Smoke SDL3 device rebinding with active loop and music streams |
+
+| 2902 | Finish SDL3 data access and preserve OpenAL HRTF in automatic audio backend selection |
+| 2903 | Merged into active patch 2902: Use SDL3 for recursive SysFolder cache enumeration while preserving reparse-point handling |
+| 2904 | Merged into active patch 2902: Reset OpenAL loopback source between spatial panning probe samples |
+| 2905 | Merged into active patch 2902: Measure the SDL3/OpenAL Soft spatial panning curve across a broad angle sweep |
+| 2906 | Merged into active patch 2902: Preserve OpenAL HRTF in automatic audio backend selection |
+
+
+
+
+
+| 2903 | Correct OpenAL integer-query ABI and single-value probe buffer counts |
+
+| 2904 | Identify the actual OpenAL implementation in spatial parity measurements |
+
+| 2905 | Trace stereo pan differences to OpenAL Soft 1.23.1 pairwise rendering |
+
+| 2906 | Align SDL3 spatial stereo gains with OpenAL basic pairwise decoding |
+
+| 2907 | Extend stereo parity measurements to rear and elevated sources |
+
+| 2908 | Check rotated listener stereo parity with a bounded runtime assertion |
+
+| 2909 | Exercise Doppler approach, recession and shared-motion invariants |
+
+| 2910 | Compare Doppler pitch predictions with rendered OpenAL sine frequencies |
+
+| 2911 | Measure SDL3 Doppler frequencies from actual postmix output |
+
+| 2912 | Size SDL3 loop queues using the active Doppler-adjusted pitch |
+
+| 2913 | Exercise active Doppler loop queue expansion through AudioManager |
+
+| 2914 | Reconcile audio acceptance TODOs with spatial, Doppler and loop evidence |
+
+| 2915 | Verify SDL3 voice saturation and strict priority replacement at runtime |
+
+| 2916 | Correct stereo 8-bit PCM format selection and cover supported mappings |
+
+| 2917 | Query native live SDL3 category gains on the audio thread |
+
+| 2918 | Validate category isolation, zero-volume floors and master device gain |
+
+| 2919 | Exercise three sequential SDL3 music entries through natural completion |
+
+| 2920 | Add matched LDR settings to OpenGL and SDL_GPU context probes |
+
+| 2921 | Read back the OpenGL backbuffer immediately after SMAA presentation |
+
+| 2922 | Read the SMAA output texture before the OpenGL presentation blit |
+
+| 2923 | Set opaque blending explicitly for the final SMAA neighborhood pass |
+
+| 2924 | Read back OpenGL during the SMAA draw and label the scene input accurately |
+
+| 2925 | Fix OpenGL SMAA presentation viewport and backend-specific UV orientation |
+
+| 2926 | Record SDL3 X11 minimize/restore smoke evidence and limits |
+
+| 2927 | Parameterize SMAA quality in the render-context smoke |
+
+| 2928 | Record matched-LDR runtime smokes for all four SMAA presets |
+
+| 2929 | Record NVIDIA Vulkan matched-LDR SMAA preset smokes |
+
+| 2930 | Measure SMAA diagonal-edge blend coverage in render-context smokes |
+
+| 2931 | Restrict SMAA blend coverage to the synthetic diagonal edge |
+
+| 2944 | Diagnose SMAA coverage with cross-backend render-context readbacks |
+
+| 2945 | Apply backend UV orientation consistently to all SMAA passes |
+
+| 2946 | Record SMAA orientation correction and cross-backend smoke results |
+
+| 2947 | Record fresh matched-LDR SMAA context runs on Mesa and NVIDIA |
+
+| 2948 | Close tangent handedness and 16-bit index boundary coverage |
+
+| 2949 | Close Surface Maps parser, indexing and residency implementation TODOs |
+
+| 2950 | Force and read back the OpenGL RGTC CPU fallback |
+
+| 2951 | Verify VMesh UV1 MaterialAnim with a real SDL_GPU NAP draw |
+
+| 2952 | Verify skinned DFM UV1 MaterialAnim with a real SDL_GPU NAP draw |
+
+| 2953 | Audit retail CMP MaterialAnim MAKeys data and correct the renderer TODO |

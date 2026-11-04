@@ -1,0 +1,551 @@
+diff --git a/patches/README.md b/patches/README.md
+index 5eec0fd..1827a8d 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -785,3 +785,4 @@ jump-gate route.
+ | 2848 | Stream looping SFX through SDL3 in bounded chunks |
+ | 2849 | Stream music through SDL3 with decoder and crossfade support |
+ | 2850 | Recover SDL3 audio playback after device loss |
++| 2851 | Fit SDL_GPU shaders within uniform limits and ignore empty text atlas uploads |
+diff --git a/patches/series b/patches/series
+index 5f72296..4ed31c0 100644
+--- a/patches/series
++++ b/patches/series
+@@ -693,3 +693,5 @@ client 2847-spatialize-stereo-one-shots-through-sdl3.patch
+ client 2848-stream-looping-sfx-through-sdl3.patch
+ client 2849-stream-music-through-sdl3.patch
+ client 2850-recover-sdl3-audio-device-loss.patch
++
++client 2851-sdlgpu-uniform-color-and-text-fixes.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
+index b8b8680..49bee97 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
+@@ -42,7 +42,9 @@ internal sealed class SDL3GpuUniformBindingMap
+             throw new InvalidOperationException("Shader uniform-block sizes do not match its reflected bindings.");
+         if (bindings.Length > MaxUniformSlotsPerStage)
+             throw new InvalidOperationException(
+-                $"Shader requires {bindings.Length} uniform slots; SDL_GPU supports at most {MaxUniformSlotsPerStage} per stage.");
++                $"Shader requires {bindings.Length} uniform slots (" +
++                $"{string.Join(", ", bindings.Select(x => $"b{x.OriginalBinding}->slot{x.SdlBinding}"))}); " +
++                $"SDL_GPU supports at most {MaxUniformSlotsPerStage} per stage.");
+ 
+         var map = new Dictionary<uint, uint>(bindings.Length);
+         var slots = new HashSet<uint>();
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs
+index 7c47d2e..d364896 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs
+@@ -14,6 +14,11 @@ internal sealed class SDL3GpuWindowBinding : IDisposable
+     private IntPtr window;
+     private bool claimed;
+     private SDL3.SDL_GPUSwapchainComposition composition;
++    private SDL3.SDL_GPUPresentMode activePresentMode;
++    private SDL3.SDL_GPUPresentMode lastRequestedPresentMode;
++    private bool hasActivePresentMode;
++    private bool hasLastRequestedPresentMode;
++    private bool presentModeFallbackLogged;
+ 
+     public IntPtr Device => device != IntPtr.Zero
+         ? device
+@@ -38,8 +43,7 @@ internal sealed class SDL3GpuWindowBinding : IDisposable
+ 
+         try
+         {
+-            if (!SDL3.SDL_SetGPUSwapchainParameters(device, window, composition, presentMode))
+-                throw Failure("Setting SDL_GPU swapchain parameters failed");
++            SetPresentMode(presentMode);
+             SwapchainFormat = SDL3.SDL_GetGPUSwapchainTextureFormat(device, window);
+             if (SwapchainFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
+                 throw Failure("The SDL_GPU window has no valid swapchain format");
+@@ -54,8 +58,40 @@ internal sealed class SDL3GpuWindowBinding : IDisposable
+     public void SetPresentMode(SDL3.SDL_GPUPresentMode presentMode)
+     {
+         ObjectDisposedException.ThrowIf(device == IntPtr.Zero, this);
+-        if (!SDL3.SDL_SetGPUSwapchainParameters(device, window, composition, presentMode))
+-            throw Failure("Changing SDL_GPU swapchain present mode failed");
++        if (hasLastRequestedPresentMode && lastRequestedPresentMode == presentMode)
++            return;
++        lastRequestedPresentMode = presentMode;
++        hasLastRequestedPresentMode = true;
++
++        if (SDL3.SDL_WindowSupportsGPUPresentMode(device, window, presentMode) &&
++            SDL3.SDL_SetGPUSwapchainParameters(device, window, composition, presentMode))
++        {
++            activePresentMode = presentMode;
++            hasActivePresentMode = true;
++            presentModeFallbackLogged = false;
++            return;
++        }
++
++        if (presentMode == SDL3.SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_VSYNC)
++            throw Failure("Setting SDL_GPU vsync present mode failed");
++
++        var reason = SDL3.SDL_WindowSupportsGPUPresentMode(device, window, presentMode)
++            ? SDL3.SDL_GetError()
++            : "the mode is not supported by this window";
++        if (!presentModeFallbackLogged)
++        {
++            FLLog.Warning("Graphics", $"SDL_GPU present mode {presentMode} is unavailable ({reason}); using vsync.");
++            presentModeFallbackLogged = true;
++        }
++
++        var fallback = SDL3.SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_VSYNC;
++        if (hasActivePresentMode && activePresentMode == fallback)
++            return;
++        if (!SDL3.SDL_WindowSupportsGPUPresentMode(device, window, fallback) ||
++            !SDL3.SDL_SetGPUSwapchainParameters(device, window, composition, fallback))
++            throw Failure("Falling back to SDL_GPU vsync present mode failed");
++        activePresentMode = fallback;
++        hasActivePresentMode = true;
+     }
+ 
+     public bool TryAcquire(IntPtr commandBuffer, out IntPtr texture, out uint width, out uint height)
+diff --git a/src/LibreLancer.Base/Graphics/RenderContext.cs b/src/LibreLancer.Base/Graphics/RenderContext.cs
+index 8d3e69b..281284b 100644
+--- a/src/LibreLancer.Base/Graphics/RenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/RenderContext.cs
+@@ -250,7 +250,7 @@ public class RenderContext : IDisposable
+         }
+     }
+ 
+-    internal bool HdrOutputActive => requestedRenderTarget is AntialiasTarget { HdrOutputEnabled: true };
++    public bool HdrOutputActive => requestedRenderTarget is AntialiasTarget { HdrOutputEnabled: true };
+ 
+     private void UpdateRenderColorSpace(Shader? shader)
+     {
+diff --git a/src/LibreLancer.Base/Graphics/Text/RichTextEngine.cs b/src/LibreLancer.Base/Graphics/Text/RichTextEngine.cs
+index 7be446f..3a180ba 100644
+--- a/src/LibreLancer.Base/Graphics/Text/RichTextEngine.cs
++++ b/src/LibreLancer.Base/Graphics/Text/RichTextEngine.cs
+@@ -31,6 +31,13 @@ public class RichTextEngine
+ 
+     private void TextureUpdate(IntPtr userdata, IntPtr buffer, int x, int y, int width, int height)
+     {
++        // FreeType produces zero-area bitmaps for whitespace and some control glyphs.
++        // OpenGL treats these atlas updates as no-ops; SDL_GPU correctly rejects an
++        // empty transfer region, so preserve the former behavior at the callback edge.
++        if (width == 0 || height == 0)
++            return;
++        if (width < 0 || height < 0)
++            throw new ArgumentOutOfRangeException(nameof(width), "Text atlas updates cannot have negative dimensions.");
+         var tex = textures[(int) userdata];
+         tex.SetData(0, new Rectangle(x, y, width, height), buffer);
+     }
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+index 78ebb64..0687112 100644
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -82,7 +82,20 @@ public static class SDL3GpuSmoke
+                     }
+ 
+                     var version = ShaderBytecodes.GetVersion(shader);
+-                    _ = SDL3GpuShaderProgramReader.Parse(shader);
++                    var program = SDL3GpuShaderProgramReader.Parse(shader);
++                    try
++                    {
++                        _ = SDL3GpuUniformBindingMap.Create(program.Vertex,
++                            SDL3GpuUniformBindingMap.VertexUniformSet);
++                        _ = SDL3GpuUniformBindingMap.Create(program.Fragment,
++                            SDL3GpuUniformBindingMap.FragmentUniformSet);
++                    }
++                    catch (Exception exception)
++                    {
++                        throw new InvalidDataException(
++                            $"SDL_GPU shader {field.Name} feature mask 0x{bundle.GetFeatures(index):X8} has an unsupported uniform map.",
++                            exception);
++                    }
+                     variants++;
+                     if (version >= 2)
+                         mappedVariants++;
+@@ -1721,6 +1734,9 @@ public static class SDL3GpuSmoke
+             var shadowAlpha = Marshal.ReadByte(mappedPixel, 15);
+             var shadowRed = isBgra ? shadowChannel2 : shadowChannel0;
+             var shadowBlue = isBgra ? shadowChannel0 : shadowChannel2;
++            if (testPbrAlphaShadow || !testPbrTransparency)
++                Console.WriteLine($"Production PBR shadow readback: visible=({visibleShadowRed},{visibleShadowGreen},{visibleShadowBlue},{visibleShadowAlpha}), " +
++                                  $"occluded=({shadowRed},{shadowGreen},{shadowBlue},{shadowAlpha}), alphaCaster={testPbrAlphaShadow}.");
+             if (testPbrAlphaShadow)
+             {
+                 var opaqueDepth = Marshal.PtrToStructure<float>(IntPtr.Add(mappedPixel, 24));
+@@ -2184,8 +2200,6 @@ public static class SDL3GpuSmoke
+         WriteFloat(materialAnimation, 12, 1.0f);
+         Span<byte> texCoordSelectors = stackalloc byte[16];
+         texCoordSelectors.Clear();
+-        Span<byte> colorSpace = stackalloc byte[16];
+-        colorSpace.Clear();
+ 
+         shader.SetUniformBlock(0, transforms);
+         shader.SetUniformBlock(1, camera);
+@@ -2193,7 +2207,6 @@ public static class SDL3GpuSmoke
+         shader.SetUniformBlock(3, material);
+         shader.SetUniformBlock(4, materialAnimation);
+         shader.SetUniformBlock(5, texCoordSelectors);
+-        shader.SetUniformBlock(6, colorSpace);
+         shader.PushUniforms(commandBuffer);
+ 
+         colorTargets[0].load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
+@@ -2317,9 +2330,7 @@ public static class SDL3GpuSmoke
+         WriteFloat(pbrParameters, 116, 1.0f);
+         WriteFloat(pbrParameters, 120, 1.0f);
+ 
+-        Span<byte> colorSpace = stackalloc byte[16];
+-        colorSpace.Clear();
+-        WriteFloat(colorSpace, 0, outputIsSrgb ? 1.0f : 0.0f);
++        WriteFloat(lighting, 44, outputIsSrgb ? 1.0f : 0.0f);
+ 
+         shader.SetUniformBlock(0, transforms);
+         shader.SetUniformBlock(1, camera);
+@@ -2333,9 +2344,8 @@ public static class SDL3GpuSmoke
+         {
+             shader.SetUniformBlock(2, lighting);
+             shader.SetUniformBlock(3, pbrParameters);
+-            shader.SetUniformBlock(6, colorSpace);
+         }
+-        if (shadowed && shader.FragmentUniformSlotCount > 3)
++        if (shadowed && shader.FragmentUniformSlotCount > 2)
+         {
+             var shadowParameterValues = new ShadowSmokeParameters
+             {
+diff --git a/src/LibreLancer/Render/Materials/AsteroidBandMaterial.cs b/src/LibreLancer/Render/Materials/AsteroidBandMaterial.cs
+index ca45e2d..429d4e8 100644
+--- a/src/LibreLancer/Render/Materials/AsteroidBandMaterial.cs
++++ b/src/LibreLancer/Render/Materials/AsteroidBandMaterial.cs
+@@ -80,7 +80,7 @@ public class AsteroidBandMaterial : RenderMaterial
+         shader.SetUniformBlock(3, ref p);
+         var ma = new Vector4(0, 0, 1, 1);
+         shader.SetUniformBlock(4, ref ma);
+-        SetLights(shader, ref lights, rstate.FrameNumber);
++        SetLights(shader, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+         BindTexture(rstate, 0, Texture, 0, SamplerFlags.Default);
+         rstate.BlendMode = BlendMode.Normal;
+         rstate.Shader = shader;
+diff --git a/src/LibreLancer/Render/Materials/AtmosphereMaterial.cs b/src/LibreLancer/Render/Materials/AtmosphereMaterial.cs
+index d838b26..df3bf4c 100644
+--- a/src/LibreLancer/Render/Materials/AtmosphereMaterial.cs
++++ b/src/LibreLancer/Render/Materials/AtmosphereMaterial.cs
+@@ -56,7 +56,7 @@ namespace LibreLancer.Render.Materials
+             var normalmat = w;
+             Matrix4x4.Invert(normalmat, out normalmat);
+             normalmat = Matrix4x4.Transpose(normalmat);
+-            SetLights(sh, ref lights, rstate.FrameNumber);
++            SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             SetWorld(sh, w, normalmat);
+ 
+             rstate.DepthEnabled = true;
+diff --git a/src/LibreLancer/Render/Materials/BasicMaterial.cs b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+index 259fd72..9953173 100644
+--- a/src/LibreLancer/Render/Materials/BasicMaterial.cs
++++ b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+@@ -297,6 +297,7 @@ namespace LibreLancer.Render.Materials
+             public float NormalStrength;
+             public float EnvMapStrength;
+             public Vector2 Padding;
++            public Vector4 TexCoordSelectors;
+         }
+ 
+         [StructLayout(LayoutKind.Sequential, Pack = 1)]
+@@ -545,15 +546,17 @@ namespace LibreLancer.Render.Materials
+                     Tex2Type = EtEnabled && BtEnabled ? 2 : BtEnabled ? 1 : 0,
+                     NormalStrength = activeSurfaceNormal != null ? activeSurfaceNormalStrength : NormalStrength,
+                     EnvMapStrength = envMapStrength,
+-                    Padding = new Vector2(legacyEnvironment?.Format == SurfaceFormat.HalfVector4 ? 1.0f : 0.0f, 0.0f)
++                    Padding = new Vector2(legacyEnvironment?.Format == SurfaceFormat.HalfVector4 ? 1.0f : 0.0f, 0.0f),
++                    TexCoordSelectors = new Vector4(
++                        UvSelector(DtFlags), UvSelector(EtFlags),
++                        UvSelector(normalFlags), UvSelector(BtFlags))
+                 };
+                 shader.SetUniformBlock(3, ref param);
+-                SetTextureCoordinates(shader, DtFlags, EtFlags, normalFlags, BtFlags);
+             }
+ 
+             // Set lights
+             if (!DepthOnlyPass)
+-                SetLights(shader, ref lights, rstate.FrameNumber);
++                SetLights(shader, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             rstate.Shader = shader;
+             if (rstate.RenderDocMaterialMarkersEnabled && !debugMarkerActive)
+             {
+diff --git a/src/LibreLancer/Render/Materials/DetailMap2Dm1Msk2PassMaterial.cs b/src/LibreLancer/Render/Materials/DetailMap2Dm1Msk2PassMaterial.cs
+index 14ac657..e866c6b 100644
+--- a/src/LibreLancer/Render/Materials/DetailMap2Dm1Msk2PassMaterial.cs
++++ b/src/LibreLancer/Render/Materials/DetailMap2Dm1Msk2PassMaterial.cs
+@@ -84,7 +84,7 @@ namespace LibreLancer.Render.Materials
+             sh.SetUniformBlock(4, ref noAnim);
+ 			BindTexture (rstate ,0, DtSampler, 0, DtFlags);
+             BindTexture(rstate, 1, Dm1Sampler, 1, Dm1Flags, ResourceManager.GreyTextureName);
+-			SetLights(sh, ref lights, rstate.FrameNumber);
++			SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             rstate.Shader = sh;
+         }
+ 
+diff --git a/src/LibreLancer/Render/Materials/DetailMapMaterial.cs b/src/LibreLancer/Render/Materials/DetailMapMaterial.cs
+index 6083bea..7394f21 100644
+--- a/src/LibreLancer/Render/Materials/DetailMapMaterial.cs
++++ b/src/LibreLancer/Render/Materials/DetailMapMaterial.cs
+@@ -122,7 +122,7 @@ namespace LibreLancer.Render.Materials
+ 			var normalFlags = SurfaceBinding?.NormalUvChannel == 1
+ 				? SamplerFlags.SecondUV : SamplerFlags.Default;
+ 			SetTextureCoordinates(sh, DtFlags, DmFlags, normalFlags);
+-			SetLights(sh, ref lights, rstate.FrameNumber);
++			SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             rstate.Shader = sh;
+         }
+ 
+diff --git a/src/LibreLancer/Render/Materials/IllumDetailMapMaterial.cs b/src/LibreLancer/Render/Materials/IllumDetailMapMaterial.cs
+index 24a8b4a..bbc4ce9 100644
+--- a/src/LibreLancer/Render/Materials/IllumDetailMapMaterial.cs
++++ b/src/LibreLancer/Render/Materials/IllumDetailMapMaterial.cs
+@@ -89,7 +89,7 @@ namespace LibreLancer.Render.Materials
+             BindTexture (rstate, 0, DtSampler, 0, DtFlags);
+             BindTexture (rstate, 1, Dm0Sampler, 1, Dm0Flags);
+             BindTexture (rstate, 2, Dm1Sampler, 2, Dm1Flags);
+-            SetLights(sh, ref lights, rstate.FrameNumber);
++            SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             rstate.Shader = sh;
+         }
+ 
+diff --git a/src/LibreLancer/Render/Materials/Masked2DetailMapMaterial.cs b/src/LibreLancer/Render/Materials/Masked2DetailMapMaterial.cs
+index 0e96c1e..fd6bc4f 100644
+--- a/src/LibreLancer/Render/Materials/Masked2DetailMapMaterial.cs
++++ b/src/LibreLancer/Render/Materials/Masked2DetailMapMaterial.cs
+@@ -91,7 +91,7 @@ namespace LibreLancer.Render.Materials
+ 			BindTexture (rstate, 0, DtSampler, 0, DtFlags);
+ 			BindTexture (rstate, 1, Dm0Sampler, 1, Dm0Flags);
+ 			BindTexture (rstate, 2, Dm1Sampler, 2, Dm1Flags);
+-			SetLights(sh, ref lights, rstate.FrameNumber);
++			SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
+             rstate.Shader = sh;
+         }
+ 
+diff --git a/src/LibreLancer/Render/RenderMaterial.cs b/src/LibreLancer/Render/RenderMaterial.cs
+index 7ce7eab..95498a6 100644
+--- a/src/LibreLancer/Render/RenderMaterial.cs
++++ b/src/LibreLancer/Render/RenderMaterial.cs
+@@ -109,7 +109,7 @@ namespace LibreLancer.Render
+             public Color3f AmbientColor;
+             public float LightCount;
+             public Color3f FogColor;
+-            public float _padding;
++            public float RenderColorSpaceValue;
+             public PackedLight Light0;
+             public PackedLight Light1;
+             public PackedLight Light2;
+@@ -149,25 +149,26 @@ namespace LibreLancer.Render
+             }
+         }
+ 
+-        public static unsafe void SetLights(Shader shader, ref Lighting lighting, long frameNumber)
++        public static unsafe void SetLights(Shader shader, ref Lighting lighting, long frameNumber,
++            bool hdrOutputActive)
+         {
+-            if (!lighting.Enabled)
+-            {
+-                var disable = Vector4.Zero;
+-                shader.SetUniformBlock(2, ref disable, false, 16);
+-                return;
+-            }
+-
+             var data = new ShaderLighting
+             {
+-                UseLighting = 1,
++                UseLighting = lighting.Enabled ? 1 : 0,
+                 // fog
+                 FogMode = (float) lighting.FogMode,
+                 FogRange = lighting.FogRange,
+                 FogColor = lighting.FogColor,
+-                AmbientColor = lighting.Ambient
++                AmbientColor = lighting.Ambient,
++                RenderColorSpaceValue = hdrOutputActive ? 1f : 0f
+             };
+ 
++            if (!lighting.Enabled)
++            {
++                shader.SetUniformBlock<ShaderLighting>(2, ref data, false, 3 * sizeof(Vector4));
++                return;
++            }
++
+             var lt = 0;
+             var lights = new Span<PackedLight>(&data.Light0, 9);
+ 
+diff --git a/src/LibreLancer/Shaders/AllShaders.cs b/src/LibreLancer/Shaders/AllShaders.cs
+index 723afca..c1ce5af 100644
+--- a/src/LibreLancer/Shaders/AllShaders.cs
++++ b/src/LibreLancer/Shaders/AllShaders.cs
+@@ -1,4 +1,5 @@
+-﻿using System.Diagnostics;
++﻿using System;
++using System.Diagnostics;
+ using System.Diagnostics.CodeAnalysis;
+ using LibreLancer.Graphics;
+ 
+@@ -152,8 +153,15 @@ public static class AllShaders
+     {
+         FLLog.Debug("Shaders", $"Compiling {name}");
+         var compileStartedAt = Stopwatch.GetTimestamp();
+-        var bundle = ShaderBundle.FromResource<FreelancerGame>(context, $"{name}.bin");
+-        FLLog.Debug("Shaders", $"Compiled {name} in {Stopwatch.GetElapsedTime(compileStartedAt).TotalMilliseconds:F2} ms.");
+-        return bundle;
++        try
++        {
++            var bundle = ShaderBundle.FromResource<FreelancerGame>(context, $"{name}.bin");
++            FLLog.Debug("Shaders", $"Compiled {name} in {Stopwatch.GetElapsedTime(compileStartedAt).TotalMilliseconds:F2} ms.");
++            return bundle;
++        }
++        catch (Exception exception)
++        {
++            throw new InvalidOperationException($"Failed to compile built-in shader bundle '{name}'.", exception);
++        }
+     }
+ }
+diff --git a/src/LibreLancer/Shaders/Basic.frag.hlsl b/src/LibreLancer/Shaders/Basic.frag.hlsl
+index fbeda76..b13643a 100644
+--- a/src/LibreLancer/Shaders/Basic.frag.hlsl
++++ b/src/LibreLancer/Shaders/Basic.frag.hlsl
+@@ -3,6 +3,19 @@
+ #include "includes/Modulate.hlsl"
+ #include "includes/OutputColor.hlsl"
+ 
++cbuffer MaterialParameters : register(b3, UNIFORM_SPACE)
++{
++    float4 Dc;
++    float4 Ec;
++    float2 FadeRange;
++    float Oc;
++    float Tex2Type; //>0 for BtSampler
++    float NormalStrength;
++    float EnvMapStrength;
++    float2 NormalPadding;
++    float4 TexCoordSelectors;
++};
++
+ [[vk::combinedImageSampler]] Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
+ [[vk::combinedImageSampler]] SamplerState DtSampler : register(s0, TEXTURE_SPACE);
+ 
+@@ -44,23 +57,6 @@ struct Input
+     bool frontFacing: SV_IsFrontFace;
+ };
+ 
+-cbuffer MaterialParameters : register(b3, UNIFORM_SPACE)
+-{
+-    float4 Dc;
+-    float4 Ec;
+-    float2 FadeRange;
+-    float Oc;
+-    float Tex2Type; //>0 for BtSampler
+-    float NormalStrength;
+-    float EnvMapStrength;
+-    float2 NormalPadding;
+-};
+-
+-cbuffer TexCoordSelectors : register(b5, UNIFORM_SPACE)
+-{
+-    int4 TexCoordSelectors;
+-};
+-
+ float2 GetTexCoord(int index, Input input)
+ {
+     return TexCoordSelectors[index] > 0 ? input.texCoord2 : input.texCoord1;
+diff --git a/src/LibreLancer/Shaders/includes/Lighting.hlsl b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+index 38bdaa8..5f9103a 100644
+--- a/src/LibreLancer/Shaders/includes/Lighting.hlsl
++++ b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+@@ -1,5 +1,3 @@
+-#include "OutputColor.hlsl"
+-
+ #define MAX_LIGHTS 9
+ 
+ struct Light
+@@ -37,11 +35,14 @@ cbuffer Lighting : register(b2, UNIFORM_SPACE)
+     float LightCount; //2x float4
+     //[2]
+     float3 FogColor;
+-    float _Padding; //3x float4
++    float RenderColorSpaceValue;
+     //[3]
+     Light Lights[MAX_LIGHTS];
+ }
+ 
++#define LL_RENDER_COLOR_SPACE_PARAMETER_X RenderColorSpaceValue
++#include "OutputColor.hlsl"
++
+ #ifdef SHADOWMAP
+ [[vk::combinedImageSampler]] Texture2D<float> ShadowDepthTexture : register(t6, TEXTURE_SPACE);
+ [[vk::combinedImageSampler]] SamplerState ShadowDepthSampler : register(s6, TEXTURE_SPACE);
+@@ -223,10 +224,10 @@ VertexLightTerms CalculateVertexLighting(float3 position, float3 normal)
+         ambientBack += attenuationBack * lightAmbient;
+     }
+     VertexLightTerms result;
+-    result.diffuseTermFront = RenderColorSpaceParameters.x > 0.5 ? diffuseFront : clamp(diffuseFront, 0.0, 1.0);
+-    result.diffuseTermBack = RenderColorSpaceParameters.x > 0.5 ? diffuseBack : clamp(diffuseBack, 0.0, 1.0);
+-    result.ambientTermFront = RenderColorSpaceParameters.x > 0.5 ? ambientFront : clamp(ambientFront, 0.0, 1.0);
+-    result.ambientTermBack = RenderColorSpaceParameters.x > 0.5 ? ambientBack : clamp(ambientBack, 0.0, 1.0);
++    result.diffuseTermFront = LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5 ? diffuseFront : clamp(diffuseFront, 0.0, 1.0);
++    result.diffuseTermBack = LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5 ? diffuseBack : clamp(diffuseBack, 0.0, 1.0);
++    result.ambientTermFront = LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5 ? ambientFront : clamp(ambientFront, 0.0, 1.0);
++    result.ambientTermBack = LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5 ? ambientBack : clamp(ambientBack, 0.0, 1.0);
+     return result;
+ }
+ 
+@@ -282,7 +283,7 @@ float4 ApplyVertexLighting(
+     if (UseLighting <= 0)
+         return dc * tex;
+     float3 color = ac.rgb * (ambientColor + vertexAmbientTerm) + vertexDiffuseTerm;
+-    if (RenderColorSpaceParameters.x < 0.5)
++    if (LL_RENDER_COLOR_SPACE_PARAMETER_X < 0.5)
+         color = clamp(color, 0.0f, 1.0f);
+     float3 objectColor = (ec.rgb * tex.rgb) + (tex.rgb * dc.rgb * color);
+     if (FogMode > 0)
+@@ -372,7 +373,7 @@ float4 ApplyPixelLighting(
+         ambientTerm += attenuation * LinearizeLegacyInput(Lights[i].Ambient);
+     }
+     float3 color = diffuseTerm + ac.rgb * (ambientColor + ambientTerm);
+-    if (RenderColorSpaceParameters.x < 0.5)
++    if (LL_RENDER_COLOR_SPACE_PARAMETER_X < 0.5)
+         color = clamp(color, 0.0f, 1.0f);
+     float3 objectColor = (ec.rgb * tex.rgb) + (tex.rgb * dc.rgb * color);
+     if (FogMode > 0)
+diff --git a/src/LibreLancer/Shaders/includes/OutputColor.hlsl b/src/LibreLancer/Shaders/includes/OutputColor.hlsl
+index bc4c1a7..8c0e5ef 100644
+--- a/src/LibreLancer/Shaders/includes/OutputColor.hlsl
++++ b/src/LibreLancer/Shaders/includes/OutputColor.hlsl
+@@ -1,10 +1,13 @@
+ #ifndef LL_OUTPUT_COLOR_INCLUDED
+ #define LL_OUTPUT_COLOR_INCLUDED
+ 
++#ifndef LL_RENDER_COLOR_SPACE_PARAMETER_X
+ cbuffer RenderColorSpace : register(b6, UNIFORM_SPACE)
+ {
+     float4 RenderColorSpaceParameters;
+ };
++#define LL_RENDER_COLOR_SPACE_PARAMETER_X RenderColorSpaceParameters.x
++#endif
+ 
+ float3 SRGBToLinearOutput(float3 srgb)
+ {
+@@ -21,7 +24,7 @@ float4 SRGBToLinearOutput(float4 srgb)
+ 
+ float4 ToSceneOutput(float4 displayColor)
+ {
+-    if (RenderColorSpaceParameters.x > 0.5)
++    if (LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5)
+         displayColor.rgb = SRGBToLinearOutput(displayColor.rgb);
+     return displayColor;
+ }
+@@ -36,14 +39,14 @@ float3 LinearToSRGBOutput(float3 linearRgb)
+ 
+ float4 ToDisplayOutput(float4 linearColor)
+ {
+-    if (RenderColorSpaceParameters.x < 0.5)
++    if (LL_RENDER_COLOR_SPACE_PARAMETER_X < 0.5)
+         linearColor.rgb = LinearToSRGBOutput(linearColor.rgb);
+     return linearColor;
+ }
+ 
+ float3 LinearizeLegacyInput(float3 color)
+ {
+-    return RenderColorSpaceParameters.x > 0.5 ? SRGBToLinearOutput(color) : color;
++    return LL_RENDER_COLOR_SPACE_PARAMETER_X > 0.5 ? SRGBToLinearOutput(color) : color;
+ }
+ 
+ float4 ToLinearSceneOutput(float4 linearColor)

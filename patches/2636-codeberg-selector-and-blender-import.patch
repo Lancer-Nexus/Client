@@ -1,0 +1,297 @@
+diff --git a/src/Editor/LibreLancer.ContentEdit/BlenderImport.py b/src/Editor/LibreLancer.ContentEdit/BlenderImport.py
+--- a/src/Editor/LibreLancer.ContentEdit/BlenderImport.py
++++ b/src/Editor/LibreLancer.ContentEdit/BlenderImport.py
+@@ -8,4 +8,6 @@
+                           filter_glob='',
+                           export_extras=True,
+                           use_mesh_edges=True,
++                          export_apply=True,
++                          export_merge_animation='NLA_TRACK',
+                           export_image_format='AUTO')
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -147,6 +147,11 @@
+         private GameObject? userWaypoint;
+         private int userWaypointCounter;
+         private const float WaypointSelectionStartSize = 52f;
++        private const float ShipPickHalfSize = 12f;
++        private const float LootPickHalfSize = 10f;
++        private const float WaypointPickHalfSize = WaypointSelectionStartSize / 2f;
++        private const float SolarPickHalfSize = 24f;
++        private bool showPickRects = false;
+         private const float WaypointSelectionEndSize = 150f;
+         private const double WaypointSelectionAnimationDuration = 0.18;
+         private int selectedWaypointAnimationObject;
+@@ -848,11 +853,7 @@
+             void UpdateList()
+             {
+                 playerPos = game.player.Transform.Position;
+-                Contacts = game.world.Objects.Where(x => x != game.player &&
+-                                                         x.Kind is GameObjectKind.Ship or GameObjectKind.Solar
+-                                                             or GameObjectKind.Waypoint or GameObjectKind.Loot &&
+-                                                         !string.IsNullOrWhiteSpace(x.Name?.GetName(game.Game.GameData,
+-                                                             Vector3.Zero)))
++                Contacts = game.world.Objects.Where(game.IsContact)
+                     .Where(contactFilter)
+                     .Select(GetContact)
+                     .OrderBy(x => x.Distance).ToArray();
+@@ -2274,35 +2275,62 @@
+ 
+         private GameObject? GetMouseSelection()
+         {
+-            return GetWaypointScreenSelection(Game.Mouse.X, Game.Mouse.Y) ??
++            return GetReticleScreenSelection(Game.Mouse.X, Game.Mouse.Y) ??
+                    world.GetSelection(activeCamera, player, Game.Mouse.X, Game.Mouse.Y, Game.Width, Game.Height);
+         }
+ 
+-        private GameObject? GetWaypointScreenSelection(float mouseX, float mouseY)
++        private bool IsContact(GameObject obj) =>
++            obj != player &&
++            obj.Kind is GameObjectKind.Ship or GameObjectKind.Solar or GameObjectKind.Waypoint
++                or GameObjectKind.Loot &&
++            !string.IsNullOrWhiteSpace(obj.Name?.GetName(Game.GameData, Vector3.Zero));
++
++        private bool IsSelectionCandidate(GameObject obj) =>
++            obj != player &&
++            (obj.Flags & GameObjectFlags.Hidden) == 0 &&
++            (obj.Kind == GameObjectKind.Waypoint || IsContact(obj));
++
++        private float PickHalfSize(GameObject obj) => obj.Kind switch
++        {
++            GameObjectKind.Ship => ShipPickHalfSize,
++            GameObjectKind.Loot => LootPickHalfSize,
++            GameObjectKind.Waypoint => WaypointPickHalfSize,
++            _ => SolarPickHalfSize
++        };
++
++        private bool TryGetPickRect(GameObject obj, out RectangleF rect)
++        {
++            var (pos, visible) = ScreenPosition(obj);
++            if (!visible)
++            {
++                rect = default;
++                return false;
++            }
++
++            var halfSize = PickHalfSize(obj) * ui.PointsToPixelsF(Vector2.One).X;
++            rect = new RectangleF(pos.X - halfSize, pos.Y - halfSize, halfSize * 2, halfSize * 2);
++            return true;
++        }
++
++        private GameObject? GetReticleScreenSelection(float mouseX, float mouseY)
+         {
+             GameObject? result = null;
+             var bestDistance = float.MaxValue;
+-            var playerPosition = player.Transform.Position;
++            var cameraPosition = activeCamera.Position;
+             foreach (var obj in world.Objects)
+             {
+-                if (obj.Kind != GameObjectKind.Waypoint)
++                if (!IsSelectionCandidate(obj) ||
++                    !TryGetPickRect(obj, out var rect) ||
++                    !rect.Contains(mouseX, mouseY))
+                 {
+                     continue;
+                 }
+ 
+-                var (pos, visible) = ScreenPosition(obj);
+-                if (!visible)
+-                {
+-                    continue;
+-                }
+-
+-                var distance = Vector3.Distance(playerPosition, obj.Transform.Position);
+-                var pickRadius = MathHelper.Clamp(distance / 220f, 18f, 90f);
+-                var mouseDistance = Vector2.Distance(new Vector2(mouseX, mouseY), pos);
+-                if (mouseDistance <= pickRadius && mouseDistance < bestDistance)
++                var distance = Vector3.DistanceSquared(cameraPosition, obj.Transform.Position);
++                if (distance < bestDistance)
+                 {
+                     result = obj;
+-                    bestDistance = mouseDistance;
++                    bestDistance = distance;
+                 }
+             }
+ 
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.Debug.cs b/src/LibreLancer/GameStates/SpaceGameplay.Debug.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.Debug.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.Debug.cs
+@@ -130,6 +130,7 @@
+ 
+             ImGui.Checkbox("Draw autopilot avoidance", ref world.RenderAutopilotDebug);
+             ImGui.Checkbox("Draw formation lines", ref world.RenderFormationDebug);
++            ImGui.Checkbox("Draw selection rects", ref showPickRects);
+ 
+             bool hasDebug = world.Physics!.DebugRenderer != null;
+             ImGui.Checkbox("Draw hitboxes", ref hasDebug);
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs b/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
+@@ -298,10 +298,34 @@
+         );
+     }
+ 
++    private void DrawPickRects(DrawList2D drawList)
++    {
++        var hovered = GetReticleScreenSelection(Game.Mouse.X, Game.Mouse.Y);
++        foreach (var obj in world.Objects)
++        {
++            if (!IsSelectionCandidate(obj) || !TryGetPickRect(obj, out var rect))
++                continue;
++
++            var color = obj == hovered
++                ? new Color4(255, 255, 0, 255)
++                : new Color4(255, 0, 255, 255);
++            var tl = new Vector2(rect.X, rect.Y);
++            var tr = new Vector2(rect.X + rect.Width, rect.Y);
++            var bl = new Vector2(rect.X, rect.Y + rect.Height);
++            var br = new Vector2(rect.X + rect.Width, rect.Y + rect.Height);
++            drawList.DrawLine(color, tl, tr, 1.5f);
++            drawList.DrawLine(color, tr, br, 1.5f);
++            drawList.DrawLine(color, br, bl, 1.5f);
++            drawList.DrawLine(color, bl, tl, 1.5f);
++        }
++    }
++
+     private void IndicatorLayerOnRender(UiContext context, double delta, DrawList2D drawList,
+         RectangleF clientRectangle)
+     {
+         DrawSteeringArrows(context, drawList);
++        if (showPickRects)
++            DrawPickRects(drawList);
+ 
+         foreach (var obj in world.Objects)
+         {
+diff --git a/docs/evidence/renderer/planetary-ring-parity-audit-20261026.md b/docs/evidence/renderer/planetary-ring-parity-audit-20261026.md
+--- a/docs/evidence/renderer/planetary-ring-parity-audit-20261026.md
++++ b/docs/evidence/renderer/planetary-ring-parity-audit-20261026.md
+@@ -1,53 +1,71 @@
+ # Planetary ring parity audit — 2026-10-26
+ 
+-## Retail evidence
++## Retail and NAP configuration
+ 
+ Retail reference files are from the staged QA copy under
+ `Data/NAP/QA/retail-atmosphere-reference-20261025/retail-install`; no Retail
+-client runtime image was captured for this audit. The EW05 system INI SHA-256
+-is `2abf08effc77ea4f2c730785d11158517d04a77b0f11efd6652d88919e895dad`;
+-`DATA/SOLAR/RINGS/ew05_ring.ini` is
+-`328dab4e1d9ef81ee4bf09827027e0c629e64288bf4f419b8c40a12e2d847021`.
++client runtime image was captured. The Retail EW05 system INI SHA-256 is
++`2abf08effc77ea4f2c730785d11158517d04a77b0f11efd6652d88919e895dad`.
++The matching NAP system INI SHA-256 is
++`43b262d5191cdda886140c09dd63b31e50885222bca604f4ae59435ecbb326cf`.
+ 
+-Retail EW05 defines two `ring` references on gravity buoys, each tied to a ring
+-zone. The zones are rotated rings with sizes `18000, 7000, 500` and
+-`15000, 5000, 500`. Ring INIs configure the Exterior shape and its texture
+-strip, optional `ringdetail` shape and tile count, tint/opacity, edge profile,
+-segment count, fade/transition values, and optional Cloud puffs. The latter
+-include maximum render distance, count, radius, two colors, maximum alpha,
+-weighted puff-shape choices, drift factor and near-fade distances. The shared
+-`shapes.ini` maps exterior/detail shapes and the four `rock_wisp` atlas cells in
+-`rings.txm`.
++Both sources define two gravity-buoy ring objects, rotated `20, 10, 0`,
++linked to ring zones with sizes `18000, 7000, 500` and `15000, 5000, 500`.
++The first ring uses `icering1`, the second `ring3`; both configure a
++`ringdetail` layer tiled `25, 5`, opacity `0.7`, edge values `0.1/0.3`, 64
++segments, and `transition_dist=100`. Both Clouds sections configure 40 puffs,
++maximum distance 800, radius 80, the same purple color range, four weighted
++`rock_wisp` shapes, drift 1, and near fade `175, 300`. The Retail and NAP INI
++files are not byte-identical because of case, paths, and formatting, but the
++ring data and values match.
+ 
+-## Implemented Client path
++The active NAP package manifest used for the Client capture has SHA-256
++`a24c43f274622c2e2af8ca9d2065af918ab79b5b02b8ee858d3da6b6b2ef9be2`. Its
++`system.nap` contains the EW05 system and both ring INIs; `material.nap`
++contains `solar/rings/rings.txm`; `world.nap` contains the EW05 system. All
++13 archive files passed `nexus-pack verify` before launch. This app package set
++was copied under `Data/NAP/QA/planetary-ring-compare-20261026` from the
++NAP-provenance QA set documented in
++`Data/NAP/QA/soft-particles-renderer-20261026/README.md`; the current Release
++Client binaries were copied from the build output.
+ 
+-The Client resolves each system object's `RingZone` to runtime ring geometry
+-and parses the associated ring INI and texture-panel definitions. The renderer
+-loads the referenced texture library, draws the configured Exterior strip and
+-tiled `ringdetail` overlay, and applies the configured color, opacity, edge
+-profile, segment count and ring-zone transform. It releases both vertex buffers
+-when the system changes or the world is disposed.
++## Client capture
+ 
+-Configured Cloud puffs are seeded from the zone nickname, sampled in the ring
+-annulus and vertical zone thickness, weighted by `puff_weights`, billboarded
+-from the named atlas cells, tinted between `puff_colora` and `puff_colorb`,
+-limited by `max_distance`, and hidden/faded according to `near_fade_distance`.
+-`puff_drift` moves them tangentially around the ring. The drift value is treated
+-as world units per second and converted to angular velocity by dividing by each
+-puff's radius.
++The NAP-only Release client loaded EW05 in standalone mode with local
++invulnerability and completed a 1280x720 OpenGL readback. The capture is
++`Data/NAP/QA/planetary-ring-compare-20261026/captures/ew05-rings-6000.png`,
++SHA-256
++`0f7d440f3b18b1fb2fe55e6eb533053ec7bbcc6df9ca0482be66e8aa17fc4fa5`.
++The runtime log records ship position `(0,0,-6000)` and a successful readback.
++This position is 6000 units from ring center, outside the configured 800-unit
++puff maximum distance. The camera is nearly edge-on across the ring plane, so
++the render appears as a narrow horizontal line; this is not useful to compare
++texture detail or puff appearance.
+ 
+-## Inference and remaining comparison
+ 
+-The original client was not observed in this pass. The Client interprets
+-`fade_range` as the near/far camera-distance interval (sorting its two endpoints
+-before interpolation); when absent, `transition_dist` is treated as a fade
+-interval from zero to that value. This is an implementation assumption based
+-on authored INI ranges, not verified Retail semantics. The interpretation of
+-`puff_drift` as tangential world speed per second is also inferred; the INI
+-provides a scalar but does not specify units.
++## Renderer implementation and limits
+ 
+-A controlled Retail-versus-Client capture is still needed for the fade curve,
+-detail-layer appearance/order, puff distribution, motion speed and near fade.
+-No NAP runtime was launched during this pass. The direct visual-parity task
+-remains open until these items are compared in a verified NAP-only Client run
+-and a Retail scene capture.
++The current patch series includes patches 2634 and 2635. The implementation
++parses the ring INI and atlas panels, creates a procedural annulus, draws
++exterior/detail layers, distance fades, and configured puffs. `fade_range` is
++interpreted as a sorted near/far camera-distance pair; absent that field,
++`transition_dist` is treated as a fade from zero to the configured distance.
++`puff_drift` is interpreted as tangential world units per second. These
++semantics remain inferred because the Retail source only gives scalar values.
++
++There is a transform question to resolve before calling this parity verified:
++the game attaches `PlanetaryRingRenderer` as an extra renderer on each gravity
++buoy and passes the linked `Zone`, while the renderer's `Point()` constructs
++geometry from zone coordinates and rotation. `Ew05_gravity_buoy_*` and their
++zones have the same authored center and rotation, but the ring renderer's
++attachment transform and render ordering still need inspection in a useful
++near-ring scene. The failed edge-on capture cannot validate either.
++
++## Result
++
++Static configuration parity is strong for the EW05 ring references, dimensions,
++rotations, texture names, tile count and puff settings. Visual parity is
++unverified: no Retail runtime frame was captured, and the Client screenshot
++shows too little of the ring for comparison. A controlled near-ring Retail and
++Client capture is still required for layer appearance, fade behavior, puff
++placement/motion and transform alignment.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -553,3 +553,4 @@
+ | 2633 | Use WattleScript string concatenation in Social Manager |
+ | 2634 | Render a procedural exterior surface for objects linked to planetary ring zones |
+ | 2635 | Render planetary ring detail tiles, distance fades and drifting cloud puffs |
++| 2636 | Adopt upstream contact reticle picking, selection diagnostics and Blender import flags |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -617,3 +617,4 @@
+ client 2633-fix-social-manager-string-concat.patch
+ client 2634-planetary-ring-exterior-renderer.patch
+ client 2635-planetary-ring-detail-fades-and-clouds.patch
++client 2636-codeberg-selector-and-blender-import.patch

@@ -1,0 +1,298 @@
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -491,6 +491,75 @@
+         var order = new int[nodeCount];
+         var count = CompileOrder(externalResources, order);
+         return new SystemRenderPassSchedule(this, order, count, topologyVersion);
++    }
++
++    /// <summary>
++    /// Derives conservative logical resource lifetimes from the same schedule
++    /// used for execution. This is analysis only; renderer-owned targets are
++    /// still allocated by their current owners.
++    /// </summary>
++    public SystemRenderResourceLifetimePlan AnalyzeResourceLifetimes(
++        SystemRenderResource externalResources = SystemRenderResource.None)
++    {
++        EnsureNotExecuting("analyze resource lifetimes for");
++        var order = new int[nodeCount];
++        var count = CompileOrder(externalResources, order);
++        var firstUse = new int[SystemRenderResourceCatalog.Count];
++        var lastUse = new int[SystemRenderResourceCatalog.Count];
++        var firstNode = new string?[SystemRenderResourceCatalog.Count];
++        var lastNode = new string?[SystemRenderResourceCatalog.Count];
++        var conditional = new bool[SystemRenderResourceCatalog.Count];
++        Array.Fill(firstUse, -1);
++        Array.Fill(lastUse, -1);
++
++        var external = SystemRenderResourceSet.FromMask(externalResources);
++        for (var position = 0; position < count; position++)
++        {
++            var node = nodes[order[position]];
++            var reads = node.RequiredReads.Union(node.Reads);
++            var writes = node.Writes;
++            var conditionalAccess = node.OptionalReads.Union(node.OptionalWrites);
++            if (node.Pass is { } pass)
++            {
++                var descriptor = SystemRenderPasses.Get(pass);
++                reads = reads.Union(descriptor.ReadResources);
++                writes = descriptor.WriteResources;
++                conditionalAccess = conditionalAccess.Union(descriptor.OptionalReadResources)
++                    .Union(descriptor.Conditional ? reads.Union(writes) : SystemRenderResourceSet.Empty);
++            }
++
++            var access = reads.Union(writes);
++            foreach (var resource in SystemRenderResourceCatalog.Resources)
++            {
++                if (!access.Contains(resource) || resource == SystemRenderResourceId.FrameState)
++                    continue;
++                var index = (int)resource;
++                if (firstUse[index] < 0)
++                {
++                    firstUse[index] = position;
++                    firstNode[index] = node.Name;
++                }
++                lastUse[index] = position;
++                lastNode[index] = node.Name;
++                if (conditionalAccess.Contains(resource))
++                    conditional[index] = true;
++            }
++        }
++
++        var lifetimes = new SystemRenderResourceLifetime[SystemRenderResourceCatalog.Count];
++        var lifetimeCount = 0;
++        foreach (var resource in SystemRenderResourceCatalog.Resources)
++        {
++            var index = (int)resource;
++            if (firstUse[index] < 0)
++                continue;
++            var metadata = SystemRenderResourceMetadata.Get(resource);
++            lifetimes[lifetimeCount++] = new SystemRenderResourceLifetime(resource,
++                firstUse[index], lastUse[index], firstNode[index]!, lastNode[index]!,
++                external.Contains(resource), conditional[index], metadata);
++        }
++        Array.Resize(ref lifetimes, lifetimeCount);
++        return new SystemRenderResourceLifetimePlan(lifetimes);
+     }
+ 
+     private int CompileOrder(SystemRenderResource externalResources, int[] order)
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -0,0 +1,72 @@
++using System;
++
++namespace LibreLancer.Graphics;
++
++/// <summary>One logical resource's inclusive interval in a compiled frame graph.</summary>
++public readonly record struct SystemRenderResourceLifetime(
++    SystemRenderResourceId Resource,
++    int FirstUse,
++    int LastUse,
++    string FirstNode,
++    string LastNode,
++    bool IsExternal,
++    bool IsConditional,
++    SystemRenderResourceDescription Description);
++
++/// <summary>
++/// Conservative lifetime analysis for a compiled render graph. It reports
++/// safe alias candidates but does not allocate or bind GPU resources.
++/// </summary>
++public sealed class SystemRenderResourceLifetimePlan
++{
++    private readonly SystemRenderResourceLifetime[] lifetimes;
++
++    internal SystemRenderResourceLifetimePlan(SystemRenderResourceLifetime[] lifetimes) =>
++        this.lifetimes = lifetimes;
++
++    public ReadOnlySpan<SystemRenderResourceLifetime> Lifetimes => lifetimes;
++
++    public bool TryGet(SystemRenderResourceId resource, out SystemRenderResourceLifetime lifetime)
++    {
++        foreach (var item in lifetimes)
++        {
++            if (item.Resource != resource)
++                continue;
++            lifetime = item;
++            return true;
++        }
++        lifetime = default;
++        return false;
++    }
++
++    /// <summary>
++    /// Returns true only when two distinct, renderer-owned resources have
++    /// identical declared allocation requirements and disjoint lifetimes.
++    /// </summary>
++    public bool CanAlias(SystemRenderResourceId first, SystemRenderResourceId second)
++    {
++        if (first == second || !TryGet(first, out var a) || !TryGet(second, out var b))
++            return false;
++        if (a.IsExternal || b.IsExternal || a.IsConditional || b.IsConditional)
++            return false;
++        if (!CanBeTransient(a.Description) || !CanBeTransient(b.Description))
++            return false;
++        if (!SameAllocationRequirements(a.Description, b.Description))
++            return false;
++        return a.LastUse < b.FirstUse || b.LastUse < a.FirstUse;
++    }
++
++    private static bool CanBeTransient(SystemRenderResourceDescription description) =>
++        description.Owner == SystemRenderResourceOwner.Renderer &&
++        description.Extent is SystemRenderResourceExtentKind.Framebuffer or
++            SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled &&
++        description.Resolve == SystemRenderResourceResolveBehavior.None &&
++        description.BackingCount == 1;
++
++    private static bool SameAllocationRequirements(SystemRenderResourceDescription a,
++        SystemRenderResourceDescription b) =>
++        a.Owner == b.Owner && a.Extent == b.Extent && a.Aspect == b.Aspect &&
++        a.Usage == b.Usage && a.Format == b.Format && a.Samples == b.Samples &&
++        a.Resolve == b.Resolve && a.ScaleMultiplier == b.ScaleMultiplier &&
++        a.BackingCount == b.BackingCount;
++}
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -176,6 +176,56 @@
+             "SMAA blend weights",
+             "SMAA neighborhood blend"
+         }, order);
++    }
++
++    [Fact]
++    public void LifetimeAnalysisFindsDisjointCompatibleRendererResources()
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("write edges", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaEdges, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        graph.AddResourceAction("read edges", () => { }, SystemRenderResource.SmaaEdges,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 1);
++        graph.AddResourceAction("write weights", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaWeights, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 2);
++        graph.AddResourceAction("read weights", () => { }, SystemRenderResource.SmaaWeights,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 3);
++
++        var plan = graph.AnalyzeResourceLifetimes();
++
++        Assert.True(plan.TryGet(SystemRenderResourceId.SmaaEdges, out var edges));
++        Assert.True(plan.TryGet(SystemRenderResourceId.SmaaWeights, out var weights));
++        Assert.Equal((0, 1), (edges.FirstUse, edges.LastUse));
++        Assert.Equal((2, 3), (weights.FirstUse, weights.LastUse));
++        Assert.True(plan.CanAlias(SystemRenderResourceId.SmaaEdges,
++            SystemRenderResourceId.SmaaWeights));
++        Assert.False(plan.CanAlias(SystemRenderResourceId.SmaaEdges,
++            SystemRenderResourceId.SmaaEdges));
++    }
++
++    [Fact]
++    public void LifetimeAnalysisExcludesExternalAndConditionalResourcesFromAliasing()
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("read edges", () => { }, SystemRenderResource.SmaaEdges,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        graph.AddResourceAction("write optional weights", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaWeights, SystemRenderResource.None,
++            SystemRenderResource.SmaaWeights, priority: 1);
++
++        var plan = graph.AnalyzeResourceLifetimes(SystemRenderResource.SmaaEdges);
++
++        Assert.True(plan.TryGet(SystemRenderResourceId.SmaaEdges, out var edges));
++        Assert.True(plan.TryGet(SystemRenderResourceId.SmaaWeights, out var weights));
++        Assert.True(edges.IsExternal);
++        Assert.True(weights.IsConditional);
++        Assert.False(plan.CanAlias(SystemRenderResourceId.SmaaEdges,
++            SystemRenderResourceId.SmaaWeights));
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -109,13 +109,20 @@
+ touches. Bloom extraction and its six blur directions remain grouped in the
+ Bloom stage.
+ 
+-Conservative lifetime derivation must include that grouped Bloom work and
+-conditional allocation/failure paths before an allocator can use the schedule.
++Patch 2703 derives inclusive first-use and last-use intervals from the exact
++compiled graph order. It records the nodes that start and end each interval,
++and marks externally provided and optional resources. A pair is reported as a
++possible alias only when both resources are renderer-owned, unconditional,
++have identical declared allocation requirements, and their intervals do not
++overlap. This is analysis only: it neither allocates nor binds GPU targets.
++The still-grouped Bloom stage has one conservative stage-level interval, so
++its extraction and blur temporaries cannot yet be independently scheduled or
++reused.
+ 
+ This is an allocation contract inventory, not a resolved allocation plan.
+-Detailed mip/layer views, nested subpass scheduling, conditional lifetime
++Detailed mip/layer views, Bloom's nested subpass schedule, conditional lifetime
+ bounds, synchronization, backend format resolution, and GPU retirement are
+-still outstanding. No resource aliasing is enabled.
++still outstanding. The analysis does not enable resource aliasing.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. No resource aliasing or backend execution is claimed by this audit.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -576,14 +576,18 @@
+    die Szenenpässe. Damit kompiliert und führt der Systemrenderer diese
+    Abhängigkeiten gemeinsam aus. Patch 2702 hebt SMAA-Kantenerkennung,
+    Blend-Gewichte und Neighborhood-Blend als einzelne Scheduler-Aktionen mit
+-   ihren Attachment-Abhängigkeiten heraus. Bloom-Extraktion
+-   und sechs Blur-Richtungen sind weiterhin eine gruppierte Stage. Deren
+-   Scheduler-Aufteilung, Mip-/Layerbereiche, konditionale Lebenszeiten,
+-   Synchronisierung und GPU-Freigabe fehlen noch; Allokation und Aliasing sind
+-   damit nicht umgesetzt.
++   ihren Attachment-Abhängigkeiten heraus. Patch 2703 leitet inklusive
++   Lebenszeitintervalle aus der kompilierten Graphreihenfolge ab und meldet
++   konservative Alias-Kandidaten nur für identische Anforderungen ohne
++   Überlappung. Optionale und externe Ressourcen bleiben ausgeschlossen.
++   Das ist eine Analyse; Targets werden weiter von ihren bisherigen Besitzern
++   angelegt. Bloom-Extraktion und sechs Blur-Richtungen sind weiterhin eine
++   gruppierte Stage, ihre Einzelintervalle fehlen. Mip-/Layerbereiche,
++   Synchronisierung, Backend-Ausführung und GPU-Freigabe sind ebenfalls offen;
++   Aliasing wird noch nicht genutzt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+-   Backend-Ausführung, Ressourcen-Lebenszeiten und Fehlerwiederherstellung
+-   bleiben offen. Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
++   Backend-Ausführung und Ressourcen-Fehlerwiederherstellung bleiben offen.
++   Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+    drei Fragmentuniformblöcke ohne Schatten und vier mit Schatten. Das beseitigt
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 539 Client entries, five Protocol patches and two
++The active series contains 540 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -637,4 +637,4 @@
+ | 2700 | Separate resolved scene and post-process color resources |
+ | 2701 | Schedule post-process stages in the SystemRenderer frame graph |
+ | 2702 | Schedule SMAA GPU subpasses as individual frame-graph actions |
+-
++| 2703 | Analyze conservative render-resource lifetimes and alias candidates |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -545,3 +545,4 @@
+ client 2700-separate-resolved-and-postprocess-color-resources.patch
+ client 2701-schedule-postprocess-stages-in-system-renderer-frame-graph.patch
+ client 2702-schedule-smaa-gpu-subpasses-as-frame-graph-actions.patch
++client 2703-analyze-render-resource-lifetimes.patch

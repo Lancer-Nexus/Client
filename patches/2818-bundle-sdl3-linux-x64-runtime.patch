@@ -1,0 +1,219 @@
+--- a/scripts/BuildLL/Program.cs
++++ b/scripts/BuildLL/Program.cs
+@@ -7,6 +7,7 @@
+ using System.Net;
+ using System.Threading.Tasks;
+ using System.Runtime.InteropServices;
++using System.Security.Cryptography;
+ using System.Text.Json;
+ using static Bullseye.Targets;
+ using static BuildLL.Runtime;
+@@ -153,6 +154,9 @@
+                 CopyFile("deps/openal-soft-license.txt", outdir);
+                 CopyFile("deps/openal-soft-sourceurl.txt", outdir);
+             }
++            if (rid == "linux-x64")
++                File.Copy("obj/sdl3-source/SDL3-3.2.0/LICENSE.txt",
++                    Path.Combine(outdir, "SDL3-LICENSE.txt"), true);
+             CopyFile("LICENSE", outdir);
+             var unixTime = (long)((Invoked - new DateTime(1970, 1, 1, 0, 0, 0)).TotalSeconds);
+             if (sdk && withUpdates) {
+@@ -279,6 +283,63 @@
+             File.CreateSymbolicLink(Path.GetFullPath("bin/builddeps/bin/dxc"), Path.GetFullPath("obj/dxc-build/bin/dxc"));
+         }
+ 
++        static void BuildSDL3LinuxX64()
++        {
++            const string sourceUrl = "https://www.libsdl.org/release/SDL3-3.2.0.tar.gz";
++            const string sourceSha256 = "bf308f92c5688b1479faf5cfe24af72f3cd4ce08d0c0670d6ce55bc2ec1e9a5e";
++            const string archivePath = "obj/sdl3-3.2.0.tar.gz";
++            const string sourceRoot = "obj/sdl3-source";
++            const string sourcePath = "obj/sdl3-source/SDL3-3.2.0";
++            const string extractionMarker = "obj/sdl3-source/.sdl3-3.2.0-extracted";
++            const string buildPath = "obj/sdl3-linux-x64";
++            const string outputPath = "bin/natives/x64/libSDL3.so.0";
++
++            if (!File.Exists(archivePath))
++                DownloadFile(sourceUrl, archivePath);
++
++            using (var archive = File.OpenRead(archivePath))
++            {
++                var actualHash = Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant();
++                if (!actualHash.Equals(sourceSha256, StringComparison.OrdinalIgnoreCase))
++                    throw new InvalidDataException($"SDL3 source archive SHA-256 mismatch: {actualHash}");
++            }
++
++            if (!File.Exists(extractionMarker) ||
++                File.ReadAllText(extractionMarker) != sourceSha256)
++            {
++                if (Directory.Exists(sourcePath))
++                    Directory.Delete(sourcePath, true);
++                Directory.CreateDirectory(sourceRoot);
++                RunCommand("tar", $"-xzf {Quote(Path.GetFullPath(archivePath))} -C {Quote(Path.GetFullPath(sourceRoot))}");
++                if (!File.Exists(Path.Combine(sourcePath, "CMakeLists.txt")))
++                    throw new InvalidDataException("SDL3 source archive did not contain the expected source root");
++                File.WriteAllText(extractionMarker, sourceSha256);
++            }
++
++            CMake.Run(sourcePath, new CMakeSettings
++            {
++                OutputPath = buildPath,
++                Generator = genTool,
++                BuildType = "Release",
++                Options = [
++                    "-DSDL_SHARED=ON", "-DSDL_STATIC=OFF", "-DSDL_TEST_LIBRARY=OFF",
++                    "-DSDL_TESTS=OFF", "-DSDL_EXAMPLES=OFF", "-DSDL_INSTALL=OFF",
++                    "-DSDL_GPU=ON", "-DSDL_VULKAN=ON", "-DSDL_OPENGL=ON",
++                    "-DSDL_X11=ON", "-DSDL_X11_SHARED=ON", "-DSDL_WAYLAND=OFF",
++                    "-DSDL_OFFSCREEN=ON"
++                ]
++            });
++
++            var buildArgs = parallel > 0 ? "-j" + parallel : "";
++            RunCommand(buildTool, buildArgs, buildPath);
++
++            var builtLibrary = Path.Combine(buildPath, "libSDL3.so.0.2.0");
++            if (!File.Exists(builtLibrary))
++                throw new FileNotFoundException("SDL3 build did not produce the pinned Linux x64 library", builtLibrary);
++            File.Copy(builtLibrary, outputPath, true);
++            Console.WriteLine($"Bundled SDL3 runtime: {outputPath}");
++        }
++
+         private static string VersionString = "";
+         public static void Targets()
+         {
+@@ -347,7 +408,13 @@
+                 Dotnet.BuildDebug("src/LLShaderCompiler/LLShaderCompiler.csproj");
+             });
+ 
+-            Target("BuildNatives", () =>
++            Target("BuildSDL3", () =>
++            {
++                if (!IsWindows && GetLinuxRid() == "linux-x64")
++                    BuildSDL3LinuxX64();
++            });
++
++            Target("BuildNatives", DependsOn("BuildSDL3"), () =>
+             {
+                 if (buildDebug) Console.WriteLine("Building natives with debug info");
+                 if (buildO0) Console.WriteLine("Building natives with O0 level debug");
+--- a/scripts/depcheck_unix
++++ b/scripts/depcheck_unix
+@@ -8,3 +8,6 @@
+ check_command dotnet
+ check_command cmake
+ check_command make
++check_command tar
++check_command pkg-config
++pkg-config --exists x11 xext || { echo >&2 "Missing SDL3 Linux build dependencies: install libx11-dev and libxext-dev"; exit 1; }
+--- a/src/LibreLancer.Base/Platforms/DllMap.cs
++++ b/src/LibreLancer.Base/Platforms/DllMap.cs
+@@ -61,6 +61,15 @@
+             mappedName = libs.TryGetValue(libraryName, out mappedName) ? mappedName : libraryName;
+         }
+ 
++        // Prefer the SDL3 runtime shipped beside the client, while preserving
++        // the existing system-library fallback for development installs.
++        if (libraryName == "SDL3" && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
++        {
++            var bundledPath = Path.Combine(AppContext.BaseDirectory, "x64", "libSDL3.so.0");
++            if (File.Exists(bundledPath))
++                return NativeLibrary.Load(bundledPath);
++        }
++
+         return NativeLibrary.Load(mappedName, assembly, dllImportSearchPath);
+     }
+ }
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1914,8 +1914,12 @@
+ Renderer2D, rich-text, window lifecycle and HDR/Bloom/SSAO/SMAA checks.
+ 
+ The migration remains open. Native SDL3 discovery is environment-dependent and
+-currently falls back to SDL2 when the library is unavailable; packaged runtime
+-availability has not been checked on each supported OS. A focused SDL3/OpenGL
++currently falls back to SDL2 when the library is unavailable. BuildLL now pins
++and builds SDL 3.2.0 for Linux x64, places `libSDL3.so.0` in the package's `x64`
++directory, and the Linux loader prefers that bundled copy before checking the
++system. This first Linux bundle enables X11, OpenGL, Vulkan/SDL_GPU and offscreen
++video; Wayland and non-x64 Linux bundles remain open. Windows packaging and
++macOS runtime availability still need direct package verification. A focused SDL3/OpenGL
+ Renderer2D comparison now passes its solid and four-quadrant texture probes plus
+ regular and bold-italic rich text at 96×64 and after resize to 128×80. The
+ initial apparent failure was a probe-coordinate error: OpenGL returns
+@@ -1946,3 +1950,14 @@
+ an SDL3 audio prototype demonstrates feature and latency parity. The source
+ audit is recorded in [SDL3 data/audio feasibility]
+ (evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
++
++### Linux SDL3 bundle build (2026-11-01)
++
++BuildLL downloads the pinned SDL 3.2.0 source archive, verifies its SHA-256,
++builds its shared Linux x64 library with X11 and both OpenGL/Vulkan support, and
++copies the real versioned library bytes to `bin/natives/x64/libSDL3.so.0`.
++The published package includes SDL's license. At runtime, `DllMap` prefers this
++package-local library and retains the system SDL3 fallback for development
++layouts. The build requires X11 and Xext development packages; optional
++Wayland support is not part of this first bundle. See [Linux SDL3 bundle build]
++(evidence/renderer/sdl3-linux-bundle-20261101.md).
+--- /dev/null
++++ b/docs/evidence/renderer/sdl3-linux-bundle-20261101.md
+@@ -0,0 +1,44 @@
++# SDL3 Linux x64 bundle build (2026-11-01)
++
++## Pinned source and build
++
++SDL 3.2.0 is the version already shipped as `SDL3.dll` in the Windows native
++dependencies. BuildLL now uses the matching official source archive:
++
++- Source: `https://www.libsdl.org/release/SDL3-3.2.0.tar.gz`
++- SHA-256: `bf308f92c5688b1479faf5cfe24af72f3cd4ce08d0c0670d6ce55bc2ec1e9a5e`
++- Target: Linux x64 shared library, ABI name `libSDL3.so.0`
++- Enabled backends: X11, OpenGL, Vulkan/SDL_GPU and offscreen video
++- SDL3 shared library dependencies reported by `ldd`: libc and libm; X11 is
++  loaded dynamically by SDL
++
++The initial configure failed because this host lacked Xext development headers.
++The follow-up build used the distribution's `libxext-dev` package extracted
++under `obj/sdl3-sysroot`; it did not install or modify system packages. Its
++development package lacked the linked Xext runtime soname, so the test sysroot
++was completed with a link to the system `libXext.so.6`. The resulting SDL build
++selected `libXext.so.6` for its dynamic X11 module and built all shared-library
++targets. Normal builds require `libx11-dev`, `libxext-dev`, CMake and a C
++compiler. This Linux bundle currently selects X11; Wayland and non-x64 Linux
++packages remain open.
++
++BuildLL verifies the downloaded archive hash before extraction. Its standalone
++`BuildSDL3` target passed and `BuildNatives` depends on it. The target builds SDL3
++and copies the versioned library bytes to
++`bin/natives/x64/libSDL3.so.0`, and includes the upstream license in the release
++package. The Linux DllImport resolver loads that package-local file first, then
++retains the system `libSDL3.so.0` mapping for development layouts.
++
++The generated library SHA-256 is
++`926a2a312f016a95e4148a155dec735e3b7082e2456b6a1a6e91be0baa6f970f`; `ldd`
++reports only libc and libm. A self-contained Release publish under `obj/`
++automatically copied that exact library into `x64/` from `bin/natives/x64/`.
++The client ran with no `LD_LIBRARY_PATH`; `LD_DEBUG=libs` confirms it loaded
++the package-local file. SDL 3.2.0 initialized the X11 driver and its Vulkan
++smoke exited 0 after PBR HDR/LDR readback and GPU resource-retirement checks.
++The OpenGL context also initialized on Mesa Intel Iris Xe and passed the first
++solid, four-quadrant texture and rich-text pixel probes. The full OpenGL
++lifecycle smoke did not finish: this X display did not deliver its expected
++resize event. A full BuildNatives/package build remains unverified because the
++existing root CMake cache points at deleted Fontconfig/HarfBuzz development
++files under `/tmp`.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -752,3 +752,4 @@
+ | 2815 | Smoke OpenGL window minimize, clear and restore |
+ | 2816 | Record SDL3 OpenGL renderer lifecycle and migration checkpoint |
+ | 2817 | Verify SDL3 OpenGL Renderer2D and audit SDL3 data/audio migration |
++| 2818 | Bundle the SDL3 Linux x64 runtime |
+--- a/patches/series
++++ b/patches/series
+@@ -660,3 +660,4 @@
+ client 2815-smoke-opengl-window-minimize-restore.patch
+ client 2816-record-sdl3-opengl-renderer-checkpoint.patch
+ client 2817-verify-sdl3-opengl-renderer2d-and-audio-data-roadmap.patch
++client 2818-bundle-sdl3-linux-x64-runtime.patch

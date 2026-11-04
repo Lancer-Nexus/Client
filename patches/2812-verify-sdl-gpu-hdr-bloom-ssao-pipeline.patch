@@ -1,0 +1,276 @@
+--- a/src/lancer/SdlGpuContextSmoke.cs
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -33,6 +33,7 @@
+         private AntialiasTarget? activeAntialiasTarget;
+         private int phase;
+         private int resizeWaitFrames;
++        private int ssaoPassEnds;
+         public int ExitCode { get; private set; } = 1;
+ 
+         protected override void Load()
+@@ -78,6 +79,8 @@
+ 
+         public void OnScreenshot(string? filename, int width, int height, Bgra8[] pixels)
+         {
++            if (phase == 2 && ssaoPassEnds != 1)
++                throw new InvalidOperationException($"SDL_GPU SSAO pass completed {ssaoPassEnds} times, expected once.");
+             var completedTarget = activeAntialiasTarget;
+             activeAntialiasTarget = null;
+             completedTarget?.Dispose();
+@@ -90,29 +93,34 @@
+             var bottomLeft = pixels[26 * width + 14];
+             var bottomRight = pixels[26 * width + 26];
+             var toneMapped = width == 128;
+-            var changedTextPixels = 0;
+-            var styledTextPixels = 0;
+-            for (var y = 0; y < height; y++)
++            var bloomProbe = pixels[(height / 2) * width + Math.Min(width - 1, width / 2 + 20)];
++            var whiteGlyphPixels = 0;
++            var limeGlyphPixels = 0;
++            for (var y = 8; y < Math.Min(height, 34); y++)
+             for (var x = 64; x < Math.Min(width, 96); x++)
+             {
+                 var pixel = pixels[y * width + x];
+-                if (pixel.G > 20)
+-                    changedTextPixels++;
+-                if (x >= 72 && pixel.G > pixel.B + 20)
+-                    styledTextPixels++;
++                if (x < 76 && pixel.R > 180 && pixel.G > 180 && pixel.B > 180)
++                    whiteGlyphPixels++;
++                if (x >= 76 && pixel.G > 150 && pixel.R < 80 && pixel.B < 80)
++                    limeGlyphPixels++;
+             }
+-            var validCenter = IsColor(center, 0, 255, 0);
++            var validCenter = toneMapped
++                ? center.R < 20 && center.G > 200 && center.B < 20 && center.A == 255
++                : IsColor(center, 0, 255, 0);
+             var validCorner = toneMapped
+-                ? corner.R > 200 && corner.G < 20 && corner.B > 200 && corner.A == 255
++                ? corner.R < 30 && corner.G < 30 && corner.B < 30 && corner.A == 255
+                 : IsColor(corner, 255, 0, 255);
+             if (!validCenter || !validCorner ||
+                 !IsColor(topLeft, 255, 0, 0) || !IsColor(topRight, 0, 255, 0) ||
+                 !IsColor(bottomLeft, 0, 0, 255) || !IsColor(bottomRight, 255, 255, 255) ||
+-                changedTextPixels < 8 || styledTextPixels < 4)
++                whiteGlyphPixels < 4 || limeGlyphPixels < 4 ||
++                toneMapped && bloomProbe.G < 2)
+                 throw new InvalidOperationException(
+                     $"SDL_GPU 2D UI readback at {width}x{height}: center {center}, corner {corner}, " +
+                     $"textured quadrants TL {topLeft}, TR {topRight}, BL {bottomLeft}, BR {bottomRight}; " +
+-                    $"text-region changed pixels {changedTextPixels}, styled-color pixels {styledTextPixels}; " +
++                    $"white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
++                    $"bloom probe {bloomProbe}; " +
+                     "expected green over magenta, red/green/blue/white texture quadrants, and regular plus " +
+                     "bold italic rich-text spans.");
+             if (phase == 0)
+@@ -121,8 +129,7 @@
+                     throw new InvalidOperationException($"Initial SDL_GPU screenshot size was {width}x{height}, expected 96x64.");
+                 Console.WriteLine($"SDL_GPU Renderer2D solid/textured draws and readback passed at {width}x{height}: " +
+                                   $"center {center}, texture TL {topLeft}, TR {topRight}, BL {bottomLeft}, " +
+-                                  $"BR {bottomRight}, text pixels {changedTextPixels}, " +
+-                                  $"styled-color pixels {styledTextPixels}.");
++                                  $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}.");
+                 phase = 1;
+                 resizeWaitFrames = 0;
+                 SetWindowSizeForSmoke(128, 80);
+@@ -130,10 +137,10 @@
+             }
+             if (phase != 2 || width != 128 || height != 80)
+                 throw new InvalidOperationException($"Resized SDL_GPU screenshot size was {width}x{height}, expected 128x80.");
+-            Console.WriteLine($"SDL_GPU resized Renderer2D/readback passed at {width}x{height}: " +
++            Console.WriteLine($"SDL_GPU resized HDR/Bloom/SMAA Renderer2D/readback passed at {width}x{height}: " +
+                               $"center {center}, texture TL {topLeft}, TR {topRight}, BL {bottomLeft}, " +
+-                              $"BR {bottomRight}, text pixels {changedTextPixels}, " +
+-                              $"styled-color pixels {styledTextPixels}.");
++                              $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
++                              $"bloom probe {bloomProbe}.");
+             ExitCode = 0;
+             uiTexture?.Dispose();
+             uiTexture = null;
+@@ -143,24 +150,49 @@
+         private void DrawUiProbe()
+         {
+             activeAntialiasTarget = new AntialiasTarget(RenderContext, Width,
+-                RenderContext.DrawableSize.Y, AntialiasMode.SMAALow, hdrOutput: phase == 1);
++                RenderContext.DrawableSize.Y, AntialiasMode.SMAALow, hdrOutput: phase == 1,
++                ssao: phase == 1);
++            activeAntialiasTarget.BloomEnabled = phase == 1;
++            activeAntialiasTarget.BloomThreshold = 0.5f;
++            activeAntialiasTarget.BloomStrength = 1f;
++            activeAntialiasTarget.BloomRadius = 2f;
++            if (phase == 1)
++                activeAntialiasTarget.GpuSubpassMarker = (pass, result) =>
++                {
++                    if (pass == SystemRenderSubpass.ScreenSpaceAmbientOcclusion &&
++                        result == SystemRenderSubpassEvent.End)
++                        ssaoPassEnds++;
++                };
++            if (phase == 1)
++            {
++                RenderContext.RenderTarget = activeAntialiasTarget.SsaoDepthTarget
++                    ?? throw new InvalidOperationException("SDL_GPU HDR/Bloom/SSAO target did not expose its depth texture.");
++                RenderContext.ClearDepth();
++            }
+             RenderContext.RenderTarget = activeAntialiasTarget;
+-            RenderContext.ClearColor = expected;
++            RenderContext.ClearColor = phase == 1 ? Color4.Black : expected;
+             RenderContext.ClearAll();
+             var drawList = RenderContext.Renderer2D.CreateDrawList();
+-            if (phase == 0)
+-                drawList.FillRectangle(new Rectangle(Width / 2 - 12,
+-                    RenderContext.DrawableSize.Y / 2 - 8, 24, 16), Color4.Lime);
++            BuiltRichText? sceneText = null;
++            if (phase == 1)
++                sceneText = AddTexturedAndRichTextUi(drawList);
++            drawList.FillRectangle(new Rectangle(Width / 2 - 12,
++                RenderContext.DrawableSize.Y / 2 - 8, 24, 16), Color4.Lime);
+             drawList.Render();
++            sceneText?.Dispose();
+             RenderContext.RenderTarget = null;
+             activeAntialiasTarget.BlitToScreen(Point.Zero);
+ 
+             var uiDrawList = RenderContext.Renderer2D.CreateDrawList();
++            var overlayText = AddTexturedAndRichTextUi(uiDrawList);
++            uiDrawList.Render();
++            overlayText.Dispose();
++        }
++
++        private BuiltRichText AddTexturedAndRichTextUi(DrawList2D uiDrawList)
++        {
+             uiDrawList.Draw(uiTexture!, new Rectangle(0, 0, 4, 4),
+                 new Rectangle(8, 8, 24, 24), Color4.White);
+-            if (phase == 1)
+-                uiDrawList.FillRectangle(new Rectangle(Width / 2 - 12,
+-                    RenderContext.DrawableSize.Y / 2 - 8, 24, 16), Color4.Lime);
+             var richText = RenderContext.Renderer2D.RichText.BuildText(new RichTextNode[]
+             {
+                 new RichTextTextNode { FontName = "Arial", FontSize = 14, Contents = "A", Color = Color4.White },
+@@ -171,8 +203,7 @@
+                 }
+             }, 64);
+             RenderContext.Renderer2D.RichText.RenderText(uiDrawList, richText, 66, 22);
+-            uiDrawList.Render();
+-            richText.Dispose();
++            return richText;
+         }
+ 
+         private static bool IsColor(Bgra8 pixel, byte r, byte g, byte b) =>
+--- a/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
+@@ -1,12 +1,10 @@
+ # Live SDL_GPU context presentation smoke (2026-11-01)
+ 
+ The asset-free `lancer --sdl-gpu-context-smoke` command selected the live
+-`SDL3GpuRenderContext` through `--renderer-backend=sdl-gpu-vulkan`'s shared
+-`GameConfiguration` path. It initialized `RenderContext`, including its
+-embedded SMAA texture uploads, rendered a green solid rectangle, a sampled
+-four-quadrant texture, and a system-font glyph through `Renderer2D` over an
+-opaque magenta clear into the owned presentation target, and captured pixels
+-through `Game.ScreenshotSave`.
++`SDL3GpuRenderContext` through the shared `GameConfiguration` path. It
++initialized `RenderContext`, rendered two `SMAALow` frames at different window
++sizes, exercised HDR tone mapping, Bloom and SSAO on the resized frame, and
++captured pixels through `Game.ScreenshotSave`.
+ 
+ Command:
+ 
+@@ -15,33 +13,33 @@
+   dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-context-smoke
+ ```
+ 
+-At 96×64, the initial frame read back opaque green `(0, 255, 0, 255)` at the
+-center, opaque magenta `(255, 0, 255, 255)` at the corner, and exact red, green,
+-blue, and white pixels at the four texture-quadrant probes. The text fixture
+-contains a regular white `A` followed by a bold italic lime `B`, built as two
+-`RichTextTextNode` style spans and rendered through `RichTextEngine.RenderText`
+-as a 2D overlay. At 96×64, screenshot readback found 131 changed text pixels,
+-including 63 pixels attributed to the second span's lime color. The smoke
+-resized the SDL window to 128×80, replaced the active viewport, and enabled HDR
+-output on the SMAA target. Tone mapping changed the magenta scene clear to
+-`(232, 0, 232, 255)`; the UI's green center, red/green/blue/white texture
+-quadrants and rich-text overlay then passed their readback checks. The second
+-span contributed 123 lime-color pixels out of 302 changed text pixels. The
+-renderer reported `vulkan`; the process exited with status 0. This run maps
+-`Arial` to Arimo through the host's fontconfig; glyph shape and coverage counts
+-can differ with installed fonts.
+-
+-This validates the live backend context, embedded uncompressed DDS byte uploads,
+-the shared `Renderer2D` shader, dynamic geometry, 2D texture upload, UV
+-interpolation and sampler path, system-font glyph atlas upload/draw, regular
+-and bold-italic rich-text spans with distinct colors, SMAA edge/weight/
+-neighborhood passes, HDR clear tone mapping, presentation-target resize,
+-screenshot readback and BGRA channel order on the Steam Runtime SDL3 Vulkan
+-driver. The postprocess draws apply the requested render target and pipeline
+-state before drawing; SMAA's fullscreen shader flips the sampled scene's
++At 96×64, the LDR frame read back opaque green `(0, 255, 0, 255)` at the center,
++opaque magenta `(255, 0, 255, 255)` at the corner, and exact red, green, blue,
++and white pixels at the four texture-quadrant probes after SMAA. The overlay
++contains a regular white `A` and a bold italic lime `B`, built as two
++`RichTextTextNode` spans and drawn through `RichTextEngine.RenderText`.
++
++After resize to 128×80, the scene used an HDR target with Bloom enabled
++(threshold 0.5, strength 1, radius 2) and SSAO enabled. The SSAO sampleable depth
++target was cleared to depth 1. The HDR green rectangle mapped to `(1,233,1)`;
++the bloom probe 20 pixels to its right read `(2,46,2)`. All four UI texture
++quadrants remained exact after the postprocess chain. The smoke observed exactly
++one successful SSAO subpass marker. Its all-far depth fixture exercises target
++allocation, binding and shader execution, but does not demonstrate occlusion
++from scene geometry. The text overlay produced 36 white-glyph and 67 lime-glyph
++pixels in its dedicated probe regions. The renderer reported `vulkan`; the
++process exited with status 0. This run maps `Arial` to Arimo through host
++fontconfig; glyph coverage can vary with installed fonts.
++
++This validates live context startup, embedded uncompressed DDS byte uploads,
++dynamic geometry and state application, 2D texture upload/UV/sampling,
++system-font atlas upload, mixed rich-text styles, SMAA edge/weight/neighborhood
++passes, an HDR scene draw through Bloom and ACES tone mapping, the SSAO pass with
++a cleared depth texture, resize, screenshot readback and BGRA channel order on
++the Steam Runtime SDL3 Vulkan driver. Fullscreen postprocess draws now apply
++their requested target and graphics state. SMAA flips the sampled scene's
+ vertical coordinate so offscreen content retains its expected screen position.
+-SDL_GPU draws apply the assembled `RenderContext` state before submitting
+-geometry. This checks a synthetic clear through ACES and does not establish HDR
+-material/geometry parity, retail UI parity, full rich-text formatting, Bloom,
+-SSAO or compatibility with other Vulkan drivers. The smoke uses no game-data
+-assets. No NAP archive was available under `Data/NAP` for a full client run.
++This synthetic run does not establish retail material or UI parity, SSAO
++occlusion quality with scene geometry, full rich-text formatting or behavior on
++other Vulkan drivers. It uses no game-data assets. No NAP archive was available
++under `Data/NAP` for a full client run.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1883,11 +1883,13 @@
+ neighborhood blending. It applies the selected render target and graphics state
+ before each fullscreen postprocess draw, and flips the SMAA source UV vertically
+ so offscreen content lands at the expected screen coordinates. The 96×64 LDR
+-frame checks SMAA and a scene-color draw; after resize, the 128×80 frame checks
+-the HDR clear through ACES tone mapping and SMAA, then verifies the 2D texture
+-quadrants and rich-text overlay. The mapped magenta clear is `(232,0,232,255)`;
+-all overlay color probes pass. The OpenGL MSAA/resolve/HDR tone-map resize smoke
+-also passes after the shared state-apply changes. HDR material geometry, Bloom,
+-SSAO, full retail UI layout, other Vulkan drivers and NAP-backed client parity
+-remain open. See [live context
++frame checks SMAA and a scene-color draw. After resize, the 128×80 frame checks
++HDR scene geometry through Bloom, ACES tone mapping, SSAO with a cleared
++sampleable depth target, and SMAA. The off-center Bloom probe reads `(2,46,2)`
++against a black HDR clear, and a successful SSAO subpass marker is observed.
++This exercises the SSAO allocation and shader path, but the all-far depth input
++does not validate occlusion from geometry. The OpenGL MSAA/resolve/HDR tone-map
++resize smoke also passes after the shared state-apply changes. Retail material
++parity, geometric SSAO quality, full retail UI layout, other Vulkan drivers and
++NAP-backed client parity remain open. See [live context
+ presentation smoke](evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md).
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -746,3 +746,4 @@
+ | 2809 | Verify SDL_GPU system-font glyph rendering |
+ | 2810 | Verify SDL_GPU mixed-style rich-text spans |
+ | 2811 | Apply SDL_GPU postprocess state and fix SMAA output UVs |
++| 2812 | Verify SDL_GPU HDR, Bloom and SSAO postprocess passes |
+--- a/patches/series
++++ b/patches/series
+@@ -654,3 +654,4 @@
+ client 2809-verify-sdl-gpu-system-font-glyph-rendering.patch
+ client 2810-verify-sdl-gpu-rich-text-spans.patch
+ client 2811-apply-sdl-gpu-postprocess-state-and-smaa-uv.patch
++client 2812-verify-sdl-gpu-hdr-bloom-ssao-pipeline.patch

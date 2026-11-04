@@ -1,0 +1,309 @@
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -13,6 +13,7 @@
+ using LibreLancer.Data.GameData.World;
+ using LibreLancer.Data.Schema;
+ using LibreLancer.Data.Schema.Solar;
++using LibreLancer.Fx;
+ using LibreLancer.Graphics;
+ using LibreLancer.Input;
+ using LibreLancer.Interface;
+@@ -85,6 +86,23 @@
+         private LoadingScreen? loader;
+         public bool IsReadyForSpaceFrameCapture => !loading && player != null && Thn is not { Running: true };
+         private readonly List<ParticleEffectRenderer> transientShipEffects = [];
++        private ParticleEffectRenderer? previousSpaceDustRenderer;
++        private ParticleEffectRenderer? currentSpaceDustRenderer;
++        private string? currentSpaceDustName;
++        private int previousSpaceDustMaxParticles;
++        private int currentSpaceDustMaxParticles;
++
++        private sealed class SpaceDustEffectRenderer(ParticleEffect? effect, Func<ICamera> getCamera)
++            : ParticleEffectRenderer(effect)
++        {
++            public override void Update(double time, Transform3D parentTransform)
++            {
++                var camera = getCamera();
++                if (Matrix4x4.Invert(camera.View, out var cameraTransform))
++                    parentTransform = Transform3D.FromMatrix(cameraTransform);
++                base.Update(time, parentTransform);
++            }
++        }
+         private SoundInstance? jumpTunnelSound;
+         private double jumpTunnelSoundRemaining;
+         private bool jumpTunnelStarted;
+@@ -182,6 +200,100 @@
+                 Game.Sound.PlayVoiceLine(VoiceLines.NnVoiceName, voiceLine);
+         }
+ 
++        private static float GetSpaceDustZoneWeight(Zone zone, Vector3 position)
++        {
++            if (zone.Shape is not (ShapeKind.Sphere or ShapeKind.Ellipsoid))
++                return 1f;
++
++            // Retail returns a spatial zone weight. Until its exact edge formula is recovered,
++            // use edge_fraction as a linear fade band at the outer edge of these zone shapes.
++            var edgeFraction = zone.EdgeFraction;
++            if (!float.IsFinite(edgeFraction) || edgeFraction <= 0)
++                return 1f;
++
++            var normalizedDistance = zone.ScaledDistance(position);
++            if (!float.IsFinite(normalizedDistance))
++                return 1f;
++
++            edgeFraction = Math.Clamp(edgeFraction, 0f, 1f);
++            var fadeStart = 1f - edgeFraction;
++            var fade = Math.Clamp((normalizedDistance - fadeStart) / edgeFraction, 0f, 1f);
++            return 1f - fade;
++        }
++
++        private ParticleEffectRenderer? CreateSpaceDustRenderer(string? effectName)
++        {
++            if (string.IsNullOrWhiteSpace(effectName) ||
++                Game.GameData.Items.Effects.Get(effectName) is not { } effect)
++                return null;
++
++            var particle = effect.GetEffect(Game.ResourceManager);
++            if (particle == null)
++                return null;
++
++            var renderer = new SpaceDustEffectRenderer(particle, GetCurrentCamera);
++            player.ExtraRenderers.Add(renderer);
++            return renderer;
++        }
++
++        private void RemoveSpaceDustRenderer(ParticleEffectRenderer? renderer)
++        {
++            if (renderer != null)
++                player?.ExtraRenderers.Remove(renderer);
++        }
++
++        private void UpdateSpaceDust()
++        {
++            if (player == null)
++                return;
++
++            var position = GetCurrentCamera().Position;
++            Zone? dustZone = null;
++            if (world?.Zones is { } zones)
++            {
++                zones.ZonesAtPosition(position, zone =>
++                {
++                    if (string.IsNullOrWhiteSpace(zone.Spacedust))
++                        return;
++
++                    if (dustZone == null || zone.Sort > dustZone.Sort)
++                        dustZone = zone;
++                });
++            }
++
++            var effectName = dustZone?.Spacedust ?? sys.Spacedust;
++            var maxParticles = Math.Max(0, dustZone?.SpacedustMaxParticles ?? sys.SpacedustMaxParticles);
++            var zoneWeight = dustZone == null ? 1f : GetSpaceDustZoneWeight(dustZone, position);
++
++            if (!StringComparer.OrdinalIgnoreCase.Equals(currentSpaceDustName, effectName))
++            {
++                RemoveSpaceDustRenderer(previousSpaceDustRenderer);
++                previousSpaceDustRenderer = currentSpaceDustRenderer;
++                previousSpaceDustMaxParticles = currentSpaceDustMaxParticles;
++                currentSpaceDustName = effectName;
++                currentSpaceDustMaxParticles = maxParticles;
++                currentSpaceDustRenderer = CreateSpaceDustRenderer(effectName);
++            }
++            else
++            {
++                currentSpaceDustMaxParticles = maxParticles;
++            }
++
++            if (previousSpaceDustRenderer != null)
++            {
++                previousSpaceDustRenderer.SParam = previousSpaceDustMaxParticles * 0.002f * (1f - zoneWeight);
++                if (previousSpaceDustRenderer.SParam <= 1e-5f)
++                {
++                    RemoveSpaceDustRenderer(previousSpaceDustRenderer);
++                    previousSpaceDustRenderer = null;
++                    previousSpaceDustMaxParticles = 0;
++                }
++            }
++
++            if (currentSpaceDustRenderer != null)
++                currentSpaceDustRenderer.SParam = currentSpaceDustMaxParticles * 0.002f * zoneWeight;
++        }
++
+         public bool Dead = false;
+         private readonly MouseTargetingGesture mouseTargeting = new();
+         private bool mouseFlight = false;
+@@ -779,6 +891,10 @@
+             foreach (var effect in transientShipEffects)
+                 player?.ExtraRenderers.Remove(effect);
+             transientShipEffects.Clear();
++            RemoveSpaceDustRenderer(previousSpaceDustRenderer);
++            RemoveSpaceDustRenderer(currentSpaceDustRenderer);
++            previousSpaceDustRenderer = null;
++            currentSpaceDustRenderer = null;
+             if (gateTunnelRenderer != null)
+             {
+                 player?.ExtraRenderers.Remove(gateTunnelRenderer);
+@@ -1358,6 +1474,7 @@
+             Game.TextInputEnabled = ui.KeyboardGrabbed;
+             TimeDilatedUpdate(delta);
+             UpdateEnvironmentalWarnings();
++            UpdateSpaceDust();
+             UpdateBestPathRoute(delta);
+             UpdateUserWaypointRoute();
+             sysrender.Camera = GetCurrentCamera();
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -398,7 +398,16 @@
+    (evidence/renderer/soft-particle-live-options-20261023/README.md).
+    Sonnen-/Planetenatmosphären, Lens Glow, Jump-Gates,
+    Tradelanes, Laser, Explosionen und Partikel ebenfalls in repräsentativen
+-   Szenen abnehmen. Die konfigurierte Glow-Ring-Sequenz wird nun auch beim
++   Szenen abnehmen. Zonengebundene SpaceDust-Partikeleffekte werden jetzt aus
++   `spacedust`/`spacedust_maxparticles` erzeugt und mit Retail-Skalierung sowie
++   einem `edge_fraction`-Randband für Kugel-/Ellipsoidzonen überblendet. Die
++   Randgewichtung und überlappende Zonenauswahl sind Näherungen. Ein frischer
++   NAP-LI01-Lauf rendert ein Partikelbild, aber der eingefrorene 2554-Client
++   zeigt an derselben Stelle ähnlichen Dunst; der Effekt ist visuell noch nicht
++   eindeutig Patch 2559 zuzuordnen. Retail-Bildvergleich und exakte
++   Randgewichtung bleiben offen. Siehe
++   [SpaceDust-Zonenrekonstruktion](evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md).
++   Die konfigurierte Glow-Ring-Sequenz wird nun auch beim
+    Eintreffen am Zieltor gestartet, sofern `render_jump_gate_effects` aktiv ist;
+    Laufzeitbild und Retail-Zeitabgleich bleiben offen.
+ 5. **Render-Graph backendneutralisieren.** Der Systemrenderer und Postprocessing
+diff --git a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+--- a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
++++ b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+@@ -118,6 +118,36 @@
+ The associated transformer `FUN_0054c320` copies the current transform into an
+ effect object (Evidence `ev_a56c504902db9ca1039febd30c1c859490498f1829a345405d6b40f7aaff2071`).
+ 
++### Dynamic zone lookup follow-up
++
++A fresh Ghidra trace of `FUN_0054beb0` shows that Retail obtains the zone object
++through an indirect vtable call at offset `0x30`, passing property mask
++`0x200000`. It then calls offset `0x78` to retrieve the effect nickname and
++particle maximum, and calls slot `0x00` with the current position to obtain
++the weight used by the complementary current/previous effect scaling (Evidence
++`ev_14ea0a9b9fd8ee21837417a13c746c140cb0e1876bbc1e406af979d71687da13`). Its
++direct caller is `FUN_00554eb0`; the recovered source path identifies
++`StarSys.cpp`, and that caller invokes the dust update with the active camera
++context (its code also logs an error if no active camera is available) (Evidence
++`ev_ec3760038c94990dfdf41d1821f87bf6cbb06e0fef454631f9b05c228e521520`,
++`ev_7e829749a1f88535644b58e6ae2dbc6d24df511b6f1aff574923353182d18c61`).
++
++In `common.dll`, `CSimple::update_zones` obtains a zone-like object by passing
++the current position through a manager vtable call at `0x2c`, stores it at
++`this+0xa4`, then calls that object's first virtual method with the same
++position and stores the returned float at `this+0xa8`. `CShip::update` calls
++this path (Evidence
++`ev_4020b3ff0a60b700c17465863815763bc548dcc9cb71d015dc92c92689b2a16a`). This
++is consistent with a position-dependent zone weight, but does not prove both
++call sites receive the same implementation. `Universe::get_zone` overloads
++resolve by ID or nickname, not by position (Evidence
++`ev_02a664aaf08fe96fab3eca63b48cb052c69acce7927e113ac3192c92260f4862`,
++`ev_44037ef126778c8d1bd635a24ddc05c2d62063876af39c7074e758a0d21f02ef`).
++Ghidra did not recover an `IZone` data type or a named implementation for the
++first virtual method. The `common.dll` PDB reference reports load state unknown;
++no usable type was recovered. Exact weight computation and zone-priority
++selection remain unresolved.
++
+ `common.dll`'s `IObjInspectImpl::get_zone_props` delegates to a zone-property
+ object and returns its flags; it does not calculate the SpaceDust weight
+ (Evidence `ev_1a0fe2a6e390bad807a7b6c5ddd398abddcd476c1bfb856cc7ee0276c5c644e`).
+@@ -128,16 +158,31 @@
+ `ev_6a8dedb0c48581542f5c0e19bd3ba6074ea9ac4c291d9d907d3b570eafd081c`).
+ 
+ The C# client parses zone `Spacedust`, `SpacedustMaxParticles`, `EdgeFraction`,
+-and property flags, but no runtime consumer of zone `Spacedust` is present in
+-the inspected source. `GameWorld.InAtmosphere` is a separate binary containment
+-query. Retail evidence now establishes the effect scaling and two-effect
+-transition model, but not how its virtual weight maps to the parsed
+-`EdgeFraction`, how overlapping zones are selected, or how system-level default
+-dust interacts with zone dust. Those mappings remain open, so no renderer
+-behavior is claimed as reconstructed yet. Full REA records are preserved in
++and property flags. Patch 2559 adds a runtime consumer: it selects an in-zone
++spacedust definition, creates a `ParticleEffectRenderer`, and applies Retail's
++`max_particles * 0.002` parameter scale to current and previous effects. It uses
++the system-level dust definition when no dust zone is active. `GameWorld.InAtmosphere`
++remains a separate binary containment query. Retail evidence establishes effect
++scaling and the two-effect transition model, but not how the virtual weight maps
++to the parsed `EdgeFraction`, whether highest `Sort` matches Retail's
++`0x200000` property query, or how system-level dust interacts with zone dust.
++The edge band and overlap selection are explicit approximations, not recovered
++Retail logic. Full REA records are preserved in
+ [`retail-zone-spacedust-rea.json`](../../../../Data/NAP/QA/atmosphere-parity-20261024/retail-zone-spacedust-rea.json)
+ and summarized in the [QA README](../../../../Data/NAP/QA/atmosphere-parity-20261024/README.md).
+ 
++`./build.sh BuildEngine` succeeded on 2026-10-24. A NAP-only LI01 runtime smoke
++was launched from
++`Data/NAP/QA/atmosphere-parity-20261024/spacedust-runtime-2559/` after verifying
++its active manifest. At a save position 4,100 units from Li01_01's center, the
++new build shows a dark cloud and bright motes around the ship. The frozen
++application labelled 2554 shows a similar effect at the same position, so this
++comparison does not isolate Patch 2559's contribution. The capture confirms
++that the scene renders without a runtime failure, but whether the visible cloud
++is the new zone effect or another existing effect remains unverified. Captures,
++logs, manifest checks, adjusted saves, and hashes are recorded in the QA README.
++The Retail transition and exact zone-weight mapping remain open.
++
+ ### Retail zone-query follow-up
+ 
+ `common.dll`'s `CSimple::update_zones` obtains an `IZone`-like object for the
+@@ -163,3 +208,29 @@
+ behavior. The new records are in
+ [`retail-zone-methods-rea.json`](../../../../Data/NAP/QA/atmosphere-parity-20261024/retail-zone-methods-rea.json)
+ and [`retail-zone-weight-rea.json`](../../../../Data/NAP/QA/atmosphere-parity-20261024/retail-zone-weight-rea.json).
++
++### C# SpaceDust reconstruction (patch 2559)
++
++The client attaches current and previous zone/system dust renderers to the
++space-gameplay object, but updates their effect transform from the current
++camera view matrix and queries the dust zone at the camera position. This
++follows Retail's `StarSys` caller, which supplies the active camera to the
++SpaceDust update. On effect-name changes, the previous and current particle
++parameters are set to `previous_max * 0.002 * (1 - weight)` and
++`current_max * 0.002 * weight`, following the Retail scaling and dual-effect
++blend observed in `FUN_0054beb0`. The active dust zone is currently selected by
++highest `Sort`; that tie/priority rule is a C# policy because Retail's
++property-filtered positional selection method remains unresolved.
++
++For sphere and ellipsoid zones, the C# weight fades linearly across the outer
++`EdgeFraction` of normalized zone distance. This is an explicit reconstruction
++assumption, not a verified copy of Retail's virtual weight function. Other
++shapes currently use full weight. `./build.sh BuildEngine` succeeded on
++2026-10-24. A NAP-only LI01 capture at 4,100 units from Li01_01 shows a dark
++cloud and bright motes near the ship; the frozen application labelled 2554
++shows a similar effect at the same position, so this does not isolate Patch
++2559's contribution. No Retail screenshot is available for visual parity.
++
++The fresh camera-follow capture, prelaunch verification, and runtime log are
++preserved in `Data/NAP/QA/atmosphere-parity-20261024/spacedust-runtime-2559/`;
++the QA README records SHA-256 hashes and NAP provenance.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 539 Client patches and two native patches. Each
++The active series contains 540 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -474,3 +474,4 @@
+ | 2556 | Record shield-hit parity gap and linked-shield uncertainty |
+ | 2557 | Record Atka atmosphere approach capture and expanded Retail Fade REA trace |
+ | 2558 | Record Retail SpaceDust zone transition and atmosphere-immersion REA evidence |
++| 2559 | Render zone and system SpaceDust with Retail scaling and edge transitions |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -540,3 +540,4 @@
+ client 2556-shield-hit-impact-effects.patch
+ client 2557-atmosphere-approach-capture-evidence.patch
+ client 2558-retail-spacedust-zone-parity-evidence.patch
++client 2559-zone-spacedust-effects.patch

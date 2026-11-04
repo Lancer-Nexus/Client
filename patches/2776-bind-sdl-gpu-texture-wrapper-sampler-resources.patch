@@ -1,0 +1,140 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -93,3 +93,12 @@
+ sampling has not been exercised in a live game frame. Cube textures, depth
+ targets, offscreen targets, camera synchronization, and production
+ `IRenderContext` wiring remain open.
++
++Patch 2776 adds a type-safe bridge from `SDL3GpuTexture2D` to the reflected
++sampler resources: it checks sampler usage and device identity before creating
++a binding consumed by `SDL3GpuShader.BindFragmentSamplers` or
++`BindVertexSamplers`. Samplers are cached by mip limit so they do not expose
++levels above the highest uploaded mip. Texture readback now submits earlier batched uploads
++before queuing its download. This closes wrapper-to-sampler resource assembly,
++but the live renderer still needs to resolve engine texture slots/materials,
++bind them during draws, and validate actual sampled pixels in scene rendering.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -710,3 +710,4 @@
+ | 2773 | Dispose renderer backends and native contexts |
+ | 2774 | Enforce SDL_GPU resource device ownership |
+ | 2775 | Implement SDL_GPU frame sessions, texture uploads and pipeline state |
++| 2776 | Bind SDL_GPU texture wrappers to reflected samplers |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -618,3 +618,4 @@
+ client 2773-dispose-render-backend-contexts.patch
+ client 2774-enforce-sdl-gpu-device-ownership.patch
+ client 2775-implement-sdl-gpu-vertex-and-index-buffers.patch
++client 2776-bind-sdl-gpu-texture-wrapper-sampler-resources.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs
+@@ -11,9 +11,10 @@
+     private readonly IntPtr device;
+     private readonly SDL3GpuWorkQueue workQueue;
+     private readonly int maxAnisotropy;
+-    private readonly Dictionary<SamplerState, SDL3GpuOwnedResource> samplers = new();
++    private readonly Dictionary<(SamplerState State, int MaxMipLevel), SDL3GpuOwnedResource> samplers = new();
+     private bool disposed;
+ 
++    public IntPtr Device => !disposed ? device : throw new ObjectDisposedException(nameof(SDL3GpuSamplerCache));
+     public int Count => samplers.Count;
+ 
+     public SDL3GpuSamplerCache(IntPtr device, SDL3GpuWorkQueue workQueue, int maxAnisotropy = 1)
+@@ -30,13 +31,16 @@
+         this.maxAnisotropy = maxAnisotropy;
+     }
+ 
+-    public IntPtr Get(SamplerState state)
++    public IntPtr Get(SamplerState state, int maxMipLevel = int.MaxValue)
+     {
+         ObjectDisposedException.ThrowIf(disposed, this);
+-        if (samplers.TryGetValue(state, out var existing))
++        if (maxMipLevel < 0)
++            throw new ArgumentOutOfRangeException(nameof(maxMipLevel));
++        if (samplers.TryGetValue((state, maxMipLevel), out var existing))
+             return existing.Handle;
+ 
+         var (min, mag, mipmap, maxLod, anisotropic) = Filtering(state.Filtering);
++        maxLod = Math.Min(maxLod, maxMipLevel);
+         var sampler = SDL3.SDL_CreateGPUSampler(device, new SDL3.SDL_GPUSamplerCreateInfo
+         {
+             min_filter = min,
+@@ -54,7 +58,7 @@
+         try
+         {
+             var owned = new SDL3GpuOwnedResource(device, sampler, workQueue, SDL3.SDL_ReleaseGPUSampler);
+-            samplers.Add(state, owned);
++            samplers.Add((state, maxMipLevel), owned);
+             return owned.Handle;
+         }
+         catch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+@@ -23,6 +23,19 @@
+     public bool IsDisposed => disposed;
+     public bool Dxt1 => Format == SurfaceFormat.Dxt1;
+     public SDL3GpuTexture Resource => !disposed ? texture : throw new ObjectDisposedException(nameof(SDL3GpuTexture2D));
++
++    public SDL3GpuSamplerResource GetSamplerResource(uint originalBinding,
++        SamplerState samplerState, SDL3GpuSamplerCache samplers)
++    {
++        EnsureActive();
++        ArgumentNullException.ThrowIfNull(samplers);
++        if ((texture.Usage & SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER) == 0)
++            throw new InvalidOperationException("SDL_GPU texture was not created for sampler usage.");
++        if (samplers.Device != texture.Device)
++            throw new ArgumentException("SDL_GPU texture and sampler cache must use the same device.", nameof(samplers));
++        return new SDL3GpuSamplerResource(originalBinding, texture.Handle,
++            samplers.Get(samplerState, maxLevel));
++    }
+ 
+     public SDL3GpuTexture2D(IntPtr device, SDL3GpuWorkQueue workQueue,
+         SDL3GpuBufferHost uploads, int width, int height, bool hasMipMaps, SurfaceFormat format)
+@@ -85,7 +98,6 @@
+         ArgumentNullException.ThrowIfNull(data);
+         EnsureActive();
+         ValidateRange(level, rect, out var region);
+-        maxLevel = Math.Max(maxLevel, level);
+         if (start < 0 || count < 0 || start > data.Length - count)
+             throw new ArgumentOutOfRangeException(nameof(start));
+         if (formatInfo.Depth)
+@@ -106,6 +118,7 @@
+         uploads.UploadTexture(texture, (uint)level, (uint)region.X, (uint)region.Y,
+             (uint)region.Width, (uint)region.Height, uploadData,
+             (uint)region.Width, (uint)region.Height);
++        maxLevel = Math.Max(maxLevel, level);
+     }
+ 
+     public void SetData(int level, Rectangle rect, IntPtr data)
+@@ -114,7 +127,6 @@
+         if (data == IntPtr.Zero)
+             throw new ArgumentException("Texture upload pointer is null.", nameof(data));
+         ValidateRange(level, rect, out var region);
+-        maxLevel = Math.Max(maxLevel, level);
+         if (formatInfo.Depth)
+             throw new NotSupportedException("SDL_GPU depth textures cannot be initialized through the sampled color upload path.");
+         var bytes = RequiredBytes(region.Width, region.Height, formatInfo);
+@@ -126,6 +138,7 @@
+         uploads.UploadTexture(texture, (uint)level, (uint)region.X, (uint)region.Y,
+             (uint)region.Width, (uint)region.Height, uploadData,
+             (uint)region.Width, (uint)region.Height);
++        maxLevel = Math.Max(maxLevel, level);
+     }
+ 
+     public void SetData<T>(T[] data) where T : unmanaged
+@@ -182,6 +195,9 @@
+         ValidateRange(level, region, out region);
+         if (formatInfo.Compressed || formatInfo.Depth)
+             throw new NotSupportedException($"SDL_GPU readback for {Format} textures is not supported.");
++        // Ensure earlier batched uploads to this texture are submitted before the
++        // download command buffer is queued on the device.
++        uploads.SubmitUploads();
+         var byteCount = RequiredBytes(region.Width, region.Height, formatInfo);
+         var transfer = SDL3.SDL_CreateGPUTransferBuffer(texture.Device,
+             new SDL3.SDL_GPUTransferBufferCreateInfo

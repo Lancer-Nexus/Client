@@ -1,0 +1,168 @@
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -15,7 +15,8 @@
+     public AntialiasMode Mode { get; private set; }
+     public bool HdrOutputEnabled { get; }
+     public bool SsaoEnabled { get; }
+-    public RenderTarget2D? SsaoDepthTarget => ssaoDepth;
++    public RenderTarget2D? SsaoDepthTarget => ssaoDepthTargets?
++        .GetTarget(SystemRenderResourceId.SampleableSceneDepth);
+     public Matrix4x4 SsaoInverseProjection { get; set; } = Matrix4x4.Identity;
+     public float SsaoProjectionY { get; set; } = 1f;
+     public float SsaoRadius { get; set; } = 3f;
+@@ -46,7 +47,7 @@
+         (hdrResolve?.EstimatedMemoryBytes ?? 0) +
+         (ldrScene?.EstimatedMemoryBytes ?? 0) +
+         (ldrResolve?.EstimatedMemoryBytes ?? 0) +
+-        (ssaoDepth?.EstimatedMemoryBytes ?? 0) +
++        (ssaoDepthTargets?.EstimatedMemoryBytes ?? 0) +
+         (ldrToneMapped?.EstimatedMemoryBytes ?? 0) +
+         (smaa?.DepthBuffer?.EstimatedMemoryBytes ?? 0);
+     public long EstimatedBloomPassMemoryBytes => postProcess?.BloomMemoryBytes ?? 0;
+@@ -61,7 +62,7 @@
+     private RenderTarget2D? ldrToneMapped;
+     private RenderTarget2D? ldrScene;
+     private RenderTarget2D? ldrResolve;
+-    private RenderTarget2D? ssaoDepth;
++    private SystemRenderResourceTargetSet? ssaoDepthTargets;
+     private PostProcessPipeline? postProcess;
+     private SystemRenderResourceTargetSet? smaaResourceTargets;
+     private DepthBuffer? depthStencil;
+@@ -80,7 +81,7 @@
+         try
+         {
+             if (ssao)
+-                ssaoDepth = ownedResources.Own(new RenderTarget2D(renderContext, width, height, SurfaceFormat.Depth));
++                ssaoDepthTargets = ownedResources.Own(CreateSsaoDepthTargets(renderContext, width, height));
+             if (mode == AntialiasMode.None && hdrOutput)
+             {
+                 hdrScene = ownedResources.Own(new RenderTarget2D(renderContext, width, height, SurfaceFormat.HdrBlendable));
+@@ -128,7 +129,7 @@
+                     ? new SmaaPostProcessPass(renderContext, mode, width, height, smaaEdges!, smaaBlend!)
+                     : null;
+                 postProcess = ownedResources.Own(new PostProcessPipeline(renderContext, hdrOutput, smaaPass,
+-                    ssao, ssaoDepth?.Texture, hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
++                    ssao, SsaoDepthTarget?.Texture, hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
+             }
+         }
+         catch (Exception constructionError)
+@@ -166,6 +167,17 @@
+         var external = SystemRenderResource.PostProcessColor | SystemRenderResource.SmaaLookupTextures |
+                        SystemRenderResource.PresentationColor;
+         var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes(external));
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents);
++    }
++
++    private static SystemRenderResourceTargetSet CreateSsaoDepthTargets(
++        RenderContext renderContext, int width, int height)
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddPass(SystemRenderPass.SsaoDepthPrepass, static () => { });
++        var allocations = SystemRenderResourceAllocationPlan.Create(
++            graph.AnalyzeResourceLifetimes(), includeConditional: true);
+         var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
+         return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents);
+     }
+@@ -203,7 +215,7 @@
+                 resolve.SourceDepth != null || !supportedStorageFormat ||
+                 (HdrOutputEnabled != (storageFormat == SystemRenderAttachmentFormat.Rgba16Float)) ||
+                 (HdrOutputEnabled && hdrResolve?.Texture.Format != SurfaceFormat.HdrBlendable) ||
+-                (SsaoEnabled && (ssaoDepth?.Texture.Format != SurfaceFormat.Depth ||
++                (SsaoEnabled && (SsaoDepthTarget?.Texture.Format != SurfaceFormat.Depth ||
+                     (!HdrOutputEnabled && ldrResolve?.Texture.Format != SurfaceFormat.Bgra8))) ||
+                 !msaa.HasColor || !msaa.HasDepth ||
+                 (msaa.ColorFormat is { } actualMsaaFormat && actualMsaaFormat != expectedSceneFormat) ||
+@@ -218,7 +230,7 @@
+         var edges = SystemRenderPasses.GetSubpass(SystemRenderSubpass.SmaaEdgeDetection);
+         var weights = SystemRenderPasses.GetSubpass(SystemRenderSubpass.SmaaBlendWeights);
+         if (smaa == null || smaaEdges == null || smaaBlend == null || depthStencil == null ||
+-            (SsaoEnabled && ssaoDepth?.Texture.Format != SurfaceFormat.Depth) ||
++            (SsaoEnabled && SsaoDepthTarget?.Texture.Format != SurfaceFormat.Depth) ||
+             edges.Color?.Format != SystemRenderAttachmentFormat.Bgra8 ||
+             weights.Color?.Format != SystemRenderAttachmentFormat.Bgra8 ||
+             edges.Stencil?.Format != SystemRenderAttachmentFormat.Depth24Stencil8 ||
+@@ -428,10 +440,10 @@
+         int width, int height, Point offset) => new()
+         {
+             AvailableResources = PostProcessResource.CurrentColor |
+-                (ssaoDepth?.Texture != null ? PostProcessResource.SceneDepth : PostProcessResource.None),
++                (SsaoDepthTarget?.Texture != null ? PostProcessResource.SceneDepth : PostProcessResource.None),
+             Graphics = renderContext,
+             Source = source,
+-            SceneDepth = ssaoDepth?.Texture,
++            SceneDepth = SsaoDepthTarget?.Texture,
+             SsaoInverseProjection = SsaoInverseProjection,
+             SsaoProjectionY = SsaoProjectionY,
+             SsaoRadius = SsaoRadius,
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -445,6 +445,21 @@
+         Assert.Equal(640, target.Width);
+         Assert.Equal(360, target.Height);
+         Assert.NotNull(target.Target);
++    }
++
++    [Fact]
++    public void AntialiasTargetBuildsSsaoDepthThroughTheAllocationPlan()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var target = new AntialiasTarget(context, 1279, 719, AntialiasMode.None,
++            hdrOutput: false, ssao: true);
++
++        Assert.NotNull(target.SsaoDepthTarget);
++        Assert.Equal((1279, 719), (target.SsaoDepthTarget!.Width, target.SsaoDepthTarget.Height));
++        Assert.Equal(SurfaceFormat.Depth, target.SsaoDepthTarget.Texture.Format);
++        Assert.True(target.SsaoDepthTarget.HasDepth);
++        Assert.Null(target.SsaoDepthTarget.DepthBuffer);
++        Assert.True(target.EstimatedMemoryBytes > 0);
+     }
+ 
+     [Fact]
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -622,6 +622,8 @@
+    und bedingte Eligibility. Patch 2716 verschiebt auch die
+    Soft-Particle-Depth-Textur in den Ressourcenplan des bedingten
+    `ParticleDepthPrepass`; ein Null-Backend-Test prüft die Framebuffer-Auflösung.
++   Patch 2717 migriert auch das von `AntialiasTarget` verwaltete SSAO-Depth-
++   Target auf denselben Renderer-Ressourcenplan.
+    Der native Shadow-Smoke lud die Spieldaten, hing aber vor dem ersten Frame und
+    erzeugte keinen Capture. Native Schatten- und Soft-Particle-Laufzeit sowie
+    tatsächliche Speicherersparnis bleiben offen. Weitere
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -148,6 +148,11 @@
+ does not validate shadow rendering. Other direct renderer targets have not yet
+ migrated.
+ 
++Patch 2717 routes the SSAO depth target owned by `AntialiasTarget` through the
++same graph-derived allocation path. The target remains single-sample and uses
++the active framebuffer extent. A Null-backend construction test verifies that
++the SSAO target is exposed to postprocessing with its depth texture intact.
++
+ This remains an allocation contract inventory, not a resolved multi-subresource
+ plan. Mip/layer views, unsupported backend format resolution, conditional
+ failure recovery, synchronization, GPU retirement, and remaining renderer
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 553 Client entries, five Protocol patches and two
++The active series contains 554 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -651,3 +651,4 @@
+ | 2714 | Cancel stale GPU retirement callbacks after failed submissions |
+ | 2715 | Allocate the directional shadow atlas through the render-resource plan |
+ | 2716 | Allocate the soft-particle depth target through the render-resource plan |
++| 2717 | Allocate the SSAO depth target through the render-resource plan |
+--- a/patches/series
++++ b/patches/series
+@@ -559,3 +559,4 @@
+ client 2714-cancel-stale-gpu-retirement-callbacks.patch
+ client 2715-allocate-shadow-atlas-through-render-resource-plan.patch
+ client 2716-allocate-soft-particle-depth-through-render-resource-plan.patch
++client 2717-allocate-ssao-depth-through-render-resource-plan.patch

@@ -1,0 +1,532 @@
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+@@ -41,6 +41,13 @@
+ {
+     long EstimatedMemoryBytes { get; }
+     void Execute(ref PostProcessContext context);
++}
++
++/// <summary>A post-process pass whose GPU operations can be scheduled as frame-graph nodes.</summary>
++internal interface IFrameGraphPostProcessPass
++{
++    int AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
++        Action clearContext, bool clearOnSuccess, int priorityBase, string namePrefix);
+ }
+ 
+ /// <summary>Runs enabled scene post-processing and final antialiasing stages in dependency order.</summary>
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+@@ -179,11 +179,25 @@
+             SystemRenderResource.None,
+             priorityBase);
+ 
++        var nextPriority = checked(priorityBase + 1);
+         for (var i = 0; i < stages.Length; i++)
+         {
+             var stage = stages[i];
+             var isLast = i == stages.Length - 1;
+-            graph.AddResourceAction($"{namePrefix} {stage.Name}", () =>
++            if (stage.Pass is IFrameGraphPostProcessPass expanded)
++            {
++                nextPriority = expanded.AddToFrameGraph(graph,
++                    () => runtimeContext.Value,
++                    () => runtimeContext.Value = default,
++                    isLast,
++                    nextPriority,
++                    $"{namePrefix} {stage.Name}");
++                nextPriority = checked(nextPriority + 1);
++                continue;
++            }
++
++            var nodeName = $"{namePrefix} {stage.Name}";
++            graph.AddResourceAction(nodeName, () =>
+             {
+                 try
+                 {
+@@ -198,7 +212,8 @@
+                     runtimeContext.Value = default;
+             }, ToFrameResources(stage.Reads), ToFrameResources(stage.Writes),
+                 ToFrameResources(stage.OptionalReads), ToFrameResources(stage.OptionalWrites),
+-                checked(priorityBase + i + 1));
++                nextPriority);
++            nextPriority = checked(nextPriority + 1);
+         }
+     }
+ 
+diff --git a/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs b/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
+--- a/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
++++ b/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
+@@ -3,8 +3,8 @@
+ 
+ namespace LibreLancer.Graphics;
+ 
+-/// <summary>Runs SMAA edge detection, weights, and neighborhood blending as the final post-process pass.</summary>
+-internal sealed class SmaaPostProcessPass : IPostProcessPass
++/// <summary>Runs SMAA edge detection, weights, and neighborhood blending.</summary>
++internal sealed class SmaaPostProcessPass : IPostProcessPass, IFrameGraphPostProcessPass
+ {
+     private readonly RenderContext renderContext;
+     private readonly AntialiasMode mode;
+@@ -28,153 +28,196 @@
+ 
+     public void Execute(ref PostProcessContext context)
+     {
+-        var tgt = context.Target;
+-        var offset = context.Offset;
+-        var sceneColor = context.Source;
+-        var renderContext = context.Graphics;
+-        // Save state
+-        var t0 = renderContext.Textures[0];
+-        var t1 = renderContext.Textures[1];
+-        var t2 = renderContext.Textures[2];
+-        var s0 = renderContext.Samplers[0];
+-        var s1 = renderContext.Samplers[1];
+-        var sTgt = renderContext.RenderTarget;
+-        var shdr = renderContext.Shader;
+-        var srcBlend = renderContext.BlendMode;
+-        var stencil = renderContext.Stencil;
+-        var stencilEnabled = renderContext.StencilEnabled;
+-        bool depth = renderContext.DepthEnabled;
+-        bool depthWrite = renderContext.DepthWrite;
+-        bool colorWrite = renderContext.ColorWrite;
+-        var clearColor = renderContext.ClearColor;
+-        bool cull = renderContext.Cull;
+-        bool viewportPushed = false;
+-        bool scissorPushed = false;
+-        bool offsetViewportPushed = false;
+-        bool offsetScissorPushed = false;
++        ExecuteSubpass(SystemRenderSubpass.SmaaEdgeDetection, context);
++        ExecuteSubpass(SystemRenderSubpass.SmaaBlendWeights, context);
++        ExecuteSubpass(SystemRenderSubpass.SmaaNeighborhoodBlend, context);
++    }
++
++    public int AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
++        Action clearContext, bool clearOnSuccess, int priorityBase, string namePrefix)
++    {
++        ArgumentNullException.ThrowIfNull(graph);
++        ArgumentNullException.ThrowIfNull(contextFactory);
++        ArgumentNullException.ThrowIfNull(clearContext);
++        ArgumentException.ThrowIfNullOrWhiteSpace(namePrefix);
++
++        var passes = new[]
++        {
++            SystemRenderSubpass.SmaaEdgeDetection,
++            SystemRenderSubpass.SmaaBlendWeights,
++            SystemRenderSubpass.SmaaNeighborhoodBlend
++        };
++        for (var i = 0; i < passes.Length; i++)
++        {
++            var pass = passes[i];
++            var descriptor = SystemRenderPasses.GetSubpass(pass);
++            var last = clearOnSuccess && i == passes.Length - 1;
++            graph.AddResourceAction($"{namePrefix} {descriptor.Name}", () =>
++            {
++                try
++                {
++                    ExecuteSubpass(pass, contextFactory());
++                    if (last)
++                        clearContext();
++                }
++                catch
++                {
++                    clearContext();
++                    throw;
++                }
++            }, descriptor.Reads, descriptor.Writes, descriptor.OptionalReads,
++                SystemRenderResource.None, checked(priorityBase + i));
++        }
++        return checked(priorityBase + passes.Length - 1);
++    }
++
++    private void ExecuteSubpass(SystemRenderSubpass pass, PostProcessContext context)
++    {
++        var graphics = context.Graphics;
++        var previous = CaptureState(graphics);
++        var viewportPushed = false;
++        var scissorPushed = false;
++        var offsetViewportPushed = false;
++        var offsetScissorPushed = false;
++        context.GpuSubpassMarker?.Invoke(pass, SystemRenderSubpassEvent.Begin);
++        var succeeded = false;
+         try
+         {
+-            renderContext.PushViewport(0, 0, width, height);
++            graphics.PushViewport(0, 0, width, height);
+             viewportPushed = true;
+-            scissorPushed = renderContext.PushScissor(new(0, 0, width, height), false);
+-            // Fetch shaders and set RT size
+-            uint level = (uint)(mode - 1);
++            scissorPushed = graphics.PushScissor(new(0, 0, width, height), false);
++            var level = (uint)(mode - 1);
+             var rtMetrics = new Vector4(1.0f / width, 1.0f / height, width, height);
+-            var edgeDetection = renderContext.SMAAEdgeDetection.Get(level);
+-            edgeDetection.SetUniformBlock(3, ref rtMetrics);
+-            var blendingWeightCalculation = renderContext.SMAABlendingWeightCalculation.Get(level);
+-            blendingWeightCalculation.SetUniformBlock(3, ref rtMetrics);
+-            var neighborhoodBlending = renderContext.SMAANeighborhoodBlending.Get(level);
+-            neighborhoodBlending.SetUniformBlock(3, ref rtMetrics);
+-            // SMAA global samplers
+-            renderContext.Cull = false;
+-            renderContext.Samplers[0] = new(TextureFiltering.Linear, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
+-            renderContext.Samplers[1] = new (TextureFiltering.Nearest, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
+-            // Edge detection pass
+-            context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaEdgeDetection,
+-                SystemRenderSubpassEvent.Begin);
+-            var edgeDetectionSucceeded = false;
++            graphics.Cull = false;
++            graphics.BlendMode = BlendMode.Opaque;
++            graphics.Samplers[0] = new(TextureFiltering.Linear, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
++            graphics.Samplers[1] = new(TextureFiltering.Nearest, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
++
++            switch (pass)
++            {
++                case SystemRenderSubpass.SmaaEdgeDetection:
++                    DrawEdges(graphics, context.Source, level, ref rtMetrics);
++                    break;
++                case SystemRenderSubpass.SmaaBlendWeights:
++                    DrawWeights(graphics, level, ref rtMetrics);
++                    break;
++                case SystemRenderSubpass.SmaaNeighborhoodBlend:
++                    DrawNeighborhood(graphics, context.Source, context.Target, context.Offset,
++                        level, ref rtMetrics, ref offsetViewportPushed, ref offsetScissorPushed);
++                    break;
++                default:
++                    throw new ArgumentOutOfRangeException(nameof(pass), pass, "Unknown SMAA subpass.");
++            }
++            succeeded = true;
++        }
++        finally
++        {
+             try
+             {
+-                BindSubpassTarget(SystemRenderSubpass.SmaaEdgeDetection, smaaEdges);
+-                renderContext.Textures[0] = sceneColor;
+-                renderContext.BlendMode = BlendMode.Opaque;
+-                renderContext.DepthEnabled = false;
+-                renderContext.Shader = edgeDetection;
+-                renderContext.StencilEnabled = true;
+-                renderContext.Stencil = new(StencilFunction.Always, StencilOperation.Replace, StencilOperation.Replace,
+-                    StencilOperation.Replace, 1, 0xFFFFFFFF);
+-                renderContext.DepthWrite = true;
+-                renderContext.ClearDepth(); // clear depth and stencil
+-                renderContext.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
+-                edgeDetectionSucceeded = true;
++                if (offsetScissorPushed) graphics.PopScissor();
++                if (offsetViewportPushed) graphics.PopViewport();
++                if (scissorPushed) graphics.PopScissor();
++                if (viewportPushed) graphics.PopViewport();
++                RestoreState(graphics, previous);
+             }
+             finally
+             {
+-                context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaEdgeDetection,
+-                    edgeDetectionSucceeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
++                context.GpuSubpassMarker?.Invoke(pass,
++                    succeeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
+             }
+-            // Blending weight pass
+-            context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaBlendWeights,
+-                SystemRenderSubpassEvent.Begin);
+-            var blendWeightsSucceeded = false;
+-            try
+-            {
+-                BindSubpassTarget(SystemRenderSubpass.SmaaBlendWeights, smaaBlend);
+-                // The stencil test limits writes to edge pixels. Clear the complete
+-                // weight target first so untouched pixels cannot retain old-frame data.
+-                renderContext.ColorWrite = true;
+-                renderContext.ClearColor = Color4.TransparentBlack;
+-                renderContext.ClearColorOnly();
+-                renderContext.Textures[0] = smaaEdges.Texture;
+-                renderContext.Textures[1] = renderContext.SMAAAreaTex;
+-                renderContext.Textures[2] = renderContext.SMAASearchTex;
+-                renderContext.Stencil = new(StencilFunction.Equal, StencilOperation.Keep, StencilOperation.Keep,
+-                    StencilOperation.Keep, 1, 0xFFFFFFFF);
+-                renderContext.Shader = blendingWeightCalculation;
+-                renderContext.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
+-                blendWeightsSucceeded = true;
+-            }
+-            finally
+-            {
+-                context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaBlendWeights,
+-                    blendWeightsSucceeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
+-            }
+-            //Neighborhood blending pass
+-            context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaNeighborhoodBlend,
+-                SystemRenderSubpassEvent.Begin);
+-            var neighborhoodBlendSucceeded = false;
+-            try
+-            {
+-                renderContext.StencilEnabled = false;
+-                BindSubpassTarget(SystemRenderSubpass.SmaaNeighborhoodBlend, tgt);
+-                renderContext.Textures[0] = sceneColor;
+-                renderContext.Textures[1] = smaaBlend.Texture;
+-                renderContext.Shader = neighborhoodBlending;
+-                if (offset != Point.Zero)
+-                {
+-                    renderContext.PushViewport(offset.X, offset.Y, width, height);
+-                    offsetViewportPushed = true;
+-                    offsetScissorPushed = renderContext.PushScissor(new(offset.X, offset.Y, width, height), false);
+-                }
+-                renderContext.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
+-                if (offset != Point.Zero)
+-                {
+-                    offsetScissorPushed = false;
+-                    renderContext.PopScissor();
+-                    offsetViewportPushed = false;
+-                    renderContext.PopViewport();
+-                }
+-                neighborhoodBlendSucceeded = true;
+-            }
+-            finally
+-            {
+-                context.GpuSubpassMarker?.Invoke(SystemRenderSubpass.SmaaNeighborhoodBlend,
+-                    neighborhoodBlendSucceeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
+-            }
+-        }
+-        finally
+-        {
+-            if (offsetScissorPushed) renderContext.PopScissor();
+-            if (offsetViewportPushed) renderContext.PopViewport();
+-            renderContext.Textures[0] = t0;
+-            renderContext.Textures[1] = t1;
+-            renderContext.Textures[2] = t2;
+-            renderContext.Samplers[0] = s0;
+-            renderContext.Samplers[1] = s1;
+-            renderContext.BlendMode = srcBlend;
+-            renderContext.RenderTarget = sTgt;
+-            renderContext.Shader = shdr;
+-            renderContext.DepthEnabled = depth;
+-            renderContext.DepthWrite = depthWrite;
+-            renderContext.ColorWrite = colorWrite;
+-            renderContext.ClearColor = clearColor;
+-            renderContext.Cull = cull;
+-            renderContext.Stencil = stencil;
+-            renderContext.StencilEnabled = stencilEnabled;
+-            if (scissorPushed) renderContext.PopScissor();
+-            if (viewportPushed) renderContext.PopViewport();
+-        }
++        }
++    }
++
++    private void DrawEdges(RenderContext graphics, Texture2D sceneColor, uint level, ref Vector4 rtMetrics)
++    {
++        var shader = graphics.SMAAEdgeDetection.Get(level);
++        shader.SetUniformBlock(3, ref rtMetrics);
++        BindSubpassTarget(SystemRenderSubpass.SmaaEdgeDetection, smaaEdges);
++        graphics.Textures[0] = sceneColor;
++        graphics.BlendMode = BlendMode.Opaque;
++        graphics.DepthEnabled = false;
++        graphics.DepthWrite = true;
++        graphics.ColorWrite = true;
++        graphics.Shader = shader;
++        graphics.StencilEnabled = true;
++        graphics.Stencil = new(StencilFunction.Always, StencilOperation.Replace, StencilOperation.Replace,
++            StencilOperation.Replace, 1, 0xFFFFFFFF);
++        graphics.ClearDepth();
++        graphics.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
++    }
++
++    private void DrawWeights(RenderContext graphics, uint level, ref Vector4 rtMetrics)
++    {
++        var shader = graphics.SMAABlendingWeightCalculation.Get(level);
++        shader.SetUniformBlock(3, ref rtMetrics);
++        BindSubpassTarget(SystemRenderSubpass.SmaaBlendWeights, smaaBlend);
++        graphics.DepthEnabled = false;
++        graphics.DepthWrite = false;
++        graphics.ColorWrite = true;
++        graphics.ClearColor = Color4.TransparentBlack;
++        graphics.ClearColorOnly();
++        graphics.Textures[0] = smaaEdges.Texture;
++        graphics.Textures[1] = graphics.SMAAAreaTex;
++        graphics.Textures[2] = graphics.SMAASearchTex;
++        graphics.StencilEnabled = true;
++        graphics.Stencil = new(StencilFunction.Equal, StencilOperation.Keep, StencilOperation.Keep,
++            StencilOperation.Keep, 1, 0xFFFFFFFF);
++        graphics.Shader = shader;
++        graphics.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
++    }
++
++    private void DrawNeighborhood(RenderContext graphics, Texture2D sceneColor, RenderTarget? target,
++        Point offset, uint level, ref Vector4 rtMetrics,
++        ref bool offsetViewportPushed, ref bool offsetScissorPushed)
++    {
++        var shader = graphics.SMAANeighborhoodBlending.Get(level);
++        shader.SetUniformBlock(3, ref rtMetrics);
++        BindSubpassTarget(SystemRenderSubpass.SmaaNeighborhoodBlend, target);
++        graphics.DepthEnabled = false;
++        graphics.DepthWrite = false;
++        graphics.ColorWrite = true;
++        graphics.StencilEnabled = false;
++        graphics.Textures[0] = sceneColor;
++        graphics.Textures[1] = smaaBlend.Texture;
++        graphics.Shader = shader;
++        if (offset != Point.Zero)
++        {
++            graphics.PushViewport(offset.X, offset.Y, width, height);
++            offsetViewportPushed = true;
++            offsetScissorPushed = graphics.PushScissor(new(offset.X, offset.Y, width, height), false);
++        }
++        graphics.FullScreenTriangle.Draw(PrimitiveTypes.TriangleList, 1);
++    }
++
++    private readonly record struct RenderStateSnapshot(
++        Texture? Texture0, Texture? Texture1, Texture? Texture2,
++        SamplerState Sampler0, SamplerState Sampler1, RenderTarget? Target, Shader? Shader,
++        ushort Blend, StencilTest Stencil, bool StencilEnabled, bool DepthEnabled,
++        bool DepthWrite, bool ColorWrite, Color4 ClearColor, bool Cull);
++
++    private static RenderStateSnapshot CaptureState(RenderContext graphics) => new(
++        graphics.Textures[0], graphics.Textures[1], graphics.Textures[2],
++        graphics.Samplers[0], graphics.Samplers[1], graphics.RenderTarget, graphics.Shader,
++        graphics.BlendMode, graphics.Stencil, graphics.StencilEnabled, graphics.DepthEnabled,
++        graphics.DepthWrite, graphics.ColorWrite, graphics.ClearColor, graphics.Cull);
++
++    private static void RestoreState(RenderContext graphics, RenderStateSnapshot state)
++    {
++        graphics.Textures[0] = state.Texture0;
++        graphics.Textures[1] = state.Texture1;
++        graphics.Textures[2] = state.Texture2;
++        graphics.Samplers[0] = state.Sampler0;
++        graphics.Samplers[1] = state.Sampler1;
++        graphics.RenderTarget = state.Target;
++        graphics.Shader = state.Shader;
++        graphics.BlendMode = state.Blend;
++        graphics.Stencil = state.Stencil;
++        graphics.StencilEnabled = state.StencilEnabled;
++        graphics.DepthEnabled = state.DepthEnabled;
++        graphics.DepthWrite = state.DepthWrite;
++        graphics.ColorWrite = state.ColorWrite;
++        graphics.ClearColor = state.ClearColor;
++        graphics.Cull = state.Cull;
+     }
+ 
+     private void BindSubpassTarget(SystemRenderSubpass pass, RenderTarget? target)
+diff --git a/src/LibreLancer/Render/SystemRenderer.cs b/src/LibreLancer/Render/SystemRenderer.cs
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -889,7 +889,8 @@
+                         priorityBase: 15);
+                 }
+ 
+-                framePassGraph.Execute(SystemRenderResource.SmaaLookupTextures);
++                framePassGraph.Execute(SystemRenderResource.SmaaLookupTextures |
++                    SystemRenderResource.PresentationColor);
+                 activeFramePasses.CompleteFrame();
+                 if (subpassResourcesInitialized)
+                     activeFrameSubpasses.CompleteFrame();
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -145,6 +145,37 @@
+         Assert.Equal(SystemRenderResource.PostProcessColor, smaaEdges.Reads);
+         Assert.Equal(SystemRenderResource.PostProcessColor,
+             SystemRenderResourceCatalog.ToMask(SystemRenderResourceId.PostProcessColor));
++    }
++
++    [Fact]
++    public void SmaaSubpassesCompileIntoTheirResourceDependencyOrder()
++    {
++        var graph = new SystemRenderPassGraph();
++        var order = new System.Collections.Generic.List<string>();
++        var passes = new[]
++        {
++            SystemRenderPasses.GetSubpass(SystemRenderSubpass.SmaaNeighborhoodBlend),
++            SystemRenderPasses.GetSubpass(SystemRenderSubpass.SmaaBlendWeights),
++            SystemRenderPasses.GetSubpass(SystemRenderSubpass.SmaaEdgeDetection)
++        };
++
++        for (var i = 0; i < passes.Length; i++)
++        {
++            var descriptor = passes[i];
++            graph.AddResourceAction(descriptor.Name, () => order.Add(descriptor.Name),
++                descriptor.Reads, descriptor.Writes, descriptor.OptionalReads,
++                SystemRenderResource.None, i);
++        }
++
++        graph.Execute(SystemRenderResource.PostProcessColor |
++            SystemRenderResource.PresentationColor | SystemRenderResource.SmaaLookupTextures);
++
++        Assert.Equal(new[]
++        {
++            "SMAA edge detection",
++            "SMAA blend weights",
++            "SMAA neighborhood blend"
++        }, order);
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -101,11 +101,16 @@
+ execution. A graph test verifies the cross-boundary order from scene rendering
+ through MSAA resolve and tone mapping to presentation.
+ 
+-This is a stage-level unification. Bloom blur directions and SMAA's three GPU
+-subpasses still execute inside their owning stage and report through
+-`SystemRenderSubpassExecution`; their individual callbacks are not yet nodes in
+-the shared schedule. Conservative lifetime derivation must include those nested
+-operations and conditional paths before an allocator can use the schedule.
++Patch 2702 expands SMAA edge detection, blend-weight calculation, and
++neighborhood blending into separate actions in that same schedule. Their
++existing attachment contracts now order the shared edge/depth/stencil outputs,
++lookup textures, post-process color, and presentation target across the three
++actions. Each action still emits its GPU marker and restores the render state it
++touches. Bloom extraction and its six blur directions remain grouped in the
++Bloom stage.
++
++Conservative lifetime derivation must include that grouped Bloom work and
++conditional allocation/failure paths before an allocator can use the schedule.
+ 
+ This is an allocation contract inventory, not a resolved allocation plan.
+ Detailed mip/layer views, nested subpass scheduling, conditional lifetime
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -574,11 +574,13 @@
+    Patch 2701 hängt MSAA-Resolve, Postprocess-Eingabe, Postprocess-Stages,
+    Ausgabeabschluss und Target-Wiederherstellung an denselben Frame-Graph wie
+    die Szenenpässe. Damit kompiliert und führt der Systemrenderer diese
+-   Abhängigkeiten gemeinsam aus. Bloom-Richtungs-Pässe und die drei SMAA-GPU-
+-   Unterpässe bleiben innerhalb ihrer jeweiligen Stage und werden weiter über
+-   Laufzeitmarker geprüft. Deren Aufnahme in den Scheduler, Mip-/Layerbereiche,
+-   konditionale Lebenszeiten, Synchronisierung und GPU-Freigabe fehlen noch;
+-   Allokation und Aliasing sind damit nicht umgesetzt.
++   Abhängigkeiten gemeinsam aus. Patch 2702 hebt SMAA-Kantenerkennung,
++   Blend-Gewichte und Neighborhood-Blend als einzelne Scheduler-Aktionen mit
++   ihren Attachment-Abhängigkeiten heraus. Bloom-Extraktion
++   und sechs Blur-Richtungen sind weiterhin eine gruppierte Stage. Deren
++   Scheduler-Aufteilung, Mip-/Layerbereiche, konditionale Lebenszeiten,
++   Synchronisierung und GPU-Freigabe fehlen noch; Allokation und Aliasing sind
++   damit nicht umgesetzt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung, Ressourcen-Lebenszeiten und Fehlerwiederherstellung
+    bleiben offen. Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 538 Client entries, five Protocol patches and two
++The active series contains 539 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -636,4 +636,5 @@
+ | 2699 | Declare backend-neutral render-resource allocation requirements |
+ | 2700 | Separate resolved scene and post-process color resources |
+ | 2701 | Schedule post-process stages in the SystemRenderer frame graph |
+-
++| 2702 | Schedule SMAA GPU subpasses as individual frame-graph actions |
++
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -544,3 +544,4 @@
+ client 2699-declare-render-resource-allocation-requirements.patch
+ client 2700-separate-resolved-and-postprocess-color-resources.patch
+ client 2701-schedule-postprocess-stages-in-system-renderer-frame-graph.patch
++client 2702-schedule-smaa-gpu-subpasses-as-frame-graph-actions.patch

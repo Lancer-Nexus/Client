@@ -1,0 +1,244 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWorkQueue.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWorkQueue.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWorkQueue.cs
+@@ -0,0 +1,85 @@
++using System;
++using System.Collections.Generic;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Retires GPU resources after the SDL_GPU queue has completed their last use.</summary>
++internal sealed class SDL3GpuWorkQueue : IDisposable
++{
++    private readonly List<(IntPtr Fence, Action Callback)> pending = new();
++    private IntPtr device;
++
++    public SDL3GpuWorkQueue(IntPtr device)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        this.device = device;
++    }
++
++    public void AfterGpuWork(Action release)
++    {
++        ArgumentNullException.ThrowIfNull(release);
++        EnsureDevice();
++
++        using var commandBuffer = SDL3GpuCommandBuffer.Acquire(device);
++        var fence = commandBuffer.SubmitAndAcquireFence();
++        pending.Add((fence, release));
++    }
++
++    public void QueryFences()
++    {
++        EnsureDevice();
++        List<Exception>? errors = null;
++        while (pending.Count > 0)
++        {
++            var entry = pending[0];
++            if (!SDL3.SDL_QueryGPUFence(device, entry.Fence))
++                break;
++
++            SDL3.SDL_ReleaseGPUFence(device, entry.Fence);
++            pending.RemoveAt(0);
++            try { entry.Callback(); }
++            catch (Exception ex) { (errors ??= new()).Add(ex); }
++        }
++
++        if (errors != null)
++            throw new AggregateException("SDL_GPU resource retirement callbacks failed", errors);
++    }
++
++    public void CompleteGpuWork()
++    {
++        EnsureDevice();
++        if (!SDL3.SDL_WaitForGPUIdle(device))
++            throw Failure("Waiting for SDL_GPU work to complete failed; resources remain pending");
++
++        List<Exception>? errors = null;
++        while (pending.Count > 0)
++        {
++            var entry = pending[0];
++            SDL3.SDL_ReleaseGPUFence(device, entry.Fence);
++            pending.RemoveAt(0);
++            try { entry.Callback(); }
++            catch (Exception ex) { (errors ??= new()).Add(ex); }
++        }
++
++        if (errors != null)
++            throw new AggregateException("SDL_GPU resource retirement callbacks failed", errors);
++    }
++
++    public void Dispose()
++    {
++        if (device == IntPtr.Zero)
++            return;
++        CompleteGpuWork();
++        device = IntPtr.Zero;
++    }
++
++    private void EnsureDevice()
++    {
++        ObjectDisposedException.ThrowIf(device == IntPtr.Zero, this);
++    }
++
++    private static InvalidOperationException Failure(string operation) =>
++        new($"{operation}: {SDL3.SDL_GetError()}");
++}
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -616,6 +616,7 @@
+         IntPtr hdrSceneTexture = IntPtr.Zero;
+         IntPtr normalSampler = IntPtr.Zero;
+         SDL3GpuWindowBinding? swapchain = null;
++        SDL3GpuWorkQueue? gpuWorkQueue = null;
+         try
+         {
+             var freelancerFvfLayout = SDL3GpuVertexInputLayout.From(vertexDeclaration);
+@@ -635,6 +636,7 @@
+                                 SDL3.SDL_GPUShaderFormat.SDL_GPU_SHADERFORMAT_MSL;
+             deviceOwner = SDL3GpuDeviceOwner.Create(shaderFormats);
+             device = deviceOwner.Handle;
++            gpuWorkQueue = new SDL3GpuWorkQueue(device);
+ 
+             var driver = deviceOwner.Driver;
+             var supportedFormats = SDL3.SDL_GetGPUShaderFormats(device);
+@@ -1437,7 +1439,24 @@
+             catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+             if (device != IntPtr.Zero)
+             {
+-                SDL3.SDL_WaitForGPUIdle(device);
++                try
++                {
++                    var retirementObserved = false;
++                    gpuWorkQueue?.AfterGpuWork(() => retirementObserved = true);
++                    gpuWorkQueue?.CompleteGpuWork();
++                    if (gpuWorkQueue != null && !retirementObserved)
++                        throw new InvalidOperationException("SDL_GPU retirement callback did not run after queue completion.");
++                    if (gpuWorkQueue != null)
++                        Console.WriteLine("SDL_GPU deferred resource-retirement fence completed before resource release.");
++                }
++                catch (Exception cleanupError)
++                {
++                    Console.Error.WriteLine(cleanupError.Message);
++                    if (!SDL3.SDL_WaitForGPUIdle(device))
++                        Console.Error.WriteLine($"SDL_GPU idle wait failed during fallback cleanup: {SDL3.SDL_GetError()}");
++                }
++                try { gpuWorkQueue?.Dispose(); }
++                catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+                 if (fence != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUFence(device, fence);
+                 if (readbackBuffer != IntPtr.Zero)
+diff --git a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+@@ -16,6 +16,11 @@
+ synthetic diffuse and BC5 fixtures, optional real DDS texture mip levels, and
+ the depth-rejection fixture. The batch owns its command buffer and cancels it
+ if recording exits before submission.
++Patch 2740 adds `SDL3GpuWorkQueue`, which places a fence after previously
++submitted queue work and runs deferred release callbacks only after that fence
++signals. The smoke exercises it by waiting for the retirement callback before
++releasing its GPU resources; this also covers the hidden-window early-return
++cleanup path.
+ 
+ The Release client built successfully (`lancer.csproj`, 169 warnings, zero
+ errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
+@@ -45,8 +50,8 @@
+ 
+ Artifacts and identities:
+ 
+-- Release `LibreLancer.Base.dll` SHA-256: `d1e16e2c821a33c220c906f2bfa2bab68acad3cc555951bbba2e973ebbc975db`
+-- Release `lancer.dll` SHA-256: `74790fac8028bedbc58b7f8344d9ef7963a7b666816383cfec71263f7b08ebe9`
++- Release `LibreLancer.Base.dll` SHA-256: `d6d7b23d7cc8551a741cddca7bf0e207d32bb38b262fed1b51e8d0f291741b37`
++- Release `lancer.dll` SHA-256: `c707c3d085a1bd1a517e2dbed460e8c69c4b9a0664c9fa5388c048da4a9df18b`
+ - SDL3 library SHA-256: `34bf2a62cb60030c184d842f0e87a49e9f1f17e680da234822a7cfbd10dac6b5`
+ - Drawable smoke output SHA-256: not captured as a file in this run
+ - Non-drawable smoke output SHA-256: not captured as a file in this run
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -22,7 +22,7 @@
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | Backend resource wrappers, format/usage mapping, batched staging uploads, render-target allocation and deferred release. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | State cache and immutable SDL_GPU pipeline selection; validate unsupported combinations explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+-| Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | Map SDL_GPU fences to deferred resource callbacks and GPU timers; preserve the existing release ordering on resize and shutdown. |
++| Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+ 
+ ## Recommended sequence
+@@ -30,8 +30,9 @@
+ 1. Add an explicit backend selection/factory in `SDL3Game` while retaining the
+    current OpenGL default; initialize and shut down one owned SDL_GPU device and
+    swapchain without yet routing game draws through it.
+-2. Implement resource wrappers and upload/deferred-destruction contracts,
+-   building on the validated command-buffer and copy-batch owners.
++2. Implement resource wrappers and route their destruction through the
++   validated upload batch and deferred-retirement queue; these contracts are
++   currently verified only by the diagnostic path.
+ 3. Implement shader binding, pipeline/state translation, render-pass recording
+    and draw commands behind `IRenderContext`.
+ 4. Add render-target resolve, readback, resize and presentation; then run the
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -689,18 +689,23 @@
+    Patch 2738 bündelt den SDL3-Fensterclaim und die Swapchain-Akquisition in
+    `SDL3GpuWindowBinding` und besitzt den Frame-Kommandopuffer bis Submit oder
+    Cancel mit `SDL3GpuCommandBuffer`; `SDL3GpuDeviceOwner` übernimmt die
+-   Geräteerzeugung und abschließende Freigabe. Vertex-, Index-, Fixture- und
+-   `SDL3GpuUploadBatch` zeichnet Vertex-, Index-, Fixture- und optionale
++   Geräteerzeugung und abschließende Freigabe. `SDL3GpuUploadBatch` zeichnet Vertex-, Index-, Fixture- und optionale
+    DDS-Mip-Uploads in einen Copy-Pass und übermittelt ihn einmal. Die
+    Produktions-PBR-Probe lädt fünf synthetische Ressourcen in diesem Batch,
+-   läuft auf Vulkan und besteht ihren HDR/LDR-Readback. Ein verborgenes Fenster mit nicht
+-   drawable Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
++   läuft auf Vulkan und besteht ihren HDR/LDR-Readback. Patch 2740 ergänzt die
++   Fence-basierte `SDL3GpuWorkQueue`; der Smoke bestätigt, dass ihr verzögerter
++   Freigabe-Callback vor dem Ressourcenabbau ausgeführt wird. Ein verborgenes
++   Fenster mit nicht drawable Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
+    OS-Minimierungsereignis, die Integration in den Live-Client und ein
+    vollständiger GPU-Kommandopfad sind weiterhin offen.
+-   Der Upload-Batch ist ein Diagnosepfad, noch kein allgemeiner Renderer-
+-   Ressourcenverwalter. Als nächstes sind SDL_GPU-Ressourcen-Lebenszyklen und
+-   Pipeline-/Pass-Abbildung auf die Backendverträge zu erfassen; darauf folgt
+-   die produktive `IRenderContext`-Integration in den Live-Client. Details:
++   Upload-Batch und Fence-Warteschlange sind Diagnosepfade, noch keine
++   allgemeinen Renderer-Ressourcenverwalter. Als nächstes kommt eine optionale
++   Backend-Auswahl in `SDL3Game` mit eigenem SDL_GPU-Device-/Fensterlebenszyklus;
++   danach werden Ressourcen und Pipeline-/Pass-Abbildung in den Live-Client
++   integriert. Die Schnittstellenlücken sind im
++   [SDL_GPU render-context contract audit]
++   (evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md)
++   erfasst. Details:
+    [SDL_GPU window-binding smoke]
+    (evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md).
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 576 Client entries, five Protocol patches and two
++The active series contains 577 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -674,3 +674,4 @@
+ | 2737 | Record the soft-particle full-renderer resize smoke |
+ | 2738 | Establish SDL_GPU upload, window, and command-buffer ownership |
+ | 2739 | Audit the SDL_GPU render-context contract and integration sequence |
++| 2740 | Defer SDL_GPU resource retirement until queue fences complete |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -582,3 +582,4 @@
+ client 2737-soft-particle-full-renderer-resize-smoke.patch
+ client 2738-establish-sdl-gpu-window-binding-contract.patch
+ client 2739-audit-sdl-gpu-render-context-contract.patch
++client 2740-defer-sdl-gpu-resource-retirement.patch

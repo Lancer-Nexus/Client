@@ -1,0 +1,414 @@
+diff --git a/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md b/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
+--- a/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
++++ b/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
+@@ -341,6 +341,27 @@
+ does not by itself establish a repeatable visible receiver improvement; a
+ controlled same-pose receiver ON/OFF acceptance remains open.
+ 
++## Static Li01 receiver comparison with capture pause (2026-10-24)
++
++Patch 2544 adds `--pause-after-space-load` for standalone captures. It pauses
++the embedded server world and client simulation after the space scene finishes
++loading, without opening the pause menu. A fresh Release build was staged under
++`Data/NAP/QA/renderer-alpha-shadow-20261023/lancer-release-stage-2544/`, copied
++into the NAP-only `application-cascade-2544/`, and passed
++`nexus-pack verify-active` immediately before each launch. Both runs used the
++same Li01 far-pose save, invulnerability, and transient/muzzle-light settings;
++the shadow switch was the only renderer option changed.
++
++The paused ON screenshot contains the station with no pause overlay. Its log
++reports `System_LIGHT`, 376 depth draws, and 12 alpha-tested draws. The OFF and
++ON images are retained as `li01-shadow-paused-off-2544.png` and
++`li01-shadow-paused-trial-2544.png` in the NAP QA directory. RGB mean absolute
++differences are 0.1828 for the station crop and 0.3091 for the crossbar crop;
++roof and tower crops measure 0.1199 and 0.0915. This pair still does not show a
++repeatable visible receiver improvement. The controlled renderer acceptance
++remains open; the pause option makes static captures practical for the next
++receiver investigation.
++
+ ## Atlas PCF tile-boundary correction
+ 
+ Patch 2541 initially clamped PCF sample centers by only half an atlas texel at
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -467,3 +467,4 @@
+ | 2539 | Record fresh post-build Li01 shadow captures and their limits |
+ | 2540 | Verify production PBR alpha-cutout depth casters against shadow receivers |
+ | 2541 | Add cascaded directional shadows and update the PBR smoke |
++| 2547 | Consolidate stable shadow capture, receiver evidence, and material diagnostics |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -533,3 +533,4 @@
+ client 2539-record-li01-fresh-shadow-ab-captures.patch
+ client 2540-production-pbr-alpha-cutout-shadow-smoke.patch
+ client 2541-cascaded-shadow-atlas-and-smoke.patch
++client 2547-consolidate-shadow-capture-diagnostics.patch
+diff --git a/src/LibreLancer/FreelancerGame.cs b/src/LibreLancer/FreelancerGame.cs
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -52,6 +52,7 @@
+         public bool StartNewGameOnLaunch { get; set; }
+         public string? LoadSaveOnLaunch { get; set; }
+         public bool StartInvulnerableOnLaunch { get; set; }
++        public bool PauseAfterSpaceLoad { get; set; }
+         public string? ScreenshotOnFirstSpaceFrame { get; set; }
+         private bool screenshotOnFirstSpaceFrameQueued;
+         private int screenshotSpaceFrameDelay;
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -288,6 +288,12 @@
+                 systemAnnouncementDelay = 5;
+             GC.Collect();
+             updateStartDelay = 3;
++            if (Game.PauseAfterSpaceLoad && !session.Multiplayer)
++            {
++                paused = true;
++                session.Pause();
++                FLLog.Info("Game", "Paused standalone simulation after space load");
++            }
+         }
+ 
+         public override void OnSettingsChanged() =>
+diff --git a/src/LibreLancer/Render/Materials/BasicMaterial.cs b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+--- a/src/LibreLancer/Render/Materials/BasicMaterial.cs
++++ b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+@@ -23,6 +23,9 @@
+     {
+         public const int ForceAlpha = (1 << 31);
+         public const int DcSet = (1 << 24);
++        private static readonly bool LogShadowReceiverVariants =
++            Environment.GetEnvironmentVariable("LANCER_LOG_SHADOW_RECEIVER_VARIANTS") == "1";
++        private static readonly HashSet<string> loggedShadowReceiverVariants = new(StringComparer.Ordinal);
+ 
+         public static int SetDc(Color4 color)
+         {
+@@ -342,6 +345,7 @@
+                          SurfaceBinding?.Roughness != null || SurfaceBinding?.Metallic != null))) &&
+                       lights.Enabled;
+             var dxt1 = !SuppressDxt1AlphaForPbr && GetDxt1();
++            LogShadowReceiverVariant(pbr, vertextype, ref lights);
+ 
+             bool envMapping = false;
+             bool pbrEnvMapping = false;
+@@ -372,7 +376,9 @@
+             {
+                 previousShadowTexture = rstate.Textures[6];
+                 previousShadowSampler = rstate.Samplers[6];
+-                SetShadowParameters(shader, rstate);
++                SetShadowParameters(shader, rstate, VisualizeShadowReceiverDepth ? 3f :
++                    VisualizeShadowCoordinates ? 2f :
++                    VisualizeShadowVisibility ? 1f : 0f);
+                 shadowTextureBound = true;
+             }
+             // Dt
+@@ -558,6 +564,48 @@
+ 
+         private enum SurfacePbrMapKind { Roughness, Metallic }
+ 
++        private void LogShadowReceiverVariant(bool pbr, IVertexType vertexType, ref Lighting lighting)
++        {
++            if (!LogShadowReceiverVariants || !shadowLightingEnabled)
++                return;
++            var shaderFamily = pbr ? "PBR" : "Basic";
++            var key = $"{shaderFamily}|{Type}|{DtSampler}|{vertexType.GetType().Name}";
++            lock (loggedShadowReceiverVariants)
++            {
++                if (!loggedShadowReceiverVariants.Add(key))
++                    return;
++            }
++            var shadowLightPacked = IsShadowLightInPackedSelection(ref lighting);
++            FLLog.Info("Graphics", $"Shadow receiver variant: family={shaderFamily}; material={Type}; " +
++                                    $"diffuse={DtSampler}; vertex={vertexType.GetType().Name}; " +
++                                    $"shadowLightPacked={shadowLightPacked}; " +
++                                    $"source={RenderMaterial.ShadowLight?.SourceNickname ?? "<unnamed>"}");
++        }
++
++        private static bool IsShadowLightInPackedSelection(ref Lighting lighting)
++        {
++            var shadowLight = RenderMaterial.ShadowLight;
++            var sourceLighting = lighting.Lights.SourceLighting;
++            if (shadowLight == null || sourceLighting == null)
++                return false;
++            var compactSelection = lighting.Lights.HasCompactSourceLightSelection == 1;
++            var selectedCount = compactSelection
++                ? Math.Min((int)lighting.Lights.SelectedSourceLightCount, Lighting.MAX_LIGHTS)
++                : sourceLighting.FrameLights.Count;
++            for (var i = 0; i < selectedCount; i++)
++            {
++                var sourceIndex = compactSelection
++                    ? (int)((lighting.Lights.SelectedSourceLightIndices >> (i * 8)) & 0xFF)
++                    : i;
++                if (sourceIndex >= sourceLighting.FrameLights.Count ||
++                    (!compactSelection && !lighting.Lights.SourceEnabled[sourceIndex]))
++                    continue;
++                if (ReferenceEquals(sourceLighting.FrameLights[sourceIndex], shadowLight))
++                    return true;
++            }
++            return false;
++        }
++
+         private void TryAcquireSurfacePbrMaps(IVertexType vertexType, bool lightingEnabled)
+         {
+             if (activeSurfaceRoughness != null || activeSurfaceMetallic != null)
+diff --git a/src/LibreLancer/Render/RenderMaterial.cs b/src/LibreLancer/Render/RenderMaterial.cs
+--- a/src/LibreLancer/Render/RenderMaterial.cs
++++ b/src/LibreLancer/Render/RenderMaterial.cs
+@@ -19,6 +19,7 @@
+     public abstract class RenderMaterial
+     {
+         private static int _key = 0;
++        private static bool shadowVisibilityDebugLogged;
+ 
+         public static DynamicLight? ShadowLight;
+         public static Texture2D? ShadowDepthTexture;
+@@ -28,6 +29,12 @@
+         public static float ShadowMapTexelSize;
+         public static float ShadowCascadeSplit;
+         public static float ShadowBias = 0.0015f;
++        public static bool VisualizeShadowVisibility =
++            Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_VISIBILITY") == "1";
++        public static bool VisualizeShadowCoordinates =
++            Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_COORDINATES") == "1";
++        public static bool VisualizeShadowReceiverDepth =
++            Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_RECEIVER_DEPTH") == "1";
+         public static Texture2D? ParticleSceneDepthTexture;
+         public static float ParticleSoftness;
+         public static Vector2 ParticleSceneDepthViewportOrigin;
+@@ -236,16 +243,22 @@
+             public Vector4 CameraAndSplit;
+         }
+ 
+-        protected static void SetShadowParameters(Shader shader, RenderContext context)
++        protected static void SetShadowParameters(Shader shader, RenderContext context, float debugMode = 0f)
+         {
+             if (ShadowLight == null || ShadowDepthTexture == null)
+                 return;
++            if (VisualizeShadowVisibility && !shadowVisibilityDebugLogged)
++            {
++                shadowVisibilityDebugLogged = true;
++                FLLog.Info("Graphics", "Shadow visibility visualization is active");
++            }
+             var parameters = new ShadowParameters
+             {
+                 ViewProjection = ShadowViewProjection,
+                 FarViewProjection = ShadowFarViewProjection,
+                 Values = new Vector4(ShadowBias, ShadowMapTexelSize,
+-                    context.HasFeature(GraphicsFeature.ZeroToOneClipDepth) ? 0.0f : 1.0f, 0f),
++                    context.HasFeature(GraphicsFeature.ZeroToOneClipDepth) ? 0.0f : 1.0f,
++                    debugMode),
+                 CameraAndSplit = new Vector4(ShadowCameraPosition, ShadowCascadeSplit)
+             };
+             shader.SetUniformBlock(7, ref parameters);
+diff --git a/src/LibreLancer/Shaders/PBR.frag.hlsl b/src/LibreLancer/Shaders/PBR.frag.hlsl
+--- a/src/LibreLancer/Shaders/PBR.frag.hlsl
++++ b/src/LibreLancer/Shaders/PBR.frag.hlsl
+@@ -221,6 +221,8 @@
+ float4 main(Input input) : SV_Target0
+ {
+     float3 n = getNormal(input);
++#ifdef SHADOWMAP
++#endif
+     if (!input.frontFacing)
+         n = -n;
+     float metallic = saturate(getMetallic(input));
+@@ -235,6 +237,23 @@
+         if (DetailMapParameters.z > 0.5) baseUv.y = 1.0 - baseUv.y;
+     }
+     float4 baseTexture = SRGBToLinearOutput(DtTexture.Sample(DtSampler, baseUv));
++#ifdef SHADOWMAP
++    if (ShadowDebugVisibility > 2.5)
++    {
++        float3 projectedSample = DirectionalShadowReceiverSample(input.worldPosition);
++        return float4(ToDisplayOutput(float4(projectedSample, 1.0)).rgb, baseTexture.a);
++    }
++    if (ShadowDebugVisibility > 1.5)
++    {
++        float3 coordinates = DirectionalShadowCoordinates(input.worldPosition);
++        return float4(ToDisplayOutput(float4(coordinates, 1.0)).rgb, baseTexture.a);
++    }
++    if (ShadowDebugVisibility > 0.5)
++    {
++        float visibility = DirectionalShadowVisibility(input.worldPosition);
++        return float4(ToDisplayOutput(float4(visibility.xxx, baseTexture.a)).rgb, baseTexture.a);
++    }
++#endif
+     float4 illuminationTexture = baseTexture;
+     float4 illuminationSample = 0;
+     if (HasFeature(2))
+@@ -326,7 +345,7 @@
+         float NdotL = max(dot(n, l), 0.0);
+         if (NdotL <= 0.0) continue;
+ #ifdef SHADOWMAP
+-        float shadowVisibility = Lights[i].Shadow > 0.5
++        float shadowVisibility = (Lights[i].Shadow > 0.5 && ShadowDebugVisibility <= 0.5)
+             ? DirectionalShadowVisibility(input.worldPosition)
+             : 1.0;
+ #else
+diff --git a/src/LibreLancer/Shaders/includes/Lighting.hlsl b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+--- a/src/LibreLancer/Shaders/includes/Lighting.hlsl
++++ b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+@@ -53,7 +53,7 @@
+     float ShadowBias;
+     float ShadowTexelSize;
+     float ShadowZeroToOneClipDepth;
+-    float ShadowPadding;
++    float ShadowDebugVisibility;
+     float4 ShadowCameraAndSplit;
+ }
+ 
+@@ -102,6 +102,41 @@
+     }
+     return visible / 9.0;
+ }
++
++float3 DirectionalShadowCoordinates(float3 worldPosition)
++{
++    float4 nearClip = mul(float4(worldPosition, 1.0), ShadowViewProjection);
++    float4 farClip = mul(float4(worldPosition, 1.0), ShadowFarViewProjection);
++    float3 nearNdc = nearClip.xyz / max(abs(nearClip.w), 1e-6);
++    float2 nearUv = nearNdc.xy * 0.5 + 0.5;
++    bool useFar = nearClip.w <= 0.0 ||
++                  distance(worldPosition, ShadowCameraAndSplit.xyz) >= ShadowCameraAndSplit.w ||
++                  any(nearUv < 0.0) || any(nearUv > 1.0) ||
++                  nearNdc.z < 0.0 || nearNdc.z > 1.0;
++    float4 clip = useFar ? farClip : nearClip;
++    float3 ndc = clip.xyz / max(abs(clip.w), 1e-6);
++    float2 atlasUv = ndc.xy * 0.5 + 0.5;
++    atlasUv.y = atlasUv.y * 0.5 + (useFar ? 0.5 : 0.0);
++    return float3(atlasUv, useFar ? 1.0 : 0.0);
++}
++
++float3 DirectionalShadowReceiverSample(float3 worldPosition)
++{
++    float4 nearClip = mul(float4(worldPosition, 1.0), ShadowViewProjection);
++    float4 farClip = mul(float4(worldPosition, 1.0), ShadowFarViewProjection);
++    float3 nearNdc = nearClip.xyz / max(abs(nearClip.w), 1e-6);
++    float2 nearUv = nearNdc.xy * 0.5 + 0.5;
++    bool useFar = nearClip.w <= 0.0 ||
++                  distance(worldPosition, ShadowCameraAndSplit.xyz) >= ShadowCameraAndSplit.w ||
++                  any(nearUv < 0.0) || any(nearUv > 1.0) ||
++                  nearNdc.z < 0.0 || nearNdc.z > 1.0;
++    float4 clip = useFar ? farClip : nearClip;
++    float3 ndc = clip.xyz / max(abs(clip.w), 1e-6);
++    float2 atlasUv = ndc.xy * 0.5 + 0.5;
++    atlasUv.y = atlasUv.y * 0.5 + (useFar ? 0.5 : 0.0);
++    float receiverDepth = ShadowZeroToOneClipDepth > 0.5 ? ndc.z * 0.5 + 0.5 : ndc.z;
++    return float3(atlasUv, receiverDepth);
++}
+ #endif
+ 
+ 
+@@ -265,6 +300,23 @@
+     dc.a *= vertexColor.a;
+     if (UseLighting <= 0)
+         return dc * tex;
++#ifdef SHADOWMAP
++    if (ShadowDebugVisibility > 2.5)
++    {
++        float3 projectedSample = DirectionalShadowReceiverSample(position);
++        return float4(ToDisplayOutput(float4(projectedSample, 1.0)).rgb, tex.a);
++    }
++    if (ShadowDebugVisibility > 1.5)
++    {
++        float3 coordinates = DirectionalShadowCoordinates(position);
++        return float4(ToDisplayOutput(float4(coordinates, 1.0)).rgb, tex.a);
++    }
++    if (ShadowDebugVisibility > 0.5)
++    {
++        float visibility = DirectionalShadowVisibility(position);
++        return float4(ToDisplayOutput(float4(visibility.xxx, tex.a)).rgb, tex.a);
++    }
++#endif
+     float3 ambientTerm = float3(0.0, 0.0, 0.0);
+     float3 diffuseTerm = float3(0.0, 0.0, 0.0);
+     float3 n = frontFacing ? normalize(normal) : normalize(-normal);
+@@ -306,8 +358,11 @@
+         float diffuseCoefficient = max(dot(n, surfaceToLight), 0.0);
+         float3 diffuse = diffuseCoefficient * LinearizeLegacyInput(Lights[i].Diffuse);
+ #ifdef SHADOWMAP
+-        if (Lights[i].Shadow > 0.5)
+-            diffuse *= DirectionalShadowVisibility(position);
++        if (Lights[i].Shadow > 0.5 && ShadowDebugVisibility <= 0.5)
++        {
++            float shadowVisibility = DirectionalShadowVisibility(position);
++            diffuse *= shadowVisibility;
++        }
+ #endif
+         diffuseTerm += attenuation * diffuse;
+         ambientTerm += attenuation * LinearizeLegacyInput(Lights[i].Ambient);
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -776,6 +776,7 @@
+         {
+             Console.WriteLine("Usage: lancer [configuration-path] [--new-game | --load-save <savegame.fl>]");
+             Console.WriteLine("       Standalone test option: --invulnerable=on|off (local embedded server only)");
++            Console.WriteLine("       Standalone capture option: --pause-after-space-load (freeze simulation without opening the pause menu)");
+             Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (capture after 120 loaded, non-cutscene space frames)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+@@ -839,7 +840,7 @@
+             return;
+         }
+         if (!TryParseStartupArguments(args, out var startupArgs, out var startNewGame,
+-                out var loadSavePath, out var startInvulnerable, out var screenshotOnSpaceFrame, out var renderOverrides,
++                out var loadSavePath, out var startInvulnerable, out var pauseAfterSpaceLoad, out var screenshotOnSpaceFrame, out var renderOverrides,
+                 out var startupError))
+         {
+             Console.Error.WriteLine(startupError);
+@@ -894,6 +895,12 @@
+                 Environment.ExitCode = 2;
+                 return;
+             }
++            if (pauseAfterSpaceLoad && (!startNewGame && loadSavePath is null || !string.IsNullOrWhiteSpace(cfg.ClusterGatewayUrl)))
++            {
++                Console.Error.WriteLine("--pause-after-space-load requires standalone --new-game or --load-save mode.");
++                Environment.ExitCode = 2;
++                return;
++            }
+ #if DEBUG
+             if (email is not null && string.IsNullOrWhiteSpace(cfg.ClusterGatewayUrl))
+             {
+@@ -906,6 +913,7 @@
+                 StartNewGameOnLaunch = startNewGame,
+                 LoadSaveOnLaunch = loadSavePath,
+                 StartInvulnerableOnLaunch = startInvulnerable,
++                PauseAfterSpaceLoad = pauseAfterSpaceLoad,
+                 ScreenshotOnFirstSpaceFrame = screenshotOnSpaceFrame
+             };
+ #if DEBUG
+@@ -927,12 +935,13 @@
+ 
+     private static bool TryParseStartupArguments(string[] args, out string[] remainingArgs,
+         out bool startNewGame, out string? loadSavePath, out bool startInvulnerable,
+-        out string? screenshotOnSpaceFrame, out RenderStartupOverrides renderOverrides, out string? error)
++        out bool pauseAfterSpaceLoad, out string? screenshotOnSpaceFrame, out RenderStartupOverrides renderOverrides, out string? error)
+     {
+         var remaining = new System.Collections.Generic.List<string>();
+         startNewGame = false;
+         loadSavePath = null;
+         startInvulnerable = false;
++        pauseAfterSpaceLoad = false;
+         screenshotOnSpaceFrame = null;
+         bool? invulnerable = null;
+         renderOverrides = new RenderStartupOverrides();
+@@ -986,6 +995,16 @@
+                     remainingArgs = Array.Empty<string>();
+                     return false;
+                 }
++            }
++            else if (arg == "--pause-after-space-load")
++            {
++                if (pauseAfterSpaceLoad)
++                {
++                    error = "--pause-after-space-load may be specified only once.";
++                    remainingArgs = Array.Empty<string>();
++                    return false;
++                }
++                pauseAfterSpaceLoad = true;
+             }
+             else if (arg.StartsWith("--capture-space-frame=", StringComparison.Ordinal))
+             {

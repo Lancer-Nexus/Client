@@ -1,0 +1,298 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipelineCache.cs
+@@ -0,0 +1,133 @@
++using System;
++using System.Collections.Generic;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Caches immutable SDL_GPU pipelines for the lifetime of one render device.</summary>
++/// <remarks>All calls must run on the owning render thread. Dispose before the shader owners and work queue.</remarks>
++internal sealed class SDL3GpuGraphicsPipelineCache : IDisposable
++{
++    private readonly IntPtr device;
++    private readonly SDL3GpuWorkQueue workQueue;
++    private readonly int ownerThread = Environment.CurrentManagedThreadId;
++    private readonly Dictionary<PipelineKey, SDL3GpuGraphicsPipeline> pipelines = new();
++    private bool disposed;
++
++    public int Count => pipelines.Count;
++
++    public SDL3GpuGraphicsPipelineCache(IntPtr device, SDL3GpuWorkQueue workQueue)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        this.device = device;
++        this.workQueue = workQueue ?? throw new ArgumentNullException(nameof(workQueue));
++    }
++
++    public SDL3GpuGraphicsPipeline GetOrCreate(IntPtr vertexShader, IntPtr fragmentShader,
++        SDL3.SDL_GPUTextureFormat colorFormat, in SDL3GpuPipelineState state,
++        SDL3GpuVertexInputLayout? vertexLayout = null)
++    {
++        CheckThread();
++        ObjectDisposedException.ThrowIf(disposed, this);
++        var key = new PipelineKey(vertexShader, fragmentShader, colorFormat, state, vertexLayout);
++        if (pipelines.TryGetValue(key, out var existing))
++            return existing;
++
++        var created = SDL3GpuGraphicsPipeline.Create(device, vertexShader, fragmentShader,
++            workQueue, colorFormat, in state, vertexLayout);
++        pipelines.Add(key, created);
++        return created;
++    }
++
++    public void Dispose()
++    {
++        CheckThread();
++        if (disposed)
++            return;
++        disposed = true;
++        List<Exception>? errors = null;
++        foreach (var pipeline in pipelines.Values)
++        {
++            try { pipeline.Dispose(); }
++            catch (Exception ex) { (errors ??= new()).Add(ex); }
++        }
++        pipelines.Clear();
++        if (errors != null)
++            throw new AggregateException("SDL_GPU pipeline cache retirement failed", errors);
++    }
++
++    private void CheckThread()
++    {
++        if (Environment.CurrentManagedThreadId != ownerThread)
++            throw new InvalidOperationException("SDL_GPU pipeline cache operations require its render thread.");
++    }
++
++    private sealed class PipelineKey : IEquatable<PipelineKey>
++    {
++        private readonly IntPtr vertexShader;
++        private readonly IntPtr fragmentShader;
++        private readonly SDL3.SDL_GPUTextureFormat colorFormat;
++        private readonly SDL3GpuPipelineState state;
++        private readonly uint stride;
++        private readonly SDL3.SDL_GPUVertexAttribute[]? attributes;
++        private readonly int hashCode;
++
++        public PipelineKey(IntPtr vertexShader, IntPtr fragmentShader,
++            SDL3.SDL_GPUTextureFormat colorFormat, SDL3GpuPipelineState state,
++            SDL3GpuVertexInputLayout? layout)
++        {
++            this.vertexShader = vertexShader;
++            this.fragmentShader = fragmentShader;
++            this.colorFormat = colorFormat;
++            this.state = state;
++            stride = layout?.Stride ?? 0;
++            attributes = layout?.Attributes is { } source ? (SDL3.SDL_GPUVertexAttribute[])source.Clone() : null;
++
++            var hash = new HashCode();
++            hash.Add(vertexShader);
++            hash.Add(fragmentShader);
++            hash.Add(colorFormat);
++            hash.Add(state);
++            hash.Add(stride);
++            if (attributes != null)
++            {
++                hash.Add(attributes.Length);
++                foreach (var attribute in attributes)
++                {
++                    hash.Add(attribute.location);
++                    hash.Add(attribute.buffer_slot);
++                    hash.Add(attribute.format);
++                    hash.Add(attribute.offset);
++                }
++            }
++            hashCode = hash.ToHashCode();
++        }
++
++        public bool Equals(PipelineKey? other)
++        {
++            if (ReferenceEquals(this, other))
++                return true;
++            if (other is null || hashCode != other.hashCode ||
++                vertexShader != other.vertexShader || fragmentShader != other.fragmentShader ||
++                colorFormat != other.colorFormat || state != other.state || stride != other.stride)
++                return false;
++            if (attributes == null || other.attributes == null)
++                return attributes == null && other.attributes == null;
++            if (attributes.Length != other.attributes.Length)
++                return false;
++            for (var i = 0; i < attributes.Length; i++)
++            {
++                var left = attributes[i];
++                var right = other.attributes[i];
++                if (left.location != right.location || left.buffer_slot != right.buffer_slot ||
++                    left.format != right.format || left.offset != right.offset)
++                    return false;
++            }
++            return true;
++        }
++
++        public override bool Equals(object? obj) => obj is PipelineKey other && Equals(other);
++        public override int GetHashCode() => hashCode;
++    }
++}
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -589,12 +589,7 @@
+         IntPtr pbrHdrPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         IntPtr alphaCasterPipeline = IntPtr.Zero;
+-        SDL3GpuGraphicsPipeline? pipelineOwner = null;
+-        SDL3GpuGraphicsPipeline? copyPipelineOwner = null;
+-        SDL3GpuGraphicsPipeline? pbrPipelineOwner = null;
+-        SDL3GpuGraphicsPipeline? pbrHdrPipelineOwner = null;
+-        SDL3GpuGraphicsPipeline? shadowPbrPipelineOwner = null;
+-        SDL3GpuGraphicsPipeline? alphaCasterPipelineOwner = null;
++        SDL3GpuGraphicsPipelineCache? pipelineCache = null;
+         SDL3GpuShader? pbrShaderOwner = null;
+         SDL3GpuShader? shadowPbrShaderOwner = null;
+         SDL3GpuShader? alphaCasterShaderOwner = null;
+@@ -825,29 +820,31 @@
+             var hdrFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+             hdrSceneTexture = CreateHdrSceneTexture(device, width, height, hdrFormat);
+             Console.WriteLine($"Created sampleable RGBA16F scene target at {width}x{height}.");
+-            pipelineOwner = SDL3GpuGraphicsPipeline.Create(device, vertexShader, fragmentShader,
+-                gpuWorkQueue!, hdrFormat, true);
+-            pipeline = pipelineOwner.Handle;
+-            copyPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, copyVertexShader, copyFragmentShader,
+-                gpuWorkQueue!, swapchainFormat, false);
+-            copyPipeline = copyPipelineOwner.Handle;
+-            pbrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, pbrVertexShader, pbrFragmentShader,
+-                gpuWorkQueue!, swapchainFormat, false, freelancerFvfLayout, alphaBlend: testPbrTransparency);
+-            pbrPipeline = pbrPipelineOwner.Handle;
++            pipelineCache = new SDL3GpuGraphicsPipelineCache(device, gpuWorkQueue!);
++            pipeline = pipelineCache.GetOrCreate(vertexShader, fragmentShader, hdrFormat,
++                SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false)).Handle;
++            copyPipeline = pipelineCache.GetOrCreate(copyVertexShader, copyFragmentShader, swapchainFormat,
++                SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false)).Handle;
++            if (pipelineCache.GetOrCreate(copyVertexShader, copyFragmentShader, swapchainFormat,
++                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false)).Handle != copyPipeline)
++                throw new InvalidOperationException("SDL_GPU pipeline cache did not return the existing pipeline for an identical descriptor.");
++            pbrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, swapchainFormat,
++                SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: testPbrTransparency),
++                freelancerFvfLayout).Handle;
+             if (!testPbrSpotlight && !testPbrTransparency && !testPbrAlphaShadow && realVmeshVertices == null && !skinnedDfm)
+             {
+-                pbrHdrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, pbrVertexShader, pbrFragmentShader,
+-                    gpuWorkQueue!, hdrFormat, false, freelancerFvfLayout);
+-                pbrHdrPipeline = pbrHdrPipelineOwner.Handle;
+-            }
+-            shadowPbrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, shadowPbrVertexShader,
+-                shadowPbrFragmentShader, gpuWorkQueue!, swapchainFormat, false, freelancerFvfLayout);
+-            shadowPbrPipeline = shadowPbrPipelineOwner.Handle;
++                pbrHdrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, hdrFormat,
++                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                    freelancerFvfLayout).Handle;
++            }
++            shadowPbrPipeline = pipelineCache.GetOrCreate(shadowPbrVertexShader, shadowPbrFragmentShader,
++                swapchainFormat, SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                freelancerFvfLayout).Handle;
+             if (testPbrAlphaShadow)
+             {
+-                alphaCasterPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, alphaCasterVertexShader,
+-                    alphaCasterFragmentShader, gpuWorkQueue!, swapchainFormat, true, freelancerFvfLayout);
+-                alphaCasterPipeline = alphaCasterPipelineOwner.Handle;
++                alphaCasterPipeline = pipelineCache.GetOrCreate(alphaCasterVertexShader, alphaCasterFragmentShader,
++                    swapchainFormat, SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false),
++                    freelancerFvfLayout).Handle;
+             }
+             if (SDL3.SDL_GPUTextureFormatTexelBlockSize(swapchainFormat) != 4)
+                 throw new InvalidOperationException($"SDL_GPU smoke readback expects a 4-byte SDR format, got {swapchainFormat}.");
+@@ -1535,23 +1532,13 @@
+                         normalSamplerOwner.Dispose();
+                         normalSampler = IntPtr.Zero;
+                     }
+-                    pipelineOwner?.Dispose();
+-                    pipelineOwner = null;
++                    pipelineCache?.Dispose();
++                    pipelineCache = null;
+                     pipeline = IntPtr.Zero;
+-                    copyPipelineOwner?.Dispose();
+-                    copyPipelineOwner = null;
+                     copyPipeline = IntPtr.Zero;
+-                    pbrPipelineOwner?.Dispose();
+-                    pbrPipelineOwner = null;
+                     pbrPipeline = IntPtr.Zero;
+-                    pbrHdrPipelineOwner?.Dispose();
+-                    pbrHdrPipelineOwner = null;
+                     pbrHdrPipeline = IntPtr.Zero;
+-                    shadowPbrPipelineOwner?.Dispose();
+-                    shadowPbrPipelineOwner = null;
+                     shadowPbrPipeline = IntPtr.Zero;
+-                    alphaCasterPipelineOwner?.Dispose();
+-                    alphaCasterPipelineOwner = null;
+                     alphaCasterPipeline = IntPtr.Zero;
+                     pbrShaderOwner?.Dispose();
+                     pbrShaderOwner = null;
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Unsupported stencil state fails clearly. Pipeline caching and live `IRenderContext` command recording remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents; the diagnostic now requests pipelines through this cache, which owns and retires them before shader shutdown. Live `IRenderContext` command recording remains open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -25,7 +25,7 @@
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. Stencil, dynamic viewport/scissor, caching, target transitions and full state application remain. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. Stencil, dynamic viewport/scissor, target transitions and full state application remain. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+@@ -46,11 +46,10 @@
+ 5. Compare feature/capability behavior with OpenGL and keep SDL_GPU opt-in until
+    scene, UI, effects, resize and shutdown paths pass on more than one driver.
+ 
+-The next coding slice should add a cache keyed by the translated immutable
+-pipeline state, then implement frame/pass recording and dynamic viewport,
+-scissor, resource and draw binding. Backend startup selection still waits on
+-the resource and pass contract groups. This audit does not establish live
+-SDL_GPU game rendering.
++The next coding slice is frame/pass recording with dynamic viewport, scissor,
++resource and draw binding. Backend startup selection still waits on the
++resource and pass contract groups. This audit does not establish live SDL_GPU
++game rendering.
+ 
+ ## Evidence and limits
+ 
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -22,7 +22,10 @@
+ target, one sample and optional D32 depth. Patch 2752 translates the renderer's
+ blend factors, color write mask, depth function/write, culling, wireframe and
+ polygon offset into pipeline descriptors. Stencil-enabled states are rejected
+-as unsupported. Pipeline caching, multiple render targets, multisampling,
+-dynamic viewport/scissor and live `IRenderContext` draws remain open. The PBR
+-Vulkan readback smoke predates this state translation change; this turn's
+-verification was the Release build.
++as unsupported. Patch 2753 adds a render-thread cache keyed by both shader
++handles, target format, translated state and a copied, structural vertex
++layout. The diagnostic requests pipelines through it and checks that an
++identical request returns the same handle. Multiple render targets,
++multisampling, dynamic viewport/scissor and live `IRenderContext` draws remain
++open. The PBR Vulkan readback smoke predates state translation and caching;
++this turn's verification was the Release build.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 589 Client entries, five Protocol patches and two
++The active series contains 590 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+--- a/patches/series
++++ b/patches/series
+@@ -595,3 +595,4 @@
+ client 2750-implement-sdl-gpu-ishader-uniforms.patch
+ client 2751-own-sdl-gpu-graphics-pipelines.patch
+ client 2752-translate-sdl-gpu-graphics-state.patch
++client 2753-cache-sdl-gpu-graphics-pipelines.patch

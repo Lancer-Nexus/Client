@@ -1,0 +1,103 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+@@ -38,7 +38,8 @@
+     }
+ 
+     public SDL3GpuTexture2D(IntPtr device, SDL3GpuWorkQueue workQueue,
+-        SDL3GpuBufferHost uploads, int width, int height, bool hasMipMaps, SurfaceFormat format)
++        SDL3GpuBufferHost uploads, int width, int height, bool hasMipMaps, SurfaceFormat format,
++        bool graphicsStorageReadOnly = false)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -54,12 +55,16 @@
+         Format = format;
+         this.uploads = uploads;
+         formatInfo = GetFormatInfo(format, device);
++        if (graphicsStorageReadOnly && (formatInfo.Depth || formatInfo.Compressed))
++            throw new NotSupportedException($"SDL_GPU {format} textures cannot use graphics storage-read usage.");
+         var levels = hasMipMaps ? CalculateMipLevels(width, height) : 1;
+-        var usage = formatInfo.Depth
+-            ? SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER |
+-              SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
+-            : SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+-        if (!formatInfo.Depth && !formatInfo.Compressed && SDL3.SDL_GPUTextureSupportsFormat(device,
++        var usage = graphicsStorageReadOnly
++            ? SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ
++            : formatInfo.Depth
++                ? SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER |
++                  SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
++                : SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER;
++        if (!graphicsStorageReadOnly && !formatInfo.Depth && !formatInfo.Compressed && SDL3.SDL_GPUTextureSupportsFormat(device,
+                 formatInfo.GpuFormat, SDL3.SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D,
+                 usage | SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
+             usage |= SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
+@@ -22,7 +22,8 @@
+     public SDL3GpuTexture Resource => !disposed ? texture : throw new ObjectDisposedException(nameof(SDL3GpuTextureCube));
+ 
+     public SDL3GpuTextureCube(IntPtr device, SDL3GpuWorkQueue workQueue,
+-        SDL3GpuBufferHost uploads, int size, bool mipMap, SurfaceFormat format)
++        SDL3GpuBufferHost uploads, int size, bool mipMap, SurfaceFormat format,
++        bool graphicsStorageReadOnly = false)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -33,17 +34,21 @@
+         if (size <= 0)
+             throw new ArgumentOutOfRangeException(nameof(size));
+         if (format == SurfaceFormat.Depth)
+-            throw new NotSupportedException("SDL_GPU depth cubemaps are not supported by the current sampled-color upload path.");
++            throw new NotSupportedException("SDL_GPU depth cubemaps are not supported by the current color upload path.");
+ 
+         Size = size;
+         Format = format;
+         this.uploads = uploads;
+         formatInfo = SDL3GpuTexture2D.GetFormatInfo(format, device);
++        if (graphicsStorageReadOnly && formatInfo.Compressed)
++            throw new NotSupportedException($"SDL_GPU {format} cubemaps cannot use graphics storage-read usage.");
+         var levels = mipMap ? SDL3GpuTexture2D.CalculateMipLevels(size, size) : 1;
+-        var usage = SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER;
++        var usage = graphicsStorageReadOnly
++            ? SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ
++            : SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+         if (!SDL3.SDL_GPUTextureSupportsFormat(device, formatInfo.GpuFormat,
+                 SDL3.SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_CUBE, usage))
+-            throw new NotSupportedException($"SDL_GPU device does not support {format} cubemaps with sampler usage.");
++            throw new NotSupportedException($"SDL_GPU device does not support {format} cubemaps with usage {usage}.");
+ 
+         var handle = SDL3.SDL_CreateGPUTexture(device, new SDL3.SDL_GPUTextureCreateInfo
+         {
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -789,6 +789,10 @@
+    constructors do not create this usage, so this is a binding path rather than
+    an end-to-end runtime feature. Neither adapter is exposed through a live
+    `IRenderContext` yet.
++   Patch 2798 adds an explicit storage-read usage option to the SDL_GPU 2D and
++   cubemap backing constructors. It rejects depth and compressed 2D formats and
++   validates the requested usage against the active device. No public renderer
++   factory or current shader consumes these textures yet.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -732,3 +732,4 @@
+ | 2795 | Implement SDL_GPU scissored framebuffer clears |
+ | 2796 | Add SDL_GPU range-aware storage-buffer binding and streaming |
+ | 2797 | Bind SDL_GPU read-only storage images by engine texture slot |
++| 2798 | Create SDL_GPU graphics storage-read textures explicitly |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -640,3 +640,4 @@
+ client 2795-implement-sdl-gpu-scissored-clear-draws.patch
+ client 2796-add-sdl-gpu-storage-buffer-binding.patch
+ client 2797-bind-sdl-gpu-readonly-storage-images.patch
++client 2798-create-sdl-gpu-storage-read-textures.patch

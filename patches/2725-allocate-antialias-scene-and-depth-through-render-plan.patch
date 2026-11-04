@@ -1,0 +1,264 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -190,9 +190,15 @@
+ SMAA HDR tone-map output into a framebuffer-sized allocation plan. Their
+ lifetimes are kept overlapping through an explicit retention node so the two
+ BGRA8 targets cannot alias while both are live. The remaining direct
+-`AntialiasTarget` scene targets include an owned depth attachment and still
+-need a coupled color/depth resource contract; the multisample target itself
+-continues to be created by the backend's dedicated multisample API.
++`AntialiasTarget` scene targets included an owned depth attachment and needed a
++coupled color/depth resource contract. Patch 2725 adds that scene contract:
++HDR/LDR and SMAA scene colors now allocate through the target set with their
++own D24 depth backing and no stencil. The active scene format is resolved by
++the backend-neutral format override, while the SMAA edge/weight D24S8 backing
++stays separate. Null-backend tests cover BGRA8, HDR, HDR without AA, LDR with
++SSAO, and HDR SMAA construction. The multisample target itself continues to be
++created through the backend's dedicated multisample API; native OpenGL
++resize/resolve validation remains outstanding.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -639,10 +639,16 @@
+    bleiben offen. Patch 2719 nimmt `RenderResourceAllocationException` in den
+    SSAO-/HDR-Target-Fallback auf; ein injizierter Sampleable-Depth-Fehler behält
+    im Regressionstest seine Ressourcen-ID. Ein Ende-zu-Ende-Test der
+-   Fallback-Schaltung steht noch aus. Weitere
+-   Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
+-   Synchronisierung und GPU-Freigabe bleiben ebenfalls offen. SDL_GPU besitzt
+-   weiterhin nur einen separaten Diagnosepfad.
++   Fallback-Schaltung steht noch aus. Patch 2720 ergänzt den Ende-zu-Ende-
++   Factory-Test für SSAO- und HDR-Fallbacks. Patch 2722 verlegt das SSAO-
++   Ausgabeziel, Patch 2723 die eigenständigen Bloom-Ziele und Patch 2724 die
++   MSAA-Resolve- sowie SMAA-Tonemap-Ziele in den Ressourcenplan. Patch 2725
++   migriert auch HDR-/LDR-/SMAA-Szenenziele samt separatem D24-Depth-Backing.
++   Noch direkt über die Backend-API läuft das multisamplefähige Szenenziel.
++   Native OpenGL-Resize-/Resolve-Abnahme, weitere Subressourcen wie Mip-/Layer-
++   Bereiche sowie GPU-Synchronisierung und sichere Freigabe nach letztem
++   GPU-Zugriff bleiben offen. SDL_GPU besitzt weiterhin nur einen separaten
++   Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 561 Client entries, five Protocol patches and two
++The active series contains 562 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -659,3 +659,4 @@
+ | 2722 | Allocate the SSAO output through the render-resource plan |
+ | 2723 | Route standalone Bloom execution through planned targets |
+ | 2724 | Allocate antialias resolve and tone-map outputs through the plan |
++| 2725 | Allocate antialias scene color and depth through the plan |
+--- a/patches/series
++++ b/patches/series
+@@ -567,3 +567,4 @@
+ client 2722-allocate-ssao-output-through-render-resource-plan.patch
+ client 2723-route-standalone-bloom-through-planned-targets.patch
+ client 2724-allocate-antialias-outputs-through-render-resource-plan.patch
++client 2725-allocate-antialias-scene-and-depth-through-render-plan.patch
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -41,13 +41,10 @@
+     };
+     public long EstimatedMemoryBytes => (msaa?.EstimatedMemoryBytes ?? 0) +
+         (postProcess?.EstimatedMemoryBytes ?? 0) +
+-        (long)(smaa?.Texture.EstimatedTextureMemory ?? 0) +
++        (sceneTargets?.EstimatedMemoryBytes ?? 0) +
+         (smaaResourceTargets?.EstimatedMemoryBytes ?? 0) +
+-        (hdrScene?.EstimatedMemoryBytes ?? 0) +
+-        (ldrScene?.EstimatedMemoryBytes ?? 0) +
+         (antialiasOutputTargets?.EstimatedMemoryBytes ?? 0) +
+-        (ssaoDepthTargets?.EstimatedMemoryBytes ?? 0) +
+-        (smaa?.DepthBuffer?.EstimatedMemoryBytes ?? 0);
++        (ssaoDepthTargets?.EstimatedMemoryBytes ?? 0);
+     public long EstimatedBloomPassMemoryBytes => postProcess?.BloomMemoryBytes ?? 0;
+     public long EstimatedToneMapOutputMemoryBytes => ldrToneMapped?.EstimatedMemoryBytes ?? 0;
+ 
+@@ -67,6 +64,7 @@
+     private DepthBuffer? depthStencil;
+     private RenderContext renderContext;
+     private readonly RenderResourceScope ownedResources = new();
++    private SystemRenderResourceTargetSet? sceneTargets;
+ 
+     public AntialiasTarget(RenderContext renderContext, int width, int height, AntialiasMode mode,
+         bool hdrOutput = false, bool ssao = false)
+@@ -83,7 +81,9 @@
+                 ssaoDepthTargets = ownedResources.Own(CreateSsaoDepthTargets(renderContext, width, height));
+             if (mode == AntialiasMode.None && hdrOutput)
+             {
+-                hdrScene = ownedResources.Own(new RenderTarget2D(renderContext, width, height, SurfaceFormat.HdrBlendable));
++                sceneTargets = ownedResources.Own(CreateAntialiasSceneTarget(
++                    renderContext, width, height, SurfaceFormat.HdrBlendable));
++                hdrScene = sceneTargets.GetTarget(SystemRenderResourceId.AntialiasSceneColor);
+                 Target = hdrScene.Target;
+             }
+             else if (mode >= AntialiasMode.MSAA2x)
+@@ -100,13 +100,16 @@
+             {
+                 if (!ssao)
+                     throw new ArgumentException("An offscreen target is only needed for HDR or SSAO when antialiasing is disabled.", nameof(mode));
+-                ldrScene = ownedResources.Own(new RenderTarget2D(renderContext, width, height));
++                sceneTargets = ownedResources.Own(CreateAntialiasSceneTarget(
++                    renderContext, width, height, SurfaceFormat.Bgra8));
++                ldrScene = sceneTargets.GetTarget(SystemRenderResourceId.AntialiasSceneColor);
+                 Target = ldrScene.Target;
+             }
+             else
+             {
+-                smaa = ownedResources.Own(new RenderTarget2D(renderContext, width, height,
++                sceneTargets = ownedResources.Own(CreateAntialiasSceneTarget(renderContext, width, height,
+                     hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
++                smaa = sceneTargets.GetTarget(SystemRenderResourceId.AntialiasSceneColor);
+                 smaaResourceTargets = ownedResources.Own(
+                     CreateSmaaResourceTargets(renderContext, width, height));
+                 smaaEdges = smaaResourceTargets.GetTarget(SystemRenderResourceId.SmaaEdges);
+@@ -154,6 +157,20 @@
+             }
+             throw;
+         }
++    }
++
++    internal static SystemRenderResourceTargetSet CreateAntialiasSceneTarget(
++        RenderContext renderContext, int width, int height, SurfaceFormat sceneFormat)
++    {
++        var graph = new SystemRenderPassGraph();
++        var descriptor = SystemRenderPasses.GetSubpass(SystemRenderSubpass.AntialiasSceneTarget);
++        graph.AddResourceAction(descriptor.Name, static () => { }, descriptor.Reads, descriptor.Writes,
++            descriptor.OptionalReads, SystemRenderResource.None, 0);
++        var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes());
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents,
++            targetCreated: null, allocationFailure: null,
++            formatOverride: id => id == SystemRenderResourceId.AntialiasSceneColor ? sceneFormat : null);
+     }
+ 
+     internal static SystemRenderResourceTargetSet CreateAntialiasOutputTargets(
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -45,7 +45,9 @@
+     SsaoOutputColor = 1 << 21,
+     AntialiasHdrResolveColor = 1 << 22,
+     AntialiasLdrResolveColor = 1 << 23,
+-    AntialiasToneMappedLdrColor = 1 << 24
++    AntialiasToneMappedLdrColor = 1 << 24,
++    AntialiasSceneColor = 1 << 25,
++    AntialiasSceneDepth = 1 << 26
+ }
+ 
+ public enum SystemRenderTargetRole
+@@ -801,7 +803,8 @@
+     BloomWideHorizontalBlur,
+     BloomWideVerticalBlur,
+     ToneMap,
+-    ScreenSpaceAmbientOcclusion
++    ScreenSpaceAmbientOcclusion,
++    AntialiasSceneTarget
+ }
+ 
+ public enum SystemRenderSubpassEvent
+@@ -1067,7 +1070,14 @@
+             SourceColor: new(SystemRenderResource.PostProcessColor, SystemRenderAttachmentFormat.CallerDefined,
+                 SystemRenderLoadOperation.Load, SystemRenderStoreOperation.None),
+             SourceDepth: new(SystemRenderResource.SampleableSceneDepth, SystemRenderAttachmentFormat.DepthTexture,
+-                SystemRenderLoadOperation.Load, SystemRenderStoreOperation.None))
++                SystemRenderLoadOperation.Load, SystemRenderStoreOperation.None)),
++        new(SystemRenderSubpass.AntialiasSceneTarget, "Antialias scene target",
++            SystemRenderTargetRole.Scene, SystemRenderResource.None,
++            SystemRenderResource.AntialiasSceneColor | SystemRenderResource.AntialiasSceneDepth,
++            new(SystemRenderResource.AntialiasSceneColor, SystemRenderAttachmentFormat.SceneCompatibleColor,
++                SystemRenderLoadOperation.Clear, SystemRenderStoreOperation.Store),
++            new(SystemRenderResource.AntialiasSceneDepth, SystemRenderAttachmentFormat.Depth24,
++                SystemRenderLoadOperation.Clear, SystemRenderStoreOperation.Store), null)
+     ];
+ 
+     static SystemRenderPasses()
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
+@@ -180,7 +180,15 @@
+         Describe(SystemRenderResourceId.AntialiasToneMappedLdrColor, SystemRenderResourceOwner.Renderer,
+             SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
+             SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
+-            SystemRenderAttachmentFormat.Bgra8, SystemRenderSampleCount.Single)
++            SystemRenderAttachmentFormat.Bgra8, SystemRenderSampleCount.Single),
++        Describe(SystemRenderResourceId.AntialiasSceneColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
++            SystemRenderAttachmentFormat.SceneCompatibleColor, SystemRenderSampleCount.Single),
++        Describe(SystemRenderResourceId.AntialiasSceneDepth, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Depth,
++            SystemRenderResourceUsage.DepthStencilAttachment,
++            SystemRenderAttachmentFormat.Depth24, SystemRenderSampleCount.Single)
+     ];
+ 
+     static SystemRenderResourceMetadata()
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+@@ -29,7 +29,9 @@
+     SsaoOutputColor,
+     AntialiasHdrResolveColor,
+     AntialiasLdrResolveColor,
+-    AntialiasToneMappedLdrColor
++    AntialiasToneMappedLdrColor,
++    AntialiasSceneColor,
++    AntialiasSceneDepth
+ }
+ 
+ /// <summary>
+@@ -151,6 +153,8 @@
+         SystemRenderResourceId.AntialiasHdrResolveColor => SystemRenderResource.AntialiasHdrResolveColor,
+         SystemRenderResourceId.AntialiasLdrResolveColor => SystemRenderResource.AntialiasLdrResolveColor,
+         SystemRenderResourceId.AntialiasToneMappedLdrColor => SystemRenderResource.AntialiasToneMappedLdrColor,
++        SystemRenderResourceId.AntialiasSceneColor => SystemRenderResource.AntialiasSceneColor,
++        SystemRenderResourceId.AntialiasSceneDepth => SystemRenderResource.AntialiasSceneDepth,
+         _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.")
+     };
+ }
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -487,6 +487,38 @@
+         Assert.Null(ldr.DepthBuffer);
+         Assert.Null(toneMap.DepthBuffer);
+         Assert.True(targets.EstimatedMemoryBytes > 0);
++    }
++
++    [Theory]
++    [InlineData(SurfaceFormat.Bgra8)]
++    [InlineData(SurfaceFormat.HdrBlendable)]
++    public void AntialiasSceneTargetPlanCreatesSeparateD24Depth(SurfaceFormat format)
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var targets = AntialiasTarget.CreateAntialiasSceneTarget(context, 1279, 719, format);
++        var scene = targets.GetTarget(SystemRenderResourceId.AntialiasSceneColor);
++        var depth = targets.GetDepthBuffer(SystemRenderResourceId.AntialiasSceneDepth);
++
++        Assert.Equal((1279, 719), (scene.Width, scene.Height));
++        Assert.Equal(format, scene.Texture.Format);
++        Assert.True(scene.HasDepth);
++        Assert.Same(depth, scene.DepthBuffer);
++        Assert.False(depth.HasStencil);
++        Assert.True(targets.EstimatedMemoryBytes > 0);
++    }
++
++    [Theory]
++    [InlineData(AntialiasMode.None, true, false)]
++    [InlineData(AntialiasMode.None, false, true)]
++    [InlineData(AntialiasMode.SMAALow, true, false)]
++    public void AntialiasSceneModeKeepsPlannedColorAndDepthAttachments(
++        AntialiasMode mode, bool hdr, bool ssao)
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var target = new AntialiasTarget(context, 1279, 719, mode, hdr, ssao);
++
++        Assert.True(target.Target!.HasColor);
++        Assert.True(target.Target.HasDepth);
+     }
+ 
+     [Theory]

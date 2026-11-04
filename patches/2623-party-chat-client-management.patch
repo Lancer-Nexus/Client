@@ -1,0 +1,689 @@
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -205,6 +205,18 @@
+     {
+         Game = g;
+         this.connection = connection;
++        Chats.ConfigureEnabledChannels(g.Config.ChatEnabledChannels);
++        Chats.ConfigureChannelColors(g.Config.ChatChannelColors);
++        Chats.ChannelFiltersChanged += value =>
++        {
++            g.Config.ChatEnabledChannels = value;
++            g.Config.Save();
++        };
++        Chats.ChannelColorsChanged += value =>
++        {
++            g.Config.ChatChannelColors = value;
++            g.Config.Save();
++        };
+         ResponseHandler = new NetResponseHandler();
+         RpcServer = new RemoteServerPlayer(connection, ResponseHandler);
+         SpaceRpc = new RemoteSpacePlayer(connection, ResponseHandler);
+@@ -470,7 +482,7 @@
+                 if (DateTime.UtcNow >= refreshMembershipAt)
+                 {
+                     await client.RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false);
+-                    if (client.ClusterGuildAllianceManagementEnabled)
++                    if (client.ClusterGuildAllianceManagementEnabled || client.ClusterPartyManagementEnabled)
+                     {
+                         try
+                         {
+@@ -494,6 +506,8 @@
+                 var membershipSnapshot = GetSocialMembership();
+                 if (membershipSnapshot?.Guild is not null) channels.Add(ChatChannelKindV1.Guild);
+                 if (membershipSnapshot?.Alliance is not null) channels.Add(ChatChannelKindV1.Alliance);
++                if (client.ClusterPartyManagementEnabled && membershipSnapshot?.Party is not null)
++                    channels.Add(ChatChannelKindV1.Party);
+                 var request = new ChatReadRequestV1
+                 {
+                     CorrelationId = Guid.NewGuid(), AccountId = client.ClusterAccountId,
+@@ -556,46 +570,51 @@
+             ChatChannelKindV1.Party => "GRUPPE",
+             _ => "CHAT"
+         };
+-        var color = message.Channel switch
+-        {
+-            ChatChannelKindV1.World => Color4.White,
+-            ChatChannelKindV1.Region => Color4.CornflowerBlue,
+-            ChatChannelKindV1.Guild => Color4.LightGreen,
+-            ChatChannelKindV1.Alliance => Color4.Gold,
+-            ChatChannelKindV1.Party => Color4.MediumPurple,
+-            ChatChannelKindV1.Whisper => Color4.LightPink,
+-            _ => Color4.White
+-        };
++        var color = Chats.GetChannelColor(message.Channel);
+         Game.QueueUIThread(() => Chats.Append(null,
+             BinaryChatMessage.PlainText($"[{label}] {message.SenderName}: {message.Text}"), color, "Arial", message.Channel));
+     }
+ 
+     private void SendGatewayChat(GameNetClient client, ChatCategory category, string input)
+     {
+-        if (!client.ClusterMmorpgChatEnabled)
++        var trimmedInput = input.Trim();
++        if (trimmedInput.Equals("/chat", StringComparison.OrdinalIgnoreCase) ||
++            trimmedInput.StartsWith("/chat ", StringComparison.OrdinalIgnoreCase))
+         {
+-            QueueGatewayChatNotice("MMORPG-Chat ist auf diesem Gateway nicht aktiviert.");
++            HandleChatCommand(trimmedInput);
++            return;
++        }
++        if (category == ChatCategory.Party && input.TrimStart().StartsWith("/party", StringComparison.OrdinalIgnoreCase))
++        {
++            HandlePartyCommand(client, input.Trim());
+             return;
+         }
+-        if (category == ChatCategory.Party)
++        if (!client.ClusterMmorpgChatEnabled)
+         {
+-            QueueGatewayChatNotice("Party-Chat ist noch nicht verfügbar; die Party-Grundlage fehlt.");
++            QueueGatewayChatNotice("MMORPG-Chat ist auf diesem Gateway nicht aktiviert.");
+             return;
+         }
+         long? recipient = null;
++        string? recipientName = null;
+         var text = input.Trim();
+         if (category == ChatCategory.Whisper)
+         {
+-            var parts = text.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+-            if (parts.Length < 3 || !parts[0].Equals("/w", StringComparison.OrdinalIgnoreCase) ||
+-                !long.TryParse(parts[1], System.Globalization.NumberStyles.None,
+-                    System.Globalization.CultureInfo.InvariantCulture, out var target) || target <= 0)
++            if (!TryParseWhisperInput(text, out var selector, out var whisperText))
+             {
+-                QueueGatewayChatNotice("Verwendung: /w <Charakter-ID> <Nachricht>");
++                QueueGatewayChatNotice("Verwendung: /w <Charakter-ID|Figurenname> <Nachricht>; Namen mit Leerzeichen in Anführungszeichen setzen.");
+                 return;
+             }
+-            recipient = target;
+-            text = parts[2];
++            if (long.TryParse(selector, System.Globalization.NumberStyles.None,
++                    System.Globalization.CultureInfo.InvariantCulture, out var target))
++            {
++                if (target <= 0 || target == client.ClusterCharacterId)
++                { QueueGatewayChatNotice("Ungültiger Whisper-Empfänger."); return; }
++                recipient = target;
++            }
++            else if (SocialContractValidation.ValidDisplayName(selector, 96)) recipientName = selector;
++            else
++            { QueueGatewayChatNotice("Der Figurenname ist ungültig."); return; }
++            text = whisperText;
+         }
+         var channel = category switch
+         {
+@@ -603,6 +622,7 @@
+             ChatCategory.Region => ChatChannelKindV1.Region,
+             ChatCategory.Guild => ChatChannelKindV1.Guild,
+             ChatCategory.Alliance => ChatChannelKindV1.Alliance,
++            ChatCategory.Party => ChatChannelKindV1.Party,
+             ChatCategory.Whisper => ChatChannelKindV1.Whisper,
+             _ => (ChatChannelKindV1?)null
+         };
+@@ -628,7 +648,7 @@
+                     CorrelationId = Guid.NewGuid(), OperationId = Guid.NewGuid(),
+                     AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
+                     CharacterId = client.ClusterCharacterId, Channel = channel.Value,
+-                    RecipientCharacterId = recipient, Text = text
++                    RecipientCharacterId = recipient, RecipientCharacterName = recipientName, Text = text
+                 };
+                 var result = await gateway.SendChatAsync(client.ClusterAccessToken, request, chatCancellation.Token)
+                     .ConfigureAwait(false);
+@@ -645,9 +665,205 @@
+         }, chatCancellation.Token);
+     }
+ 
++    private void HandleChatCommand(string input)
++    {
++        var parts = input.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
++        if (parts.Length != 4 || !parts[1].Equals("color", StringComparison.OrdinalIgnoreCase) ||
++            !Enum.TryParse<ChatChannelKindV1>(parts[2], true, out var channel) ||
++            !Enum.IsDefined(channel) || !Chats.SetChannelColor(channel, parts[3]))
++        {
++            QueueGatewayChatNotice("Verwendung: /chat color <world|region|guild|alliance|party|whisper> <RRGGBBAA>");
++            return;
++        }
++        QueueGatewayChatNotice("Chatfarbe für " + parts[2] + " gespeichert.");
++    }
++
++    private static bool TryParseWhisperInput(string input, out string selector, out string message)
++    {
++        selector = "";
++        message = "";
++        if (!input.StartsWith("/w ", StringComparison.OrdinalIgnoreCase)) return false;
++        var remainder = input[3..].TrimStart();
++        if (remainder.StartsWith('"'))
++        {
++            var closingQuote = remainder.IndexOf('"', 1);
++            if (closingQuote <= 1 || closingQuote + 1 >= remainder.Length ||
++                !char.IsWhiteSpace(remainder[closingQuote + 1])) return false;
++            selector = remainder[1..closingQuote];
++            message = remainder[(closingQuote + 1)..].Trim();
++        }
++        else
++        {
++            var separator = remainder.IndexOf(' ');
++            if (separator <= 0 || separator == remainder.Length - 1) return false;
++            selector = remainder[..separator];
++            message = remainder[(separator + 1)..].Trim();
++        }
++        return selector.Length > 0 && ChatContractValidation.ValidMessageText(message);
++    }
++
+     private void QueueGatewayChatNotice(string text) => Game.QueueUIThread(() =>
+         Chats.Append(null, BinaryChatMessage.PlainText(text), Color4.LightBlue, "Arial"));
+ 
++    private void HandlePartyCommand(GameNetClient client, string input)
++    {
++        if (!client.ClusterPartyManagementEnabled)
++        {
++            QueueGatewayChatNotice("Party-Verwaltung ist auf diesem Gateway nicht aktiviert.");
++            return;
++        }
++        var parts = input.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
++        if (parts.Length < 2 || parts[1].Equals("help", StringComparison.OrdinalIgnoreCase))
++        {
++            QueueGatewayChatNotice("Party-Befehle: create, invite <Charakter-ID>, accept/decline <Einladungs-ID>, invitations, members, leave, kick <Charakter-ID>, leader <Charakter-ID>, disband");
++            return;
++        }
++        var operation = parts[1].ToLowerInvariant();
++        if (operation == "members")
++        {
++            RefreshPartyRoster(client, invitations: false);
++            return;
++        }
++        if (operation == "invitations")
++        {
++            RefreshPartyRoster(client, invitations: true);
++            return;
++        }
++
++        long? target = null;
++        Guid? invitation = null;
++        PartyMutationKindV1 mutation;
++        switch (operation)
++        {
++            case "create": mutation = PartyMutationKindV1.Create; break;
++            case "invite":
++                mutation = PartyMutationKindV1.InviteCharacter;
++                if (!TryReadPartyCharacterId(parts, out target)) { QueueGatewayChatNotice("Verwendung: /party invite <Charakter-ID>"); return; }
++                break;
++            case "accept":
++            case "decline":
++                mutation = operation == "accept" ? PartyMutationKindV1.AcceptInvitation : PartyMutationKindV1.DeclineInvitation;
++                if (parts.Length != 3 || !Guid.TryParse(parts[2], out var inviteId))
++                { QueueGatewayChatNotice("Verwendung: /party " + operation + " <Einladungs-ID>"); return; }
++                invitation = inviteId;
++                break;
++            case "leave": mutation = PartyMutationKindV1.Leave; break;
++            case "kick":
++            case "leader":
++                mutation = operation == "kick" ? PartyMutationKindV1.RemoveMember : PartyMutationKindV1.TransferLeadership;
++                if (!TryReadPartyCharacterId(parts, out target)) { QueueGatewayChatNotice("Verwendung: /party " + operation + " <Charakter-ID>"); return; }
++                break;
++            case "disband": mutation = PartyMutationKindV1.Disband; break;
++            default:
++                QueueGatewayChatNotice("Unbekannter Party-Befehl. /party zeigt die Befehle.");
++                return;
++        }
++        StartPartyMutation(client, mutation, target, invitation);
++    }
++
++    private static bool TryReadPartyCharacterId(string[] parts, out long? characterId)
++    {
++        characterId = null;
++        if (parts.Length != 3 || !long.TryParse(parts[2], System.Globalization.NumberStyles.None,
++                System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed <= 0) return false;
++        characterId = parsed;
++        return true;
++    }
++
++    private void StartPartyMutation(GameNetClient client, PartyMutationKindV1 mutation,
++        long? targetCharacterId, Guid? invitationId)
++    {
++        if (Interlocked.CompareExchange(ref socialOperationRunning, 1, 0) != 0)
++        { QueueGatewayChatNotice("Eine soziale Aktion läuft bereits."); return; }
++        _ = Task.Run(async () =>
++        {
++            string? failure = null;
++            try
++            {
++                await client.RefreshClusterSessionAsync(chatCancellation.Token).ConfigureAwait(false);
++                using var gateway = new NexusGatewayLogin(new Uri(client.ClusterGatewayUrl, UriKind.Absolute));
++                var currentMembership = await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken,
++                    client.ClusterAccountId, client.ClusterSessionId, client.ClusterCharacterId,
++                    chatCancellation.Token).ConfigureAwait(false);
++                SetSocialMembership(currentMembership);
++                var needsParty = mutation is PartyMutationKindV1.InviteCharacter or PartyMutationKindV1.Leave or
++                    PartyMutationKindV1.RemoveMember or PartyMutationKindV1.TransferLeadership or PartyMutationKindV1.Disband;
++                var currentPartyId = needsParty ? currentMembership.Party?.PartyId : null;
++                if (needsParty && currentPartyId is null)
++                    throw new InvalidOperationException("Du bist in keiner Party.");
++                var operationId = Guid.NewGuid();
++                var request = new PartyMutationRequestV1
++                {
++                    CorrelationId = Guid.NewGuid(), OperationId = operationId,
++                    AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
++                    ActorCharacterId = client.ClusterCharacterId,
++                    PartyId = needsParty ? currentPartyId : null,
++                    Mutation = mutation,
++                    TargetCharacterId = targetCharacterId, InvitationId = invitationId,
++                    IdempotencyKey = operationId.ToString("N")
++                };
++                var result = await gateway.MutatePartyAsync(client.ClusterAccessToken, request, chatCancellation.Token)
++                    .ConfigureAwait(false);
++                if (result.Status is PartyMutationStatusV1.Applied or PartyMutationStatusV1.Duplicate)
++                {
++                    QueueGatewayChatNotice(mutation == PartyMutationKindV1.InviteCharacter
++                        ? "Party-Einladung erstellt: " + result.InvitationId : "Party-Aktion ausgeführt.");
++                    var updated = await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken,
++                        client.ClusterAccountId, client.ClusterSessionId, client.ClusterCharacterId,
++                        chatCancellation.Token).ConfigureAwait(false);
++                    SetSocialMembership(updated);
++                }
++                else failure = "Party-Aktion abgelehnt: " + result.ReasonCode;
++            }
++            catch (OperationCanceledException) when (chatCancellation.IsCancellationRequested) { }
++            catch (Exception error) { failure = error.Message; }
++            finally
++            {
++                if (failure is not null) QueueGatewayChatNotice(failure);
++                Interlocked.Exchange(ref socialOperationRunning, 0);
++            }
++        }, chatCancellation.Token);
++    }
++
++    private void RefreshPartyRoster(GameNetClient client, bool invitations)
++    {
++        if (Interlocked.CompareExchange(ref socialOperationRunning, 1, 0) != 0)
++        { QueueGatewayChatNotice("Eine soziale Aktion läuft bereits."); return; }
++        _ = Task.Run(async () =>
++        {
++            string? failure = null;
++            try
++            {
++                await client.RefreshClusterSessionAsync(chatCancellation.Token).ConfigureAwait(false);
++                using var gateway = new NexusGatewayLogin(new Uri(client.ClusterGatewayUrl, UriKind.Absolute));
++                var membership = await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken,
++                    client.ClusterAccountId, client.ClusterSessionId, client.ClusterCharacterId,
++                    chatCancellation.Token).ConfigureAwait(false);
++                SetSocialMembership(membership);
++                if (invitations)
++                {
++                    foreach (var invite in membership.PartyInvitations)
++                        QueueGatewayChatNotice((invite.IsIncoming ? "Einladung von " : "Einladung an ") +
++                            invite.OtherCharacterName + ": " + invite.InvitationId);
++                    if (membership.PartyInvitations.Length == 0) QueueGatewayChatNotice("Keine offenen Party-Einladungen.");
++                }
++                else if (membership.Party is null) QueueGatewayChatNotice("Du bist in keiner Party.");
++                else
++                {
++                    foreach (var member in membership.PartyMembers)
++                        QueueGatewayChatNotice((member.IsLeader ? "Leitung: " : "Mitglied: ") + member.Name + " (ID " + member.CharacterId + ")");
++                }
++            }
++            catch (OperationCanceledException) when (chatCancellation.IsCancellationRequested) { }
++            catch (Exception error) { failure = error.Message; }
++            finally
++            {
++                if (failure is not null) QueueGatewayChatNotice(failure);
++                Interlocked.Exchange(ref socialOperationRunning, 0);
++            }
++        }, chatCancellation.Token);
++    }
++
+     private void StopGatewayChat() => chatCancellation.Cancel();
+ 
+     public string? ClusterInstanceId => (connection as GameNetClient)?.ClusterInstanceId;
+--- a/src/LibreLancer/Net/NexusGatewayLogin.cs
++++ b/src/LibreLancer/Net/NexusGatewayLogin.cs
+@@ -19,7 +19,8 @@
+     ClientVersionDecision VersionDecision, string? AccessToken, string? RefreshToken,
+     Guid? SessionId, string? GameEndpoint = null, string? JoinTicket = null,
+     string? InstanceId = null, string? SystemId = null, Guid? AccountId = null,
+-    long? CharacterId = null, bool GuildAllianceManagementEnabled = false, bool MmorpgChatEnabled = false)
++    long? CharacterId = null, bool GuildAllianceManagementEnabled = false, bool MmorpgChatEnabled = false,
++    bool PartyManagementEnabled = false)
+ {
+     public bool LoggedIn => AccessToken is not null && SessionId.HasValue;
+     public bool Assigned => GameEndpoint is not null && JoinTicket is not null;
+@@ -92,7 +93,8 @@
+         return new NexusGatewayLoginResult(decision, login.AccessToken, login.RefreshToken, login.SessionId,
+             AccountId: login.AccountId,
+             GuildAllianceManagementEnabled: capabilities.Contains("guild_alliance_management_v1", StringComparer.Ordinal),
+-            MmorpgChatEnabled: capabilities.Contains("mmorpg_chat_v1", StringComparer.Ordinal));
++            MmorpgChatEnabled: capabilities.Contains("mmorpg_chat_v1", StringComparer.Ordinal),
++            PartyManagementEnabled: capabilities.Contains("party_management_v1", StringComparer.Ordinal));
+     }
+ 
+     private async Task<string[]> ReadCapabilitiesAsync(CancellationToken cancellationToken)
+@@ -339,6 +341,11 @@
+         PostSocialAsync<AllianceMutationRequestV1, AllianceMutationResultV1>("/api/v1/social/alliances/mutate", accessToken, request,
+             static (result, value) => result.IsValidFor(value), cancellationToken);
+ 
++    public Task<PartyMutationResultV1> MutatePartyAsync(string accessToken, PartyMutationRequestV1 request,
++        CancellationToken cancellationToken = default) =>
++        PostSocialAsync<PartyMutationRequestV1, PartyMutationResultV1>("/api/v1/social/parties/mutate", accessToken, request,
++            static (result, value) => result.IsValidFor(value), cancellationToken);
++
+     private async Task<TResponse> PostSocialAsync<TRequest, TResponse>(string path, string accessToken,
+         TRequest request, Func<TResponse, TRequest, bool> validate, CancellationToken cancellationToken)
+     {
+--- a/src/LibreLancer/Net/GameNetClient.cs
++++ b/src/LibreLancer/Net/GameNetClient.cs
+@@ -39,6 +39,7 @@
+         public long ClusterCharacterId { get; set; }
+         public bool ClusterGuildAllianceManagementEnabled { get; set; }
+         public bool ClusterMmorpgChatEnabled { get; set; }
++        public bool ClusterPartyManagementEnabled { get; set; }
+         private (IPEndPoint Endpoint, string Ticket)? pendingTransferReconnect;
+         private volatile bool transferReconnecting;
+         public bool IsTransferReconnecting => transferReconnecting;
+--- a/src/LibreLancer/GameStates/LuaMenu.cs
++++ b/src/LibreLancer/GameStates/LuaMenu.cs
+@@ -575,6 +575,7 @@
+                     client.ClusterCharacterId = result.CharacterId ?? 0;
+                     client.ClusterGuildAllianceManagementEnabled = result.GuildAllianceManagementEnabled;
+                     client.ClusterMmorpgChatEnabled = result.MmorpgChatEnabled;
++                    client.ClusterPartyManagementEnabled = result.PartyManagementEnabled;
+                     client.ClusterInstanceId = result.InstanceId ?? "";
+                     client.ClusterSystemId = result.SystemId ?? "";
+                     client.ClusterEndpoint = result.GameEndpoint ?? "";
+--- a/src/LibreLancer/Interface/ChatSource.cs
++++ b/src/LibreLancer/Interface/ChatSource.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.Collections.Generic;
++using System.Globalization;
+ using System.Linq;
+ using LibreLancer.Graphics.Text;
+ using LibreLancer.Infocards;
+@@ -25,10 +26,113 @@
+         private readonly HashSet<ChatChannelKindV1> enabledChannels = new()
+         {
+             ChatChannelKindV1.World, ChatChannelKindV1.Region, ChatChannelKindV1.Guild,
+-            ChatChannelKindV1.Alliance, ChatChannelKindV1.Whisper
++            ChatChannelKindV1.Alliance, ChatChannelKindV1.Party, ChatChannelKindV1.Whisper
+         };
++        private readonly Dictionary<ChatChannelKindV1, Color4> channelColors = new();
+         private readonly object channelLock = new();
+ 
++        [WattleScriptHidden]
++        public event Action<string>? ChannelFiltersChanged;
++        [WattleScriptHidden]
++        public event Action<string>? ChannelColorsChanged;
++
++        [WattleScriptHidden]
++        public void ConfigureEnabledChannels(string? value)
++        {
++            var parsed = (value ?? string.Empty).Split(['|', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
++                .Select(name => Enum.TryParse<ChatChannelKindV1>(name, true, out var channel) && Enum.IsDefined(channel)
++                    ? (ChatChannelKindV1?)channel : null)
++                .Where(channel => channel.HasValue).Select(channel => channel!.Value).ToHashSet();
++            lock (channelLock)
++            {
++                enabledChannels.Clear();
++                if (parsed.Count == 0)
++                    parsed = [ChatChannelKindV1.World, ChatChannelKindV1.Region, ChatChannelKindV1.Guild,
++                        ChatChannelKindV1.Alliance, ChatChannelKindV1.Party, ChatChannelKindV1.Whisper];
++                foreach (var channel in parsed) enabledChannels.Add(channel);
++                Version++;
++            }
++        }
++
++        [WattleScriptHidden]
++        public string ExportEnabledChannels()
++        {
++            lock (channelLock)
++                return string.Join('|', enabledChannels.OrderBy(channel => (byte)channel));
++        }
++
++        [WattleScriptHidden]
++        public void ConfigureChannelColors(string? value)
++        {
++            var defaults = new Dictionary<ChatChannelKindV1, Color4>
++            {
++                [ChatChannelKindV1.World] = Color4.White,
++                [ChatChannelKindV1.Region] = Color4.CornflowerBlue,
++                [ChatChannelKindV1.Guild] = Color4.LightGreen,
++                [ChatChannelKindV1.Alliance] = Color4.Gold,
++                [ChatChannelKindV1.Party] = Color4.MediumPurple,
++                [ChatChannelKindV1.Whisper] = Color4.LightPink
++            };
++            foreach (var entry in (value ?? string.Empty).Split(['|', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
++            {
++                var separator = entry.IndexOf('=');
++                if (separator <= 0 || separator == entry.Length - 1 ||
++                    !Enum.TryParse<ChatChannelKindV1>(entry[..separator], true, out var channel) ||
++                    !Enum.IsDefined(channel) || !uint.TryParse(entry[(separator + 1)..], NumberStyles.HexNumber,
++                        CultureInfo.InvariantCulture, out var rgba)) continue;
++                defaults[channel] = new Color4((byte)(rgba >> 24), (byte)(rgba >> 16), (byte)(rgba >> 8), (byte)rgba);
++            }
++            lock (channelLock)
++            {
++                channelColors.Clear();
++                foreach (var (channel, color) in defaults) channelColors[channel] = color;
++            }
++        }
++
++        [WattleScriptHidden]
++        public Color4 GetChannelColor(ChatChannelKindV1 channel)
++        {
++            lock (channelLock) return channelColors.TryGetValue(channel, out var color) ? color : Color4.White;
++        }
++
++        [WattleScriptHidden]
++        public bool SetChannelColor(ChatChannelKindV1 channel, string rgbaHex)
++        {
++            if (!Enum.IsDefined(channel) || rgbaHex is not { Length: 8 } ||
++                !uint.TryParse(rgbaHex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgba))
++                return false;
++            string setting;
++            lock (channelLock)
++            {
++                channelColors[channel] = new Color4((byte)(rgba >> 24), (byte)(rgba >> 16),
++                    (byte)(rgba >> 8), (byte)rgba);
++                setting = string.Join('|', channelColors.OrderBy(pair => (byte)pair.Key).Select(pair =>
++                    pair.Key + "=" + ((byte)(pair.Value.R * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.G * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.B * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.A * 255)).ToString("X2", CultureInfo.InvariantCulture)));
++            }
++            ChannelColorsChanged?.Invoke(setting);
++            return true;
++        }
++
++        [WattleScriptHidden]
++        public string ExportChannelColors()
++        {
++            lock (channelLock)
++                return string.Join('|', channelColors.OrderBy(pair => (byte)pair.Key).Select(pair =>
++                    pair.Key + "=" + ((byte)(pair.Value.R * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.G * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.B * 255)).ToString("X2", CultureInfo.InvariantCulture) +
++                    ((byte)(pair.Value.A * 255)).ToString("X2", CultureInfo.InvariantCulture)));
++        }
++
++        public bool IsChannelEnabled(int channel)
++        {
++            if (channel < 0 || channel > byte.MaxValue || !Enum.IsDefined((ChatChannelKindV1)channel)) return false;
++            lock (channelLock) return enabledChannels.Contains((ChatChannelKindV1)channel);
++        }
++
+         private RichTextNode Convert(BinaryChatSegment msg, string fontName, Color4 defaultColor)
+         {
+             var size = msg.Size switch
+@@ -69,12 +173,17 @@
+         {
+             if (channel < 0 || channel > byte.MaxValue || !Enum.IsDefined((ChatChannelKindV1)channel)) return false;
+             var parsed = (ChatChannelKindV1)channel;
++            bool enabled;
++            string setting;
+             lock (channelLock)
+             {
+                 if (!enabledChannels.Add(parsed)) enabledChannels.Remove(parsed);
+                 Version++;
+-                return enabledChannels.Contains(parsed);
++                enabled = enabledChannels.Contains(parsed);
++                setting = string.Join('|', enabledChannels.OrderBy(item => (byte)item));
+             }
++            ChannelFiltersChanged?.Invoke(setting);
++            return enabled;
+         }
+ 
+         public DisplayMessage[] GetVisibleMessages()
+--- a/src/LibreLancer/GameConfig.cs
++++ b/src/LibreLancer/GameConfig.cs
+@@ -33,6 +33,10 @@
+         public string ClusterTargetSystem = "li01";
+         [Entry("cluster_region")]
+         public string ClusterRegion = "eu";
++        [Entry("chat_enabled_channels")]
++        public string ChatEnabledChannels = "World|Region|Guild|Alliance|Party|Whisper";
++        [Entry("chat_channel_colors")]
++        public string ChatChannelColors = "World=FFFFFFFF|Region=6495EDFF|Guild=90EE90FF|Alliance=FFD700FF|Party=9370DBFF|Whisper=FFB6C1FF";
+ 
+         internal HashSet<string> ExplicitSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
+ 
+@@ -189,6 +193,8 @@
+             writer.WriteLine($"cluster_gateway_url = {ClusterGatewayUrl}");
+             writer.WriteLine($"cluster_target_system = {ClusterTargetSystem}");
+             writer.WriteLine($"cluster_region = {ClusterRegion}");
++            writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
++            writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
+             writer.WriteLine();
+             Settings.Write(writer);
+         }
+--- a/src/LibreLancer.Tests/ChatSourceTests.cs
++++ b/src/LibreLancer.Tests/ChatSourceTests.cs
+@@ -0,0 +1,73 @@
++using LibreLancer.Interface;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public sealed class ChatSourceTests
++{
++    [Fact]
++    public void ChannelFilterSettingsRoundTripAndKeepPartyVisibleByDefault()
++    {
++        var source = new ChatSource();
++        Assert.Equal("World|Region|Guild|Alliance|Party|Whisper", source.ExportEnabledChannels());
++
++        source.ConfigureEnabledChannels("World,Party,unknown");
++        Assert.True(source.IsChannelEnabled(1));
++        Assert.False(source.IsChannelEnabled(2));
++        Assert.True(source.IsChannelEnabled(5));
++        Assert.False(source.IsChannelEnabled(6));
++    }
++
++    [Fact]
++    public void FilterToggleEmitsPersistableSettingAndInvalidSettingFallsBack()
++    {
++        var source = new ChatSource();
++        string? changed = null;
++        source.ChannelFiltersChanged += value => changed = value;
++
++        Assert.False(source.ToggleChannel(1));
++        Assert.Equal("Region|Guild|Alliance|Party|Whisper", changed);
++        Assert.True(source.ToggleChannel(1));
++        Assert.Equal("World|Region|Guild|Alliance|Party|Whisper", changed);
++
++        source.ConfigureEnabledChannels("not-a-channel");
++        Assert.Equal("World|Region|Guild|Alliance|Party|Whisper", source.ExportEnabledChannels());
++    }
++
++    [Fact]
++    public void ChannelColorsLoadFromAndExportToIniFriendlyRgbaValues()
++    {
++        var source = new ChatSource();
++        source.ConfigureChannelColors("World=FF0000FF|Party=00FF0080|invalid=not-hex");
++
++        var world = source.GetChannelColor(LancerNexus.Protocol.ChatChannelKindV1.World);
++        Assert.Equal(1f, world.R);
++        Assert.Equal(0f, world.G);
++        Assert.Equal(0f, world.B);
++        Assert.Equal(1f, world.A);
++        var party = source.GetChannelColor(LancerNexus.Protocol.ChatChannelKindV1.Party);
++        Assert.Equal(0f, party.R);
++        Assert.Equal(1f, party.G);
++        Assert.Equal(0f, party.B);
++        Assert.Equal(128 / 255f, party.A);
++        Assert.Contains("World=FF0000FF", source.ExportChannelColors());
++        Assert.Contains("Party=00FF0080", source.ExportChannelColors());
++    }
++
++    [Fact]
++    public void ChannelColorChangeRaisesPersistableSettingAndRejectsMalformedValues()
++    {
++        var source = new ChatSource();
++        string? changed = null;
++        source.ChannelColorsChanged += value => changed = value;
++
++        Assert.False(source.SetChannelColor(LancerNexus.Protocol.ChatChannelKindV1.Guild, "#FF0000"));
++        Assert.True(source.SetChannelColor(LancerNexus.Protocol.ChatChannelKindV1.Guild, "12345678"));
++        Assert.Contains("Guild=12345678", changed);
++        var color = source.GetChannelColor(LancerNexus.Protocol.ChatChannelKindV1.Guild);
++        Assert.Equal(0x12 / 255f, color.R);
++        Assert.Equal(0x34 / 255f, color.G);
++        Assert.Equal(0x56 / 255f, color.B);
++        Assert.Equal(0x78 / 255f, color.A);
++    }
++}
+--- a/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs
++++ b/src/LibreLancer.Tests/GameConfigChatPreferencesTests.cs
+@@ -0,0 +1,31 @@
++using System;
++using System.IO;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public sealed class GameConfigChatPreferencesTests
++{
++    [Fact]
++    public void ChatFiltersAndColorsPersistInLibrelancerIni()
++    {
++        var directory = Path.Combine(Path.GetTempPath(), "librelancer-chat-config-" + Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(directory);
++        try
++        {
++            var path = Path.Combine(directory, "librelancer.ini");
++            var config = GameConfig.Create(loadFile: false, filePath: () => path);
++            config.ChatEnabledChannels = "World|Party";
++            config.ChatChannelColors = "World=102030FF|Party=AABBCCDD";
++            config.Save();
++
++            var reloaded = GameConfig.Create(filePath: () => path);
++            Assert.Equal("World|Party", reloaded.ChatEnabledChannels);
++            Assert.Equal("World=102030FF|Party=AABBCCDD", reloaded.ChatChannelColors);
++        }
++        finally
++        {
++            Directory.Delete(directory, recursive: true);
++        }
++    }
++}
+--- a/uixml/chathistory.lua
++++ b/uixml/chathistory.lua
+@@ -14,5 +14,11 @@
+ 		this.Elements.filter_alliance.OnClick(() => this.Elements.filter_alliance.Selected = this.Elements.history.Chat.ToggleChannel(4));
+ 		this.Elements.filter_party.OnClick(() => this.Elements.filter_party.Selected = this.Elements.history.Chat.ToggleChannel(5));
+ 		this.Elements.filter_whisper.OnClick(() => this.Elements.filter_whisper.Selected = this.Elements.history.Chat.ToggleChannel(6));
++		this.Elements.filter_world.Selected = this.Elements.history.Chat.IsChannelEnabled(1);
++		this.Elements.filter_region.Selected = this.Elements.history.Chat.IsChannelEnabled(2);
++		this.Elements.filter_guild.Selected = this.Elements.history.Chat.IsChannelEnabled(3);
++		this.Elements.filter_alliance.Selected = this.Elements.history.Chat.IsChannelEnabled(4);
++		this.Elements.filter_party.Selected = this.Elements.history.Chat.IsChannelEnabled(5);
++		this.Elements.filter_whisper.Selected = this.Elements.history.Chat.IsChannelEnabled(6);
+     }
+ }
+--- a/uixml/chathistory.xml
++++ b/uixml/chathistory.xml
+@@ -11,7 +11,7 @@
+ 		<Button id="filter_region" X="312" Y="32" Width="48" Height="19" Style="wirebutton" Text="Region" TextSize="8" Selected="true"/>
+ 		<Button id="filter_guild" X="362" Y="32" Width="42" Height="19" Style="wirebutton" Text="Guild" TextSize="8" Selected="true"/>
+ 		<Button id="filter_alliance" X="406" Y="32" Width="55" Height="19" Style="wirebutton" Text="Alliance" TextSize="8" Selected="true"/>
+-		<Button id="filter_party" X="463" Y="32" Width="40" Height="19" Style="wirebutton" Text="Party" TextSize="8"/>
++		<Button id="filter_party" X="463" Y="32" Width="40" Height="19" Style="wirebutton" Text="Party" TextSize="8" Selected="true"/>
+ 		<Button id="filter_whisper" X="505" Y="32" Width="60" Height="19" Style="wirebutton" Text="Whisper" TextSize="8" Selected="true"/>
+ 		<ChatHistory id="history" X="264" Y="54" Width="310" Height="187">
+ 		</ChatHistory>

@@ -1,0 +1,226 @@
+diff --git a/src/LibreLancer/Client/CGameSession.cs b/src/LibreLancer/Client/CGameSession.cs
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -51,6 +51,8 @@
+     private readonly object socialStateLock = new();
+     private readonly CancellationTokenSource chatCancellation = new();
+     private readonly ConcurrentDictionary<ChatChannelKindV1, ChatChannelCursorV1> chatCursors = new();
++    private readonly Func<Uri, NexusGatewayLogin> chatGatewayFactory;
++    private readonly Func<GameNetClient, CancellationToken, Task> refreshClusterSession;
+     private Task? chatReadTask;
+     private int chatReadStarted;
+     private int chatSendRunning;
+@@ -62,6 +64,8 @@
+     private string? departingPlayerStr;
+ 
+     private int enterCount;
++
++    internal Task? GatewayChatTask => chatReadTask;
+ 
+     public Action<IPacket>? ExtraPackets;
+     public FreelancerGame Game;
+@@ -205,9 +209,19 @@
+     public uint WorldTick = 0;
+ 
+     public CGameSession(FreelancerGame g, IPacketConnection connection)
++        : this(g, connection, static uri => new NexusGatewayLogin(uri),
++            static (client, cancellationToken) => client.RefreshClusterSessionAsync(cancellationToken))
++    {
++    }
++
++    internal CGameSession(FreelancerGame g, IPacketConnection connection,
++        Func<Uri, NexusGatewayLogin> chatGatewayFactory,
++        Func<GameNetClient, CancellationToken, Task> refreshClusterSession)
+     {
+         Game = g;
+         this.connection = connection;
++        this.chatGatewayFactory = chatGatewayFactory;
++        this.refreshClusterSession = refreshClusterSession;
+         Chats.ConfigureEnabledChannels(g.Config.ChatEnabledChannels);
+         Chats.ConfigureChannelColors(g.Config.ChatChannelColors);
+         Chats.ChannelFiltersChanged += value =>
+@@ -506,7 +520,7 @@
+ 
+     private async Task GatewayChatReadLoopAsync(GameNetClient client, CancellationToken cancellationToken)
+     {
+-        using var gateway = new NexusGatewayLogin(new Uri(client.ClusterGatewayUrl, UriKind.Absolute));
++        using var gateway = chatGatewayFactory(new Uri(client.ClusterGatewayUrl, UriKind.Absolute));
+         var retryDelay = TimeSpan.FromSeconds(1);
+         var refreshMembershipAt = DateTime.MinValue;
+         while (!cancellationToken.IsCancellationRequested && client.IsRunning)
+@@ -520,7 +534,7 @@
+             {
+                 if (DateTime.UtcNow >= refreshMembershipAt)
+                 {
+-                    await client.RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false);
++                    await refreshClusterSession(client, cancellationToken).ConfigureAwait(false);
+                     if (client.ClusterGuildAllianceManagementEnabled || client.ClusterPartyManagementEnabled)
+                     {
+                         try
+@@ -566,7 +580,7 @@
+                 }
+                 else if (result.ReasonCode == "session_rejected")
+                 {
+-                    await client.RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false);
++                    await refreshClusterSession(client, cancellationToken).ConfigureAwait(false);
+                     retryDelay = TimeSpan.FromSeconds(2);
+                 }
+                 else
+@@ -581,7 +595,7 @@
+             }
+             catch (UnauthorizedAccessException)
+             {
+-                try { await client.RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false); }
++                try { await refreshClusterSession(client, cancellationToken).ConfigureAwait(false); }
+                 catch (Exception error)
+                 {
+                     FLLog.Warning("Chat", $"Gateway chat session refresh failed: {error.Message}");
+diff --git a/src/LibreLancer.Tests/TransferReconnectTests.cs b/src/LibreLancer.Tests/TransferReconnectTests.cs
+--- a/src/LibreLancer.Tests/TransferReconnectTests.cs
++++ b/src/LibreLancer.Tests/TransferReconnectTests.cs
+@@ -1,12 +1,19 @@
+ using System;
++using System.Collections.Concurrent;
+ using System.Diagnostics;
+ using System.Net;
++using System.Net.Http;
++using System.Net.Http.Json;
++using System.Linq;
+ using System.Reflection;
+ using System.Runtime.CompilerServices;
++using System.Text.Json;
++using System.Threading;
+ using System.Threading.Tasks;
+ using LibreLancer.Client;
+ using LibreLancer.Net;
+ using LibreLancer.Net.Protocol;
++using LancerNexus.Protocol;
+ using LiteNetLib;
+ using Xunit;
+ 
+@@ -71,6 +78,75 @@
+         }
+     }
+ 
++    [Fact]
++    public async Task ChatPollerResumesSavedCursorsAfterTransferReconnect()
++    {
++        var sourceListener = new EventBasedNetListener();
++        var targetListener = new EventBasedNetListener();
++        var source = new NetManager(sourceListener);
++        var target = new NetManager(targetListener);
++        using var gatewayHandler = new ChatReadHandler();
++        var connection = new GameNetClient(new ImmediateUiThread())
++        {
++            ClusterGatewayUrl = "https://gateway.example.test",
++            ClusterAccessToken = "test-access",
++            ClusterSessionId = Guid.NewGuid(),
++            ClusterAccountId = Guid.NewGuid(),
++            ClusterCharacterId = 19001,
++            ClusterMmorpgChatEnabled = true
++        };
++        var session = new CGameSession(CreateHeadlessGame(), connection,
++            uri => new NexusGatewayLogin(uri, AppContext.BaseDirectory, gatewayHandler),
++            static (_, _) => Task.CompletedTask);
++        var targetRequested = false;
++        sourceListener.ConnectionRequestEvent += request => request.Accept();
++        sourceListener.PeerConnectedEvent += SendLogin;
++        targetListener.ConnectionRequestEvent += request =>
++        {
++            targetRequested = true;
++            request.Accept();
++        };
++        targetListener.PeerConnectedEvent += SendLogin;
++        Assert.True(source.Start(0));
++        Assert.True(target.Start(0));
++        connection.Start();
++        try
++        {
++            connection.Connect(new IPEndPoint(IPAddress.Loopback, source.LocalPort));
++            await PumpUntil(() => connection.Connected, source, target);
++            await Task.Delay(100);
++            session.StartGatewayChat();
++
++            var firstRead = await gatewayHandler.FirstRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
++            Assert.All(firstRead.Channels, cursor => Assert.Equal("0-0", cursor.Cursor));
++
++            connection.ReconnectWithTransferTicket($"127.0.0.1:{target.LocalPort}", "test-transfer-ticket");
++            await PumpUntil(() => targetRequested && connection.Connected && !connection.IsTransferReconnecting,
++                source, target);
++            var resumedRead = await gatewayHandler.SecondRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
++
++            Assert.Equal("100-0", Assert.Single(resumedRead.Channels,
++                cursor => cursor.Channel == ChatChannelKindV1.World).Cursor);
++            Assert.Equal("100-0", Assert.Single(resumedRead.Channels,
++                cursor => cursor.Channel == ChatChannelKindV1.Whisper).Cursor);
++            var resumedRegion = Assert.Single(resumedRead.Channels,
++                cursor => cursor.Channel == ChatChannelKindV1.Region);
++            Assert.Equal("100-0", resumedRegion.Cursor);
++            Assert.Equal("li01", resumedRegion.ScopeId);
++        }
++        finally
++        {
++            session.OnExit();
++            if (session.GatewayChatTask is { } chatTask)
++            {
++                try { await chatTask.WaitAsync(TimeSpan.FromSeconds(5)); }
++                catch (OperationCanceledException) { }
++            }
++            source.Stop();
++            target.Stop();
++        }
++    }
++
+     private static void SendLogin(NetPeer peer)
+     {
+         var packet = new PacketWriter();
+@@ -86,6 +162,41 @@
+         return game;
+     }
+ 
++    private sealed class ChatReadHandler : HttpMessageHandler
++    {
++        private readonly ConcurrentQueue<ChatReadRequestV1> requests = new();
++        public TaskCompletionSource<ChatReadRequestV1> FirstRead { get; } =
++            new(TaskCreationOptions.RunContinuationsAsynchronously);
++        public TaskCompletionSource<ChatReadRequestV1> SecondRead { get; } =
++            new(TaskCreationOptions.RunContinuationsAsynchronously);
++
++        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
++            CancellationToken cancellationToken)
++        {
++            Assert.Equal("/api/v1/chat/read", request.RequestUri!.AbsolutePath);
++            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
++            var read = JsonSerializer.Deserialize<ChatReadRequestV1>(body,
++                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
++            requests.Enqueue(read);
++            var count = requests.Count;
++            if (count == 1) FirstRead.TrySetResult(read);
++            if (count == 2) SecondRead.TrySetResult(read);
++            var response = new ChatReadResultV1
++            {
++                CorrelationId = read.CorrelationId,
++                Accepted = true,
++                ReasonCode = "read",
++                Cursors = read.Channels.Select(cursor => new ChatChannelCursorV1
++                {
++                    Channel = cursor.Channel,
++                    Cursor = "100-0",
++                    ScopeId = cursor.Channel == ChatChannelKindV1.Region ? "li01" : null
++                }).ToArray()
++            };
++            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(response) };
++        }
++    }
++
+     private static async Task PumpUntil(Func<bool> complete, params NetManager[] servers)
+     {
+         var elapsed = Stopwatch.StartNew();
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -628,3 +628,4 @@
+ protocol 2643-protocol-documentation-sync.patch
+ client 2644-honor-chat-rate-limit-retry-after.patch
+ client 2645-fix-transfer-reconnect-test-fixture.patch
++client 2646-test-chat-cursor-transfer-reconnect.patch

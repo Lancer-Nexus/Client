@@ -1,0 +1,164 @@
+diff --git a/src/LibreLancer.Tests/VMeshTangentBuilderTests.cs b/src/LibreLancer.Tests/VMeshTangentBuilderTests.cs
+--- a/src/LibreLancer.Tests/VMeshTangentBuilderTests.cs
++++ b/src/LibreLancer.Tests/VMeshTangentBuilderTests.cs
+@@ -10,7 +10,7 @@
+ {
+     static void Vector(BinaryWriter writer,Vector3 v){writer.Write(v.X);writer.Write(v.Y);writer.Write(v.Z);}
+     static void Uv(BinaryWriter writer,Vector2 v){writer.Write(v.X);writer.Write(v.Y);}
+-    public static VMeshData Mesh(bool twoUv=false,bool diffuse=false,bool mirrored=false,int meshBase=0,int referenceBase=0,bool degenerate=false)
++    public static VMeshData Mesh(bool twoUv=false,bool diffuse=false,bool mirrored=false,int meshBase=0,int referenceBase=0,bool degenerate=false,bool degenerateGeometry=false)
+     {
+         using var stream=new MemoryStream();using var writer=new BinaryWriter(stream);
+         var format=D3DFVF.XYZ|D3DFVF.NORMAL|(twoUv?D3DFVF.TEX2:D3DFVF.TEX1)|(diffuse?D3DFVF.DIFFUSE:0);
+@@ -20,7 +20,7 @@
+         foreach(var index in mirrored?new ushort[]{0,1,2,0,2,3}:new ushort[]{0,1,2})writer.Write(index);
+         for(var i=0;i<padding+(mirrored?4:3);i++){
+             var j=i-padding;
+-            var position=j switch{0=>Vector3.Zero,1=>Vector3.UnitX,2=>Vector3.UnitY,3=>-Vector3.UnitX,_=>new Vector3(99,99,99)};
++            var position=j switch{0=>Vector3.Zero,1=>Vector3.UnitX,2=>degenerateGeometry?2*Vector3.UnitX:Vector3.UnitY,3=>-Vector3.UnitX,_=>new Vector3(99,99,99)};
+             Vector(writer,position);Vector(writer,Vector3.UnitZ);if(diffuse)writer.Write(0xaabbccddu);
+             var uv=j switch{1=>Vector2.UnitX,2=>Vector2.UnitY,3=>Vector2.UnitX,_=>Vector2.Zero};if(degenerate)uv=Vector2.Zero;
+             Uv(writer,uv);if(twoUv)Uv(writer,new Vector2(-uv.X,uv.Y));
+@@ -50,6 +50,32 @@
+         Assert.Equal(Enumerable.Range(0,6).Select(x=>(ushort)x).ToArray(),result.Indices);
+     }
+     [Fact]
++    public void ExpandedCornersKeepHardNormalEdgesIndependent()
++    {
++        using var stream=new MemoryStream();using var writer=new BinaryWriter(stream);
++        var format=D3DFVF.XYZ|D3DFVF.NORMAL|D3DFVF.TEX1;
++        writer.Write(1u);writer.Write(4u);writer.Write((ushort)1);writer.Write((ushort)6);writer.Write((ushort)format);writer.Write((ushort)6);
++        writer.Write(123u);writer.Write((ushort)0);writer.Write((ushort)5);writer.Write((ushort)6);writer.Write((ushort)0xcc);
++        foreach(var index in new ushort[]{0,1,2,3,4,5})writer.Write(index);
++        var positions=new[]{Vector3.Zero,Vector3.UnitX,Vector3.UnitY,Vector3.Zero,Vector3.UnitY,Vector3.UnitZ};
++        var normals=new[]{Vector3.UnitZ,Vector3.UnitZ,Vector3.UnitZ,Vector3.UnitX,Vector3.UnitX,Vector3.UnitX};
++        for(var i=0;i<positions.Length;i++){
++            Vector(writer,positions[i]);Vector(writer,normals[i]);Uv(writer,(i%3) switch{0=>Vector2.Zero,1=>Vector2.UnitX,_=>Vector2.UnitY});
++        }
++        writer.Flush();
++
++        var result=VMeshTangentBuilder.Build(new VMeshData(new ArraySegment<byte>(stream.ToArray()),"hard-edge"),0);
++        Assert.Equal(6,result.VertexCount);
++        for(var i=0;i<3;i++){
++            var normal=MemoryMarshal.Read<Vector3>(result.VertexBuffer.AsSpan(i*result.VertexFormat.Stride+12));
++            Assert.Equal(Vector3.UnitZ,normal);Assert.True(result.GetTangent(i).X>.99f);
++        }
++        for(var i=3;i<6;i++){
++            var normal=MemoryMarshal.Read<Vector3>(result.VertexBuffer.AsSpan(i*result.VertexFormat.Stride+12));
++            Assert.Equal(Vector3.UnitX,normal);Assert.True(result.GetTangent(i).Y>.99f);
++        }
++    }
++    [Fact]
+     public void SelectedSecondUvChangesTangentAndHandedness()
+     {
+         var mesh=Mesh(twoUv:true);var first=VMeshTangentBuilder.Build(mesh,0);var second=VMeshTangentBuilder.Build(mesh,0,uvChannel:1);
+@@ -71,6 +97,35 @@
+         }
+     }
+     [Fact]
++    public void DegenerateTriangleStillProducesFiniteOrthogonalUnitTangent()
++    {
++        var result=VMeshTangentBuilder.Build(Mesh(degenerateGeometry:true),0);
++        foreach(var i in Enumerable.Range(0,3)){
++            var t=result.GetTangent(i);var direction=new Vector3(t.X,t.Y,t.Z);
++            Assert.True(float.IsFinite(t.X)&&float.IsFinite(t.Y)&&float.IsFinite(t.Z)&&float.IsFinite(t.W));
++            Assert.True(MathF.Abs(direction.Length()-1)<1e-5f);Assert.True(MathF.Abs(Vector3.Dot(direction,Vector3.UnitZ))<1e-5f);
++        }
++    }
++    [Fact]
++    public void MaximumUshortCornerCountKeepsGeneratedIndicesInRange()
++    {
++        const int corners=ushort.MaxValue;
++        using var stream=new MemoryStream();using var writer=new BinaryWriter(stream);
++        var format=D3DFVF.XYZ|D3DFVF.NORMAL|D3DFVF.TEX1;
++        writer.Write(1u);writer.Write(4u);writer.Write((ushort)1);writer.Write((ushort)corners);writer.Write((ushort)format);writer.Write((ushort)3);
++        writer.Write(123u);writer.Write((ushort)0);writer.Write((ushort)2);writer.Write((ushort)corners);writer.Write((ushort)0xcc);
++        for(var i=0;i<corners;i++)writer.Write((ushort)(i%3));
++        Vector(writer,Vector3.Zero);Vector(writer,Vector3.UnitZ);Uv(writer,Vector2.Zero);
++        Vector(writer,Vector3.UnitX);Vector(writer,Vector3.UnitZ);Uv(writer,Vector2.UnitX);
++        Vector(writer,Vector3.UnitY);Vector(writer,Vector3.UnitZ);Uv(writer,Vector2.UnitY);
++        writer.Flush();
++
++        var result=VMeshTangentBuilder.Build(new VMeshData(new ArraySegment<byte>(stream.ToArray()),"max-corners"),0);
++        Assert.Equal(corners,result.VertexCount);
++        Assert.Equal(corners-1,result.Indices.Max());
++        Assert.Equal(corners,result.Indices.Distinct().Count());
++    }
++    [Fact]
+     public void InvalidIndicesTruncationAndNonFiniteInputsAreRejected()
+     {
+         var bad=Mesh();bad.Indices[0]=99;Assert.Throws<InvalidDataException>(()=>VMeshTangentBuilder.Build(bad,0));
+diff --git a/src/LibreLancer.Tests/DfmTangentBuilderTests.cs b/src/LibreLancer.Tests/DfmTangentBuilderTests.cs
+--- a/src/LibreLancer.Tests/DfmTangentBuilderTests.cs
++++ b/src/LibreLancer.Tests/DfmTangentBuilderTests.cs
+@@ -128,6 +128,23 @@
+     }
+ 
+     [Fact]
++    public void DegenerateTriangleProducesFiniteOrthogonalFallbackBasis()
++    {
++        var source = Triangle();
++        source[2].Position = 2 * Vector3.UnitX;
++
++        var result = DfmTangentBuilder.Build(source, Group([0, 1, 2]), 0);
++
++        foreach (var vertex in result)
++        {
++            var tangent = new Vector3(vertex.Tangent.X, vertex.Tangent.Y, vertex.Tangent.Z);
++            Assert.True(float.IsFinite(tangent.X) && float.IsFinite(tangent.Y) && float.IsFinite(tangent.Z));
++            Assert.True(MathF.Abs(tangent.Length() - 1) < 1e-5f);
++            Assert.True(MathF.Abs(Vector3.Dot(tangent, vertex.Vertex.Normal)) < 1e-5f);
++        }
++    }
++
++    [Fact]
+     public void DegenerateUvFallbackStaysOrthogonalForAlmostAxisAlignedNormals()
+     {
+         var source = Triangle(new[] { Vector2.Zero, Vector2.Zero, Vector2.Zero });
+diff --git a/docs/graphics-implementation-plan.md b/docs/graphics-implementation-plan.md
+--- a/docs/graphics-implementation-plan.md
++++ b/docs/graphics-implementation-plan.md
+@@ -345,11 +345,13 @@
+ - [ ] Den UV1-Pfad mit nichtidentischer `MaterialAnim` in echten VMesh-/DFM-
+   GPU-Draws visuell abnehmen; die Shader berücksichtigen die signierte
+   Animationsskalierung des Tangentenrahmens jetzt in FVF und Skinning.
+-- [ ] Tangenten mit konsistenter Händigkeit aus Position, Normale, Index und
+-  gewählten UVs erzeugen. Gespiegelte UVs, Naht-/Hartkantensplits und
+-  degenerierte Dreiecke abdecken. Zusätzliche Vertices dürfen 16-Bit-Indizes
+-  nicht überlaufen; Meshes bei Bedarf aufteilen. Bereits vorhandene gültige
+-  Tangenten weiterverwenden.
++- [x] Tangenten mit konsistenter Händigkeit aus Position, Normale, Index und
++  gewählten UVs erzeugen. Gespiegelte UVs und Naht-/Hartkantensplits werden in
++  den VMesh-/DFM-Buildern pro Ecke verarbeitet; geometrisch degenerierte
++  Dreiecke und UVs liefern endliche, orthogonale Fallback-Tangenten. MikkTSpace-
++  Händigkeit und Fallbacks sind durch fokussierte Regressionen abgedeckt. VMesh
++  referenziert höchstens 65.535 Ecken pro Mesh; der Grenztest weist Indizes bis
++  65.534 ohne Überlauf nach. Meshes mit TEX3/TEX4 behalten ihre Tangenten.
+ - [x] DFM-Tangenten je FaceGroup/UV erzeugen und im Basic-Skinned-Pfad anbinden;
+   List/Strip-Winding, per-Corner-Seams und Originalgeometrie erhalten.
+ - [x] DFM-Vertexlayout und Skinned-TBN-Math: 9/9 isolierte GPU-Readbacks.
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -779,3 +779,4 @@
+ client 2945-align-smaa-pass-uv-orientation.patch
+ client 2946-record-smaa-orientation-parity.patch
+ client 2947-record-current-smaa-context-rerun.patch
++client 2948-close-vmesh-tangent-index-boundary.patch
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 772 Client entries, five Protocol patches and two
++The active series contains 773 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -923,3 +923,5 @@
+ | 2946 | Record SMAA orientation correction and cross-backend smoke results |
+ 
+ | 2947 | Record fresh matched-LDR SMAA context runs on Mesa and NVIDIA |
++
++| 2948 | Close tangent handedness and 16-bit index boundary coverage |

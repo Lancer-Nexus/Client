@@ -1,0 +1,448 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBufferHost.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBufferHost.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBufferHost.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBufferHost.cs
+@@ -1,6 +1,8 @@
+ using System;
+ using System.Collections.Generic;
++using System.Linq;
+ using System.Runtime.InteropServices;
++using LibreLancer.Graphics;
+ using LibreLancer.Platforms;
+ 
+ namespace LibreLancer.Graphics.Backends.SDL3Gpu;
+@@ -10,12 +12,131 @@
+ {
+     private readonly SDL3GpuWorkQueue workQueue;
+     private readonly List<IntPtr> stagingBuffers = new();
++    private readonly Dictionary<int, SDL3GpuStorageBinding> storageBindings = new();
+     private SDL3GpuUploadBatch? uploads;
++    private SDL3GpuFrame? activeFrame;
+     private IntPtr device;
+ 
+     public IntPtr Device => device != IntPtr.Zero
+         ? device
+         : throw new ObjectDisposedException(nameof(SDL3GpuBufferHost));
++
++    public IStorageBuffer CreateStorageBuffer(int size, int stride) =>
++        new SDL3GpuStorageBuffer(this, size, stride);
++
++    internal void SetStorageBinding(int binding, SDL3GpuStorageBuffer buffer, IntPtr handle)
++    {
++        EnsureDevice();
++        if (binding < 0)
++            throw new ArgumentOutOfRangeException(nameof(binding));
++        ArgumentNullException.ThrowIfNull(buffer);
++        if (handle == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU storage-buffer binding handle is null.", nameof(handle));
++        storageBindings[binding] = new SDL3GpuStorageBinding(buffer, handle);
++    }
++
++    internal void RemoveStorageBuffer(SDL3GpuStorageBuffer buffer)
++    {
++        foreach (var binding in storageBindings.Where(x => ReferenceEquals(x.Value.Buffer, buffer))
++                     .Select(x => x.Key).ToArray())
++            storageBindings.Remove(binding);
++    }
++
++    internal SDL3GpuFrame? ActiveFrame => activeFrame;
++
++    internal void SetActiveFrame(SDL3GpuFrame? frame)
++    {
++        EnsureDevice();
++        if (frame != null && frame.Device != device)
++            throw new ArgumentException("SDL_GPU storage-buffer frame belongs to another device.", nameof(frame));
++        activeFrame = frame;
++    }
++
++    internal IntPtr CreateTransientStorageBuffer(ReadOnlySpan<byte> data)
++    {
++        EnsureDevice();
++        var frame = activeFrame ?? throw new InvalidOperationException("SDL_GPU storage-buffer ranges require an active frame.");
++        if (data.IsEmpty)
++            throw new ArgumentException("SDL_GPU storage-buffer range cannot be empty.", nameof(data));
++        var transient = CreateBuffer(checked((uint)data.Length),
++            SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
++        try
++        {
++            UploadBuffer(transient, 0, data);
++            // The frame owner flushes this staging copy before submitting or
++            // cancelling the frame, so the draw and the upload stay ordered.
++            try
++            {
++                frame.RetireAfterSubmit(transient.Dispose);
++            }
++            catch
++            {
++                transient.Dispose();
++                throw;
++            }
++            return transient.Handle;
++        }
++        catch
++        {
++            transient.Dispose();
++            throw;
++        }
++    }
++
++    public void BindStorageResources(SDL3GpuShader shader, SDL3GpuRenderPass pass,
++        SDL3GpuTextureSlots? textureSlots)
++    {
++        ArgumentNullException.ThrowIfNull(shader);
++        ArgumentNullException.ThrowIfNull(pass);
++        BindStorageBuffers(shader, pass, shader.VertexStage, vertex: true);
++        BindStorageBuffers(shader, pass, shader.FragmentStage, vertex: false);
++        BindStorageTextures(shader, pass, shader.VertexStage, textureSlots, vertex: true);
++        BindStorageTextures(shader, pass, shader.FragmentStage, textureSlots, vertex: false);
++    }
++
++    private void BindStorageBuffers(SDL3GpuShader shader, SDL3GpuRenderPass pass,
++        SDL3GpuCompiledStage stage, bool vertex)
++    {
++        var remaps = stage.BindingRemaps
++            .Where(x => x.Kind == SDL3GpuResourceKind.StorageBuffer && x.DescriptorSet == (vertex ? 0u : 2u))
++            .ToArray();
++        var resources = new SDL3GpuStorageResource[remaps.Length];
++        for (var i = 0; i < remaps.Length; i++)
++        {
++            var bound = storageBindings.TryGetValue(checked((int)remaps[i].OriginalBinding), out var resource)
++                ? resource
++                : throw new InvalidOperationException($"SDL_GPU storage binding {remaps[i].OriginalBinding} has no buffer.");
++            _ = bound.Buffer.Buffer.Handle; // Fail if the engine disposed a still-bound resource.
++            resources[i] = new SDL3GpuStorageResource(remaps[i].OriginalBinding, bound.Handle);
++        }
++        if (vertex)
++            shader.BindVertexStorageBuffers(pass, resources);
++        else
++            shader.BindFragmentStorageBuffers(pass, resources);
++    }
++
++    private static void BindStorageTextures(SDL3GpuShader shader, SDL3GpuRenderPass pass,
++        SDL3GpuCompiledStage stage, SDL3GpuTextureSlots? textureSlots, bool vertex)
++    {
++        if (stage.StorageTextures == 0)
++            return;
++        var images = stage.BindingRemaps
++            .Where(x => x.Kind == SDL3GpuResourceKind.SeparateImage &&
++                        x.DescriptorSet == (vertex ? 0u : 2u))
++            .OrderBy(x => x.ResourceSlot)
++            .ToArray();
++        if ((uint)images.Length != stage.StorageTextures)
++            throw new NotSupportedException("SDL_GPU graphics storage-image writes are unsupported; only unpaired read-only images can be bound.");
++        var slots = textureSlots
++                    ?? throw new InvalidOperationException("SDL_GPU storage images have no engine texture-slot resolver.");
++        var resources = new SDL3GpuStorageResource[images.Length];
++        for (var i = 0; i < images.Length; i++)
++            resources[i] = slots.ResolveStorageTexture(images[i].OriginalBinding);
++        if (vertex)
++            shader.BindVertexStorageTextures(pass, resources);
++        else
++            shader.BindFragmentStorageTextures(pass, resources);
++    }
+ 
+     /// <summary>Raised by the render-pass owner to encode the requested draw in its active pass.</summary>
+     public Action<SDL3GpuVertexBuffer, PrimitiveTypes, int, int, int>? IndexedDraw { get; set; }
+@@ -296,6 +417,8 @@
+     {
+         if (device == IntPtr.Zero)
+             return;
++        activeFrame = null;
++        storageBindings.Clear();
+         Exception? error = null;
+         try { SubmitUploads(); }
+         catch (Exception ex) { error = ex; }
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuStorageBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuStorageBuffer.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuStorageBuffer.cs
+@@ -0,0 +1,154 @@
++using System;
++using System.Collections.Generic;
++using LibreLancer;
++using LibreLancer.Graphics.Backends;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++internal readonly record struct SDL3GpuStorageBinding(SDL3GpuStorageBuffer Buffer, IntPtr Handle);
++
++/// <summary>Implements range-aware SDL_GPU storage bindings and staged streaming uploads.</summary>
++internal sealed class SDL3GpuStorageBuffer : IStorageBuffer
++{
++    private readonly SDL3GpuBufferHost host;
++    private readonly int size;
++    private readonly int stride;
++    private readonly NativeBuffer data;
++    private readonly Dictionary<(int Start, int Count, ulong Revision), IntPtr> rangeViews = new();
++    private SDL3GpuFrame? cachedFrame;
++    private ulong dataRevision;
++    private bool streaming;
++    private bool disposed;
++    private SDL3GpuBuffer? buffer;
++
++    public SDL3GpuBuffer Buffer => buffer ?? throw new ObjectDisposedException(nameof(SDL3GpuStorageBuffer));
++
++    public SDL3GpuStorageBuffer(SDL3GpuBufferHost host, int size, int stride)
++    {
++        ArgumentNullException.ThrowIfNull(host);
++        if (size <= 0)
++            throw new ArgumentOutOfRangeException(nameof(size));
++        if (stride <= 0 || stride % 16 != 0)
++            throw new ArgumentOutOfRangeException(nameof(stride), "SDL_GPU storage-buffer strides must be positive multiples of 16 bytes.");
++        this.host = host;
++        this.size = size;
++        this.stride = stride;
++        data = UnsafeHelpers.Allocate(checked(size * stride));
++        unsafe { new Span<byte>((void*)data.Handle, checked(size * stride)).Clear(); }
++        try
++        {
++            buffer = host.CreateBuffer(checked((uint)(size * stride)),
++                SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
++        }
++        catch
++        {
++            data.Dispose();
++            throw;
++        }
++    }
++
++    public int GetAlignedIndex(int input)
++    {
++        if (input < 0 || input >= size)
++            throw new ArgumentOutOfRangeException(nameof(input));
++        var byteOffset = checked(input * stride);
++        var alignedOffset = checked((byteOffset + 3) & ~3);
++        return alignedOffset / stride;
++    }
++
++    public void BindTo(int binding, int start = 0, int count = 0)
++    {
++        ObjectDisposedException.ThrowIf(buffer == null, this);
++        if (start < 0 || count < 0 || start > size)
++            throw new ArgumentOutOfRangeException(nameof(start));
++        var rangeCount = count <= 0 ? size : count;
++        if (rangeCount > size - start)
++            throw new IndexOutOfRangeException();
++        if (rangeCount == 0)
++            throw new ArgumentOutOfRangeException(nameof(count), "SDL_GPU storage-buffer ranges cannot be empty.");
++        var handle = Buffer.Handle;
++        if (start != 0 || rangeCount != size)
++        {
++            var frame = host.ActiveFrame
++                        ?? throw new InvalidOperationException("SDL_GPU storage-buffer ranges require an active frame.");
++            if (!ReferenceEquals(frame, cachedFrame))
++            {
++                rangeViews.Clear();
++                cachedFrame = frame;
++            }
++            var key = (start, rangeCount, dataRevision);
++            if (!rangeViews.TryGetValue(key, out handle))
++            {
++                unsafe
++                {
++                    var bytes = new ReadOnlySpan<byte>((byte*)data.Handle + checked(start * stride),
++                        checked(rangeCount * stride));
++                    handle = host.CreateTransientStorageBuffer(bytes);
++                }
++                rangeViews.Add(key, handle);
++            }
++        }
++        host.SetStorageBinding(binding, this, handle);
++    }
++
++    public unsafe ref T Data<T>(int i) where T : unmanaged
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        if ((uint)i >= (uint)size)
++            throw new IndexOutOfRangeException();
++        if (!streaming)
++            throw new InvalidOperationException("Storage buffer is not being streamed.");
++        if (sizeof(T) > stride)
++            throw new ArgumentException("The requested data type is larger than the storage-buffer stride.", nameof(T));
++        return ref *(T*)((byte*)data.Handle + checked(i * stride));
++    }
++
++    public IntPtr BeginStreaming()
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        if (streaming)
++            throw new InvalidOperationException("Storage buffer is already being streamed.");
++        ObjectDisposedException.ThrowIf(buffer == null, this);
++        streaming = true;
++        return data.Handle;
++    }
++
++    public void EndStreaming(int count)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        if (!streaming)
++            throw new InvalidOperationException("Storage buffer is not being streamed.");
++        if ((uint)count > (uint)size)
++            throw new ArgumentOutOfRangeException(nameof(count));
++        streaming = false;
++        try
++        {
++            if (count > 0)
++            {
++                unsafe
++                {
++                    var bytes = new ReadOnlySpan<byte>((void*)data.Handle, checked(count * stride));
++                    host.UploadBuffer(Buffer, 0, bytes);
++                }
++            }
++        }
++        finally
++        {
++            dataRevision = checked(dataRevision + 1);
++            rangeViews.Clear();
++        }
++    }
++
++    public void Dispose()
++    {
++        if (disposed)
++            return;
++        disposed = true;
++        host.RemoveStorageBuffer(this);
++        data.Dispose();
++        var owned = buffer;
++        buffer = null;
++        owned?.Dispose();
++    }
++}
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+@@ -29,6 +29,7 @@
+         host.IndexedDraw = DrawIndexed;
+         host.DrawVertices = DrawVertices;
+         host.DrawImmediate = DrawImmediate;
++        host.SetActiveFrame(frame);
+         attached = true;
+     }
+ 
+@@ -117,5 +118,6 @@
+         host.IndexedDraw = null;
+         host.DrawVertices = null;
+         host.DrawImmediate = null;
++        host.SetActiveFrame(null);
+     }
+ }
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -113,7 +113,11 @@
+             if (pipelines != null)
+             {
+                 drawState = new SDL3GpuDrawState(pass, frame, pipelines, window.SwapchainFormat,
+-                    textureSlots: textureSlots, defaultDepthFormat: swapchainDepth.Resource.Format);
++                    textureSlots: textureSlots, defaultDepthFormat: swapchainDepth.Resource.Format)
++                {
++                    BindResources = (shader, activePass) =>
++                        buffers.BindStorageResources(shader, activePass, textureSlots)
++                };
+                 dispatcher.DrawState = drawState;
+             }
+             dispatcher.Attach();
+@@ -376,11 +380,20 @@
+         ClosePass();
+         var activeFrame = frame;
+         frame = null;
+-        activeFrame?.Dispose();
++        Exception? error = null;
++        try { buffers.SubmitUploads(); }
++        catch (Exception ex) { error = ex; }
++        try { activeFrame?.Dispose(); }
++        catch (Exception ex) { error = error == null ? ex : new AggregateException(error, ex); }
+         var depthBuffer = swapchainDepth;
+         swapchainDepth = null;
+         if (ownsSwapchainDepth)
+-            depthBuffer?.Dispose();
++        {
++            try { depthBuffer?.Dispose(); }
++            catch (Exception ex) { error = error == null ? ex : new AggregateException(error, ex); }
++        }
++        if (error != null)
++            throw error;
+     }
+ 
+     private void ClosePass()
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+@@ -74,7 +74,11 @@
+             pass = target.BeginPass(device, frame.CommandBuffer, clearColor, clearDepth,
+                 clearColorAttachment, clearDepthAttachment, clearStencilAttachment);
+             var drawState = new SDL3GpuDrawState(pass, frame, pipelines,
+-                target.GpuColorFormat, target, textureSlots);
++                target.GpuColorFormat, target, textureSlots)
++            {
++                BindResources = (shader, activePass) =>
++                    buffers.BindStorageResources(shader, activePass, textureSlots)
++            };
+             dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, frame)
+             {
+                 DrawState = drawState
+@@ -119,7 +123,11 @@
+             pass = target.BeginPass(frame.Device, frame.CommandBuffer, clearColor,
+                 clearDepth, clearColorAttachment, clearDepthAttachment, clearStencilAttachment);
+             var drawState = new SDL3GpuDrawState(pass, frame, pipelines,
+-                target.GpuColorFormat, target, textureSlots);
++                target.GpuColorFormat, target, textureSlots)
++            {
++                BindResources = (shader, activePass) =>
++                    buffers.BindStorageResources(shader, activePass, textureSlots)
++            };
+             dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, frame)
+             {
+                 DrawState = drawState
+@@ -157,7 +165,10 @@
+         var activeFrame = frame;
+         frame = null;
+         if (ownsFrame)
++        {
++            buffers.SubmitUploads();
+             activeFrame?.Dispose();
++        }
+         NotifyEnded();
+     }
+ 
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -776,6 +776,19 @@
+    viewport and restores the previous draw state afterward. It compiles with
+    the Base Release build; SDL_GPU pixel/runtime parity for scissored clears
+    remains unverified.
++   Patch 2796 adds the SDL_GPU storage-buffer adapter, staged streaming upload,
++   original-binding lookup and frame/offscreen draw-state resolver. Since SDL_GPU
++   graphics storage binding accepts handles without range offsets, `BindTo`
++   copies a requested CPU-side range into an immutable temporary GPU buffer and
++   retires it after the active frame. Repeated range binds reuse the immutable
++   view within the frame; uploads flush in a batch before frame submission.
++   This preserves the engine's zero-based range semantics without shader
++   bundle changes. Patch 2797 adds binding for unpaired, read-only shader images
++   when their engine texture has SDL_GPU graphics-storage-read usage; writable
++   graphics storage images remain unsupported by SDL_GPU. Current engine texture
++   constructors do not create this usage, so this is a binding path rather than
++   an end-to-end runtime feature. Neither adapter is exposed through a live
++   `IRenderContext` yet.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -730,3 +730,4 @@
+ | 2793 | Record SDL_GPU offscreen passes in the swapchain frame |
+ | 2794 | Apply SDL_GPU frame state and reuse swapchain depth attachments |
+ | 2795 | Implement SDL_GPU scissored framebuffer clears |
++| 2796 | Add SDL_GPU range-aware storage-buffer binding and streaming |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -638,3 +638,4 @@
+ client 2793-record-offscreen-passes-in-the-swapchain-frame.patch
+ client 2794-apply-sdl-gpu-state-and-swapchain-depth.patch
+ client 2795-implement-sdl-gpu-scissored-clear-draws.patch
++client 2796-add-sdl-gpu-storage-buffer-binding.patch

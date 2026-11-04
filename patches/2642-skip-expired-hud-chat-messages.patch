@@ -1,0 +1,172 @@
+diff --git a/src/LibreLancer.Tests/ChatSourceTests.cs b/src/LibreLancer.Tests/ChatSourceTests.cs
+index 0ee76db92..5c840d410 100644
+--- a/src/LibreLancer.Tests/ChatSourceTests.cs
++++ b/src/LibreLancer.Tests/ChatSourceTests.cs
+@@ -1,4 +1,6 @@
+ using LibreLancer.Interface;
++using LibreLancer.Net.Protocol;
++using LancerNexus.Protocol;
+ using Xunit;
+ 
+ namespace LibreLancer.Tests;
+@@ -18,22 +20,76 @@ public sealed class ChatSourceTests
+         Assert.False(source.IsChannelEnabled(6));
+     }
+ 
+-    [Fact]
+-    public void FilterToggleEmitsPersistableSettingAndInvalidSettingFallsBack()
++    [Theory]
++    [InlineData(ChatChannelKindV1.World, "Region|Guild|Alliance|Party|Whisper")]
++    [InlineData(ChatChannelKindV1.Region, "World|Guild|Alliance|Party|Whisper")]
++    [InlineData(ChatChannelKindV1.Guild, "World|Region|Alliance|Party|Whisper")]
++    [InlineData(ChatChannelKindV1.Alliance, "World|Region|Guild|Party|Whisper")]
++    [InlineData(ChatChannelKindV1.Party, "World|Region|Guild|Alliance|Whisper")]
++    [InlineData(ChatChannelKindV1.Whisper, "World|Region|Guild|Alliance|Party")]
++    public void FilterToggleEmitsPersistableSettingAndInvalidSettingFallsBack(
++        ChatChannelKindV1 channel, string expectedWithoutChannel)
+     {
+         var source = new ChatSource();
+         string? changed = null;
+         source.ChannelFiltersChanged += value => changed = value;
+ 
+-        Assert.False(source.ToggleChannel(1));
+-        Assert.Equal("Region|Guild|Alliance|Party|Whisper", changed);
+-        Assert.True(source.ToggleChannel(1));
++        Assert.False(source.ToggleChannel((int)channel));
++        Assert.Equal(expectedWithoutChannel, changed);
++        Assert.True(source.ToggleChannel((int)channel));
+         Assert.Equal("World|Region|Guild|Alliance|Party|Whisper", changed);
+ 
+         source.ConfigureEnabledChannels("not-a-channel");
+         Assert.Equal("World|Region|Guild|Alliance|Party|Whisper", source.ExportEnabledChannels());
+     }
+ 
++    [Theory]
++    [InlineData(ChatChannelKindV1.World)]
++    [InlineData(ChatChannelKindV1.Region)]
++    [InlineData(ChatChannelKindV1.Guild)]
++    [InlineData(ChatChannelKindV1.Alliance)]
++    [InlineData(ChatChannelKindV1.Party)]
++    [InlineData(ChatChannelKindV1.Whisper)]
++    public void VisibleMessagesApplyEveryChannelFilterAndPreserveUnchannelledNotices(
++        ChatChannelKindV1 enabledChannel)
++    {
++        var source = new ChatSource();
++        var message = new BinaryChatMessage { Segments = [new() { Contents = "message" }] };
++        foreach (var channel in new[]
++                 {
++                     ChatChannelKindV1.World, ChatChannelKindV1.Region, ChatChannelKindV1.Guild,
++                     ChatChannelKindV1.Alliance, ChatChannelKindV1.Party, ChatChannelKindV1.Whisper
++                 })
++            source.Append(null, message, LibreLancer.Color4.White, "test", channel);
++        source.Append(null, message, LibreLancer.Color4.White, "test");
++
++        source.ConfigureEnabledChannels(enabledChannel.ToString());
++
++        var visible = source.GetVisibleMessages();
++        Assert.Equal(2, visible.Length);
++        Assert.Contains(visible, item => item.Channel == enabledChannel);
++        Assert.Contains(visible, item => item.Channel is null);
++        Assert.DoesNotContain(visible, item => item.Channel is not null && item.Channel != enabledChannel);
++    }
++
++    [Fact]
++    public void RecentMessagesSkipExpiredEntriesBeforeApplyingTheLimit()
++    {
++        var source = new ChatSource();
++        var message = new BinaryChatMessage { Segments = [new() { Contents = "message" }] };
++        source.Append(null, message, LibreLancer.Color4.White, "test", ChatChannelKindV1.World);
++        source.Append(null, message, LibreLancer.Color4.White, "test", ChatChannelKindV1.World);
++        source.Append(null, message, LibreLancer.Color4.White, "test", ChatChannelKindV1.World);
++        var all = source.GetVisibleMessages();
++        all[1].TimeAlive = 0;
++        all[2].TimeAlive = 0;
++
++        var recent = source.GetRecentMessages(2);
++
++        Assert.Single(recent);
++        Assert.Same(all[0], recent[0]);
++    }
++
+     [Fact]
+     public void ChannelColorsLoadFromAndExportToIniFriendlyRgbaValues()
+     {
+diff --git a/src/LibreLancer/Interface/ChatSource.cs b/src/LibreLancer/Interface/ChatSource.cs
+index b7f7ebd44..8c125432d 100644
+--- a/src/LibreLancer/Interface/ChatSource.cs
++++ b/src/LibreLancer/Interface/ChatSource.cs
+@@ -198,6 +198,27 @@ namespace LibreLancer.Interface
+         public DisplayMessage[] GetVisibleMessages()
+             => GetVisibleMessages(int.MaxValue);
+ 
++        [WattleScriptHidden]
++        public DisplayMessage[] GetRecentMessages(int maxCount)
++        {
++            if (maxCount <= 0) return [];
++            lock (channelLock)
++            lock (Messages)
++            {
++                var visible = new List<DisplayMessage>();
++                for (var index = Messages.Count - 1; index >= 0; index--)
++                {
++                    var message = Messages[index];
++                    if (message.TimeAlive <= 0 ||
++                        (message.Channel is not null && !enabledChannels.Contains(message.Channel.Value))) continue;
++                    visible.Add(message);
++                    if (visible.Count >= maxCount) break;
++                }
++                visible.Reverse();
++                return visible.ToArray();
++            }
++        }
++
+         [WattleScriptHidden]
+         public DisplayMessage[] GetVisibleMessages(int maxCount)
+         {
+diff --git a/src/LibreLancer/Interface/Widgets/ChatDisplay.cs b/src/LibreLancer/Interface/Widgets/ChatDisplay.cs
+index ab195ebad..53218ba6b 100644
+--- a/src/LibreLancer/Interface/Widgets/ChatDisplay.cs
++++ b/src/LibreLancer/Interface/Widgets/ChatDisplay.cs
+@@ -22,13 +22,12 @@ namespace LibreLancer.Interface
+ 
+         private ChatSource.DisplayMessage[] GetMessageIds()
+         {
+-            var messages = Chat.GetVisibleMessages(16);
++            var messages = Chat.GetRecentMessages(16);
+             List<ChatSource.DisplayMessage> ids = [];
+ 
+             for (int i = messages.Length - 1; i >= 0; i--)
+             {
+                 var msg = messages[i];
+-                if (msg.TimeAlive <= 0) continue;
+                 ids.Add(msg);
+             }
+ 
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -555,3 +555,10 @@
+ | 2634 | Render a procedural exterior surface for objects linked to planetary ring zones |
+ | 2635 | Render planetary ring detail tiles, distance fades and drifting cloud puffs |
+ | 2636 | Adopt upstream contact reticle picking, selection diagnostics and Blender import flags |
++| 2637 | Record retail and NAP Tradeline asset comparison |
++| 2638 | Record Tradeline retail-texture runtime smoke result and remaining visual comparison gap |
++| 2639 | Apply configured chat-channel filters to the HUD transcript and age hidden messages safely |
++| 2640 | Preserve an all-disabled chat filter across Client restarts |
++| 2641 | Start Gateway chat polling after login assignment initializes the Client session |
++| 2642 | Skip expired chat messages before applying the HUD transcript limit |
++| 2643 | Synchronize Protocol validation documentation |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -619,3 +619,10 @@
+ client 2634-planetary-ring-exterior-renderer.patch
+ client 2635-planetary-ring-detail-fades-and-clouds.patch
+ client 2636-codeberg-selector-and-blender-import.patch
++client 2637-record-tradelane-retail-asset-comparison.patch
++client 2638-record-tradelane-live-smoke-result.patch
++client 2639-apply-chat-channel-filters-in-hud.patch
++client 2640-persist-disabled-chat-channel-state.patch
++client 2641-start-gateway-chat-after-assignment.patch
++client 2642-skip-expired-hud-chat-messages.patch
++protocol 2643-protocol-documentation-sync.patch

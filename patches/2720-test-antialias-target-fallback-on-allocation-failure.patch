@@ -1,0 +1,264 @@
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -167,6 +167,13 @@
+ [`Resize target reallocation runtime`](evidence/renderer/render-target-resize-release-20261018/README.md).
+ NAP-Paket und Log des bisherigen Laufs liegen in
+ `/tmp/lancer-renderer-lit-20261018/` und sind nur lokale Diagnoseartefakte.
++
++Die SSAO-/HDR-Framebuffer-Wiederherstellung ist jetzt über injizierte
++Allokationsfehler getestet. Ein Fehler beim SSAO-Tiefenziel wiederholt die
++Allokation ohne SSAO; ein HDR-Fehler beim Retry wechselt zusätzlich auf LDR.
++Die 32 Rendergraph-Tests und der vollständige Release-Engine-Build bestehen. Ein
++Fehler des LDR/MSAA-Ziels selbst bleibt ein harter Fehler; Hardware-GL-
++Fehlerinjektion und ein Lauf auf NVIDIA bleiben offen.
+ 
+ ## OpenGL shadow depth-range runtime check (2026-10-18)
+ 
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 556 Client entries, five Protocol patches and two
++The active series contains 557 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -654,3 +654,4 @@
+ | 2717 | Allocate the SSAO depth target through the render-resource plan |
+ | 2718 | Record graph-allocated depth targets in the NAP runtime smoke |
+ | 2719 | Route typed depth-target failures through the SSAO fallback |
++| 2720 | Test antialias target fallback after injected allocation failures |
+--- a/patches/series
++++ b/patches/series
+@@ -562,3 +562,4 @@
+ client 2717-allocate-ssao-depth-through-render-resource-plan.patch
+ client 2718-record-render-resource-depth-target-nap-runtime-smoke.patch
+ client 2719-route-render-resource-allocation-failures-through-ssao-fallback.patch
++client 2720-test-antialias-target-fallback-on-allocation-failure.patch
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -460,6 +460,81 @@
+         Assert.True(target.SsaoDepthTarget.HasDepth);
+         Assert.Null(target.SsaoDepthTarget.DepthBuffer);
+         Assert.True(target.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void AntialiasTargetFallbackRetriesWithoutSsaoAfterTypedDepthAllocationFailure()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var backendFailure = new InvalidOperationException("Injected sampleable depth allocation failure");
++        var allocationFailure = new RenderResourceAllocationException(
++            SystemRenderResourceId.SampleableSceneDepth, backendFailure);
++        var attempts = new System.Collections.Generic.List<(bool Hdr, bool Ssao)>();
++        var warnings = new System.Collections.Generic.List<string>();
++
++        var result = AntialiasTargetFallback.Create(
++            context, 640, 360, AntialiasMode.None, hdrRequested: true, ssaoRequested: true,
++            (renderContext, width, height, mode, hdr, ssao) =>
++            {
++                attempts.Add((hdr, ssao));
++                if (ssao)
++                    throw allocationFailure;
++                return new AntialiasTarget(renderContext, width, height, mode, hdr, ssao);
++            },
++            (message, _) => warnings.Add(message));
++
++        Assert.Equal(new[] { (true, true), (true, false) }, attempts);
++        Assert.True(result.SsaoAllocationFailed);
++        Assert.False(result.HdrAllocationFailed);
++        Assert.NotNull(result.Target);
++        Assert.True(result.Target!.HdrOutputEnabled);
++        Assert.False(result.Target.SsaoEnabled);
++        Assert.Single(warnings);
++        result.Target.Dispose();
++    }
++
++    [Fact]
++    public void AntialiasTargetFallbackDropsHdrWhenOnlyHdrAllocationFails()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var attempts = 0;
++
++        var result = AntialiasTargetFallback.Create(
++            context, 640, 360, AntialiasMode.None, hdrRequested: true, ssaoRequested: false,
++            (_, _, _, _, hdr, _) =>
++            {
++                attempts++;
++                Assert.True(hdr);
++                throw new RenderResourceAllocationException(SystemRenderResourceId.PostProcessColor,
++                    new InvalidOperationException("Injected HDR target allocation failure"));
++            });
++
++        Assert.Equal(1, attempts);
++        Assert.True(result.HdrAllocationFailed);
++        Assert.False(result.SsaoAllocationFailed);
++        Assert.Null(result.Target);
++    }
++
++    [Fact]
++    public void AntialiasTargetFallbackDropsHdrAfterSsaoRetryAlsoFails()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var attempts = new System.Collections.Generic.List<(bool Hdr, bool Ssao)>();
++
++        var result = AntialiasTargetFallback.Create(
++            context, 640, 360, AntialiasMode.None, hdrRequested: true, ssaoRequested: true,
++            (_, _, _, _, hdr, ssao) =>
++            {
++                attempts.Add((hdr, ssao));
++                throw new RenderResourceAllocationException(
++                    ssao ? SystemRenderResourceId.SampleableSceneDepth : SystemRenderResourceId.PostProcessColor,
++                    new InvalidOperationException("Injected optional target allocation failure"));
++            });
++
++        Assert.Equal(new[] { (true, true), (true, false) }, attempts);
++        Assert.True(result.SsaoAllocationFailed);
++        Assert.True(result.HdrAllocationFailed);
++        Assert.Null(result.Target);
+     }
+ 
+     [Fact]
+--- a/src/LibreLancer/Render/AntialiasTargetFallback.cs
++++ b/src/LibreLancer/Render/AntialiasTargetFallback.cs
+@@ -0,0 +1,70 @@
++using System;
++using LibreLancer.Graphics;
++
++namespace LibreLancer.Render;
++
++internal readonly record struct AntialiasTargetAllocationResult(
++    AntialiasTarget? Target,
++    bool HdrAllocationFailed,
++    bool SsaoAllocationFailed);
++
++/// <summary>Retries optional antialias targets without SSAO and then without HDR.</summary>
++internal static class AntialiasTargetFallback
++{
++    public static AntialiasTargetAllocationResult Create(
++        RenderContext context,
++        int width,
++        int height,
++        AntialiasMode mode,
++        bool hdrRequested,
++        bool ssaoRequested,
++        Func<RenderContext, int, int, AntialiasMode, bool, bool, AntialiasTarget> createTarget,
++        Action<string, Exception>? logFallback = null)
++    {
++        ArgumentNullException.ThrowIfNull(context);
++        ArgumentNullException.ThrowIfNull(createTarget);
++
++        var hdrFailed = false;
++        var ssaoFailed = false;
++
++        bool IsAllocationFailure(Exception exception) => exception is
++            InvalidOperationException or NotSupportedException or RenderResourceAllocationException;
++
++        AntialiasTargetAllocationResult Result(AntialiasTarget? target) =>
++            new(target, hdrFailed, ssaoFailed);
++
++        AntialiasTarget Create(bool hdr, bool ssao) =>
++            createTarget(context, width, height, mode, hdr, ssao);
++
++        try
++        {
++            return Result(Create(hdrRequested, ssaoRequested));
++        }
++        catch (Exception exception) when ((hdrRequested || ssaoRequested) && IsAllocationFailure(exception))
++        {
++            if (ssaoRequested)
++            {
++                ssaoFailed = true;
++                logFallback?.Invoke("SSAO targets are unavailable; continuing without SSAO.", exception);
++                if (mode == AntialiasMode.None && !hdrRequested)
++                    return Result(null);
++
++                try
++                {
++                    return Result(Create(hdrRequested, false));
++                }
++                catch (Exception fallbackException) when (hdrRequested && IsAllocationFailure(fallbackException))
++                {
++                    hdrFailed = true;
++                    logFallback?.Invoke("HDR render targets are unavailable; using the LDR renderer.",
++                        fallbackException);
++                    return Result(mode == AntialiasMode.None ? null : Create(false, false));
++                }
++            }
++
++            hdrFailed = true;
++            logFallback?.Invoke("HDR render targets are unavailable; using the LDR renderer.", exception);
++            return Result(mode == AntialiasMode.None ? null : Create(false, false));
++        }
++    }
++}
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -593,56 +593,17 @@
+                     // On resize or option changes, holding both full-resolution sets at
+                     // once can exceed the GPU budget even when either set fits alone.
+                     msaa = null;
+-                    try
+-                    {
+-                        msaa = new AntialiasTarget(rstate, renderWidth, renderHeight,
+-                            Settings.SelectedAA, hdrTargetRequested, ssaoActive);
++                    var allocation = AntialiasTargetFallback.Create(
++                        rstate, renderWidth, renderHeight, Settings.SelectedAA,
++                        hdrTargetRequested, ssaoActive,
++                        static (context, width, height, mode, hdr, ssao) =>
++                            new AntialiasTarget(context, width, height, mode, hdr, ssao),
++                        (message, exception) => FLLog.Warning("Graphics", $"{message} {exception.Message}"));
++                    msaa = allocation.Target;
++                    hdrAllocationFailed |= allocation.HdrAllocationFailed;
++                    ssaoAllocationFailed |= allocation.SsaoAllocationFailed;
++                    if (msaa != null)
+                         msaa.GpuSubpassMarker = MarkGpuSubpass;
+-                    }
+-                    catch (Exception ex) when ((ssaoActive || (hdrRequested && !hdrAllocationFailed)) &&
+-                        ex is InvalidOperationException or NotSupportedException or RenderResourceAllocationException)
+-                    {
+-                        if (ssaoActive)
+-                        {
+-                            ssaoAllocationFailed = true;
+-                            FLLog.Warning("Graphics", $"SSAO targets are unavailable; continuing without SSAO. {ex.Message}");
+-                            try
+-                            {
+-                                if (Settings.SelectedAA == AntialiasMode.None && !hdrRequested)
+-                                    msaa = null;
+-                                else
+-                                {
+-                                    msaa = new AntialiasTarget(rstate, renderWidth, renderHeight,
+-                                        Settings.SelectedAA, hdrRequested && !hdrAllocationFailed, false);
+-                                    msaa.GpuSubpassMarker = MarkGpuSubpass;
+-                                }
+-                            }
+-                            catch (Exception fallbackException) when (hdrRequested &&
+-                                fallbackException is InvalidOperationException or NotSupportedException or
+-                                    RenderResourceAllocationException)
+-                            {
+-                                hdrAllocationFailed = true;
+-                                FLLog.Warning("Graphics", $"HDR render targets are unavailable; using the LDR renderer. {fallbackException.Message}");
+-                                msaa = Settings.SelectedAA == AntialiasMode.None ? null :
+-                                    new AntialiasTarget(rstate, renderWidth, renderHeight, Settings.SelectedAA);
+-                                if (msaa != null) msaa.GpuSubpassMarker = MarkGpuSubpass;
+-                            }
+-                        }
+-                        else
+-                        {
+-                            hdrAllocationFailed = true;
+-                            FLLog.Warning("Graphics", $"HDR render targets are unavailable; using the LDR renderer. {ex.Message}");
+-                            if (Settings.SelectedAA != AntialiasMode.None)
+-                            {
+-                                msaa = new AntialiasTarget(rstate, renderWidth, renderHeight, Settings.SelectedAA);
+-                                msaa.GpuSubpassMarker = MarkGpuSubpass;
+-                            }
+-                            else
+-                            {
+-                                msaa = null;
+-                            }
+-                        }
+-                    }
+                 }
+                 else if (!offscreenRequested && msaa != null)
+                 {

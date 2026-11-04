@@ -1,0 +1,423 @@
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+@@ -44,6 +44,17 @@
+     private readonly SystemRenderPassSchedule schedule;
+     private readonly RuntimeContext runtimeContext;
+     private bool disposed;
++
++    public PostProcessResource WrittenResources
++    {
++        get
++        {
++            var result = PostProcessResource.None;
++            foreach (var stage in stages)
++                result |= stage.Writes;
++            return result;
++        }
++    }
+ 
+     private PostProcessExecutionPlan(PostProcessStage[] stages,
+         SystemRenderPassSchedule schedule, RuntimeContext runtimeContext)
+@@ -150,6 +161,47 @@
+         }
+     }
+ 
++    /// <summary>Registers these stages in the caller's frame graph.</summary>
++    public void AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
++        SystemRenderResource inputColor, int priorityBase, string namePrefix)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        ArgumentNullException.ThrowIfNull(graph);
++        ArgumentNullException.ThrowIfNull(contextFactory);
++        ArgumentException.ThrowIfNullOrWhiteSpace(namePrefix);
++
++        var inputName = $"{namePrefix} input";
++        graph.AddResourceAction(inputName,
++            () => runtimeContext.Value = contextFactory(),
++            inputColor,
++            SystemRenderResource.PostProcessColor,
++            SystemRenderResource.None,
++            SystemRenderResource.None,
++            priorityBase);
++
++        for (var i = 0; i < stages.Length; i++)
++        {
++            var stage = stages[i];
++            var isLast = i == stages.Length - 1;
++            graph.AddResourceAction($"{namePrefix} {stage.Name}", () =>
++            {
++                try
++                {
++                    ExecuteStage(runtimeContext, stage);
++                }
++                catch
++                {
++                    runtimeContext.Value = default;
++                    throw;
++                }
++                if (isLast)
++                    runtimeContext.Value = default;
++            }, ToFrameResources(stage.Reads), ToFrameResources(stage.Writes),
++                ToFrameResources(stage.OptionalReads), ToFrameResources(stage.OptionalWrites),
++                checked(priorityBase + i + 1));
++        }
++    }
++
+     private static PostProcessResource GetRuntimeOutputs(in PostProcessContext context)
+     {
+         var available = PostProcessResource.None;
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+@@ -51,6 +51,8 @@
+     private readonly ScreenSpaceAmbientOcclusionPass? ssaoPass;
+ 
+     public long BloomMemoryBytes => bloomPass?.EstimatedMemoryBytes ?? 0;
++    internal bool HasPresentationOutputStage =>
++        (executionPlan.WrittenResources & PostProcessResource.PresentationColor) != 0;
+ 
+     public long EstimatedMemoryBytes
+     {
+@@ -131,6 +133,10 @@
+         executionPlan.Execute(ref context);
+     }
+ 
++    internal void AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
++        SystemRenderResource inputColor, int priorityBase, string namePrefix) =>
++        executionPlan.AddToFrameGraph(graph, contextFactory, inputColor, priorityBase, namePrefix);
++
+     public void Dispose() => executionPlan.Dispose();
+ }
+ 
+diff --git a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -222,6 +222,100 @@
+     private void EndGpuSubpass(SystemRenderSubpass pass, bool succeeded) =>
+         GpuSubpassMarker?.Invoke(pass, succeeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
+ 
++    /// <summary>
++    /// Adds resolve and post-process work to the SystemRenderer frame graph so its
++    /// scheduler orders these actions together with the scene passes.
++    /// </summary>
++    public void AddFrameGraphActions(SystemRenderPassGraph graph, RenderTarget? outputTarget,
++        Func<Point> outputOffset, Action restoreAaViewport, int priorityBase)
++    {
++        ArgumentNullException.ThrowIfNull(graph);
++        ArgumentNullException.ThrowIfNull(outputOffset);
++        ArgumentNullException.ThrowIfNull(restoreAaViewport);
++
++        var hasPostProcess = postProcess != null;
++        var resolveName = "MSAA resolve output";
++        if (msaa != null)
++        {
++            var resolveWrites = SystemRenderResource.ResolvedSceneColor;
++            if (!hasPostProcess)
++                resolveWrites |= SystemRenderResource.PresentationColor;
++            graph.AddResourceAction(resolveName, () =>
++            {
++                restoreAaViewport();
++                BeginGpuSubpass(SystemRenderSubpass.MsaaColorResolve);
++                var succeeded = false;
++                try
++                {
++                    if (hasPostProcess)
++                    {
++                        if (HdrOutputEnabled)
++                            msaa.BlitToRenderTarget(hdrResolve!.Backing);
++                        else
++                            msaa.BlitToRenderTarget(ldrResolve!.Backing);
++                    }
++                    else if (outputTarget == null)
++                    {
++                        msaa.BlitToScreen(outputOffset());
++                    }
++                    else
++                    {
++                        msaa.BlitToRenderTarget(((RenderTarget2D)outputTarget).Backing);
++                    }
++                    succeeded = true;
++                }
++                finally
++                {
++                    EndGpuSubpass(SystemRenderSubpass.MsaaColorResolve, succeeded);
++                }
++            }, reads: SystemRenderResource.SceneColor,
++                writes: resolveWrites,
++                optionalReads: SystemRenderResource.None,
++                optionalWrites: SystemRenderResource.None,
++                priority: priorityBase);
++        }
++
++        if (postProcess != null)
++        {
++            Texture2D source = msaa != null
++                ? HdrOutputEnabled ? hdrResolve!.Texture : ldrResolve!.Texture
++                : Mode == AntialiasMode.None
++                    ? ldrScene?.Texture ?? hdrScene?.Texture ?? throw new InvalidOperationException(
++                        "The offscreen scene texture is unavailable for post-processing.")
++                    : smaa!.Texture;
++            var inputResource = msaa != null
++                ? SystemRenderResource.ResolvedSceneColor
++                : SystemRenderResource.SceneColor;
++            postProcess.AddToFrameGraph(graph,
++                () =>
++                {
++                    if (msaa == null)
++                        restoreAaViewport();
++                    return CreatePostProcessContext(source, outputTarget, Width, Height, outputOffset());
++                },
++                inputResource,
++                checked(priorityBase + (msaa != null ? 1 : 0)),
++                "Post-process");
++
++            if (!postProcess.HasPresentationOutputStage)
++            {
++                graph.AddResourceAction("Post-process output publish", () => { },
++                    reads: SystemRenderResource.PostProcessColor,
++                    writes: SystemRenderResource.PresentationColor,
++                    optionalReads: SystemRenderResource.None,
++                    optionalWrites: SystemRenderResource.None,
++                    priority: checked(priorityBase + 90));
++            }
++        }
++
++        graph.AddResourceAction("Antialias output restore", () => renderContext.RenderTarget = outputTarget,
++            reads: SystemRenderResource.PresentationColor,
++            writes: SystemRenderResource.None,
++            optionalReads: SystemRenderResource.None,
++            optionalWrites: SystemRenderResource.None,
++            priority: checked(priorityBase + 100));
++    }
++
+     public void BlitToScreen(Point offset)
+     {
+         if (Mode == AntialiasMode.None && ldrScene != null)
+@@ -302,7 +396,12 @@
+     {
+         if (postProcess == null)
+             throw new InvalidOperationException("Post-processing was not initialized for this target.");
+-        var context = new PostProcessContext
++        var context = CreatePostProcessContext(source, target, width, height, offset);
++        postProcess.Execute(ref context);
++    }
++
++    private PostProcessContext CreatePostProcessContext(Texture2D source, RenderTarget? target,
++        int width, int height, Point offset) => new()
+         {
+             AvailableResources = PostProcessResource.CurrentColor |
+                 (ssaoDepth?.Texture != null ? PostProcessResource.SceneDepth : PostProcessResource.None),
+@@ -329,8 +428,6 @@
+             BloomKernelPairs = BloomKernelPairs,
+             GpuSubpassMarker = GpuSubpassMarker
+         };
+-        postProcess.Execute(ref context);
+-    }
+ 
+     public override void Dispose()
+     {
+diff --git a/src/LibreLancer/Render/SystemRenderer.cs b/src/LibreLancer/Render/SystemRenderer.cs
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -87,7 +87,6 @@
+         private readonly Action transparentDrawCallback;
+         private readonly Action starsAndNebulaPassCallback;
+         private readonly Action starsAndNebulaDrawCallback;
+-        private readonly Action antialiasResolveCallback;
+         private readonly Action depthStateCallback;
+         private readonly Action shadowMapCallback;
+         private readonly Action shadowDepthDrawCallback;
+@@ -173,7 +172,6 @@
+             transparentDrawCallback = DrawTransparentContent;
+             starsAndNebulaPassCallback = DrawStarsAndNebulaPass;
+             starsAndNebulaDrawCallback = DrawStarsAndNebulaContent;
+-            antialiasResolveCallback = ResolveAntialiasPass;
+             depthStateCallback = SetDepthStatePass;
+             shadowMapCallback = DrawShadowMapPass;
+             shadowDepthDrawCallback = DrawShadowDepthContent;
+@@ -879,15 +877,19 @@
+ 
+                 if (msaa is { } antialiasTarget)
+                 {
+-                    framePassGraph.AddResourceAction("AA resolve", antialiasResolveCallback,
+-                        reads: SystemRenderResource.FrameState | SystemRenderResource.SceneColor,
+-                        writes: SystemRenderResource.PresentationColor,
+-                        optionalReads: SystemRenderResource.None,
+-                        optionalWrites: SystemRenderResource.None,
+-                        priority: 15);
+-                }
+-
+-                framePassGraph.Execute();
++                    antialiasTarget.AddFrameGraphActions(framePassGraph, frameRestoreTarget,
++                        () => new Point(rstate.CurrentViewport.X, rstate.CurrentViewport.Y),
++                        () =>
++                        {
++                            aaViewportPushed = false;
++                            rstate.PopViewport();
++                            aaScissorPushed = false;
++                            rstate.PopScissor();
++                        },
++                        priorityBase: 15);
++                }
++
++                framePassGraph.Execute(SystemRenderResource.SmaaLookupTextures);
+                 activeFramePasses.CompleteFrame();
+                 if (subpassResourcesInitialized)
+                     activeFrameSubpasses.CompleteFrame();
+@@ -1377,22 +1379,6 @@
+                 rstate.DepthRange = previousDepthRange;
+                 rstate.DepthFunction = previousDepthFunction;
+             }
+-        }
+-
+-        private void ResolveAntialiasPass()
+-        {
+-            aaViewportPushed = false;
+-            rstate.PopViewport();
+-            aaScissorPushed = false;
+-            rstate.PopScissor();
+-
+-            var antialiasTarget = frameAntialiasTarget!;
+-            if (frameRestoreTarget == null)
+-                antialiasTarget.BlitToScreen(new Point(rstate.CurrentViewport.X, rstate.CurrentViewport.Y));
+-            else
+-                antialiasTarget.BlitToRenderTarget((frameRestoreTarget as RenderTarget2D)!);
+-
+-            rstate.RenderTarget = frameRestoreTarget;
+         }
+ 
+         private void SetDepthStatePass()
+diff --git a/src/LibreLancer.Tests/PostProcessExecutionPlanTests.cs b/src/LibreLancer.Tests/PostProcessExecutionPlanTests.cs
+--- a/src/LibreLancer.Tests/PostProcessExecutionPlanTests.cs
++++ b/src/LibreLancer.Tests/PostProcessExecutionPlanTests.cs
+@@ -105,6 +105,43 @@
+         plan.Execute(ref context);
+ 
+         Assert.Equal(new[] { "producer", "consumer" }, order);
++    }
++
++    [Fact]
++    public void PostProcessStagesJoinTheSystemFrameGraphSchedule()
++    {
++        var order = new List<string>();
++        var pass = new TestPass(() => order.Add("post-process"));
++        var plan = PostProcessExecutionPlan.Compile(
++            [new PostProcessStage("Tone map", pass, PostProcessResource.CurrentColor,
++                PostProcessResource.PresentationColor)],
++            PostProcessResource.CurrentColor);
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("scene", () => order.Add("scene"),
++            reads: SystemRenderResource.None,
++            writes: SystemRenderResource.SceneColor,
++            optionalReads: SystemRenderResource.None,
++            optionalWrites: SystemRenderResource.None,
++            priority: 0);
++        graph.AddResourceAction("MSAA resolve", () => order.Add("resolve"),
++            reads: SystemRenderResource.SceneColor,
++            writes: SystemRenderResource.ResolvedSceneColor,
++            optionalReads: SystemRenderResource.None,
++            optionalWrites: SystemRenderResource.None,
++            priority: 1);
++        plan.AddToFrameGraph(graph, ContextWithColor,
++            SystemRenderResource.ResolvedSceneColor, priorityBase: 2, namePrefix: "Post-process");
++        graph.AddResourceAction("present", () => order.Add("present"),
++            reads: SystemRenderResource.PresentationColor,
++            writes: SystemRenderResource.None,
++            optionalReads: SystemRenderResource.None,
++            optionalWrites: SystemRenderResource.None,
++            priority: 100);
++
++        graph.Execute();
++
++        Assert.Equal(new[] { "scene", "resolve", "post-process", "present" }, order);
++        plan.Dispose();
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -64,7 +64,7 @@
+ nodes, dependency analysis, execution availability and sequence validation now
+ use typed sets internally. Existing renderer call sites retain their flag-mask
+ API as a compatibility view, and unknown bits are rejected at that boundary.
+-Tests cover all 19 mappings, set operations, descriptor views, pass ordering and
++Tests cover all 21 mappings, set operations, descriptor views, pass ordering and
+ rejection of unknown legacy bits.
+ 
+ Step 2 has an initial backend-neutral declaration in
+@@ -94,10 +94,23 @@
+ continues to represent the externally visible output. This removes a false
+ same-resource dependency from the inputs to the upcoming unified schedule.
+ 
++The SystemRenderer now appends its MSAA resolve, post-process input binding,
++post-process stage callbacks, presentation publication, and target restoration
++to the same `SystemRenderPassGraph` that contains scene passes. The post-process
++stages therefore participate in one dependency compilation and one frame
++execution. A graph test verifies the cross-boundary order from scene rendering
++through MSAA resolve and tone mapping to presentation.
++
++This is a stage-level unification. Bloom blur directions and SMAA's three GPU
++subpasses still execute inside their owning stage and report through
++`SystemRenderSubpassExecution`; their individual callbacks are not yet nodes in
++the shared schedule. Conservative lifetime derivation must include those nested
++operations and conditional paths before an allocator can use the schedule.
++
+ This is an allocation contract inventory, not a resolved allocation plan.
+-Detailed mip/layer views, the combined main-pass and post-process schedule,
+-conditional lifetime bounds, synchronization, backend format resolution, and
+-GPU retirement are still outstanding. No resource aliasing is enabled.
++Detailed mip/layer views, nested subpass scheduling, conditional lifetime
++bounds, synchronization, backend format resolution, and GPU retirement are
++still outstanding. No resource aliasing is enabled.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. No resource aliasing or backend execution is claimed by this audit.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -571,9 +571,14 @@
+    Presentation, Shadow-Atlas und Bloom-Pyramide; SMAA-Assets und `FrameState`
+    bleiben absichtlich ohne Renderermaß. Modusabhängige Eigenschaften bleiben
+    bis zur Auflösung durch Renderer und Backend ausdrücklich abstrakt.
+-   Mip-/Layerbereiche, ein gemeinsamer Plan über
+-   Haupt- und Postprocess-Pässe, Lebenszeiten, Synchronisierung und GPU-
+-   Freigabe fehlen noch; Allokation und Aliasing sind damit nicht umgesetzt.
++   Patch 2701 hängt MSAA-Resolve, Postprocess-Eingabe, Postprocess-Stages,
++   Ausgabeabschluss und Target-Wiederherstellung an denselben Frame-Graph wie
++   die Szenenpässe. Damit kompiliert und führt der Systemrenderer diese
++   Abhängigkeiten gemeinsam aus. Bloom-Richtungs-Pässe und die drei SMAA-GPU-
++   Unterpässe bleiben innerhalb ihrer jeweiligen Stage und werden weiter über
++   Laufzeitmarker geprüft. Deren Aufnahme in den Scheduler, Mip-/Layerbereiche,
++   konditionale Lebenszeiten, Synchronisierung und GPU-Freigabe fehlen noch;
++   Allokation und Aliasing sind damit nicht umgesetzt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung, Ressourcen-Lebenszeiten und Fehlerwiederherstellung
+    bleiben offen. Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 537 Client entries, five Protocol patches and two
++The active series contains 538 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -635,4 +635,5 @@
+ | 2698 | Migrate render-graph dependency analysis to typed resource sets |
+ | 2699 | Declare backend-neutral render-resource allocation requirements |
+ | 2700 | Separate resolved scene and post-process color resources |
+-
++| 2701 | Schedule post-process stages in the SystemRenderer frame graph |
++
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -543,3 +543,4 @@
+ client 2698-migrate-render-graph-to-typed-resource-sets.patch
+ client 2699-declare-render-resource-allocation-requirements.patch
+ client 2700-separate-resolved-and-postprocess-color-resources.patch
++client 2701-schedule-postprocess-stages-in-system-renderer-frame-graph.patch

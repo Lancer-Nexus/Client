@@ -1,0 +1,232 @@
+diff --git a/docs/graphics-implementation-plan.md b/docs/graphics-implementation-plan.md
+--- a/docs/graphics-implementation-plan.md
++++ b/docs/graphics-implementation-plan.md
+@@ -417,10 +417,14 @@
+   den kleineren Blockdaten. `RgtcTests` und `SurfaceGpuTextureTests` bestehen
+   16/16 Fälle für Kanalbelegung, Randblöcke, beschädigte Eingaben und
+   Fallback-Budget. Lokale Intel/Mesa-Hardware meldet OpenGL 4.6 sowie beide
+-  Kompressionsfamilien; ein Lauf auf einem Gerät ohne RGTC oder ein erzwungener
+-  OpenGL-Fallback bleibt deshalb noch offen.
+-- [ ] Den tatsächlichen GL-Upload bei deaktivierter RGTC-Capability per
+-  erzwungenem Fallback oder geeigneter Zielhardware visuell/readback prüfen.
++  Kompressionsfamilien. Der erzwungene Fallback-Readback belegt jetzt den
++  tatsächlichen Upload- und Samplingpfad bei logisch deaktiviertem RGTC; ein
++  physisches Gerät ohne RGTC bleibt als zusätzliche Plattformabnahme offen.
++- [x] Den tatsächlichen GL-Upload bei deaktivierter RGTC-Capability per
++  erzwungenem Fallback und Backbuffer-Readback prüfen: alle 15 Pixel einer
++  synthetischen 5×3-BC5-Textur stimmen mit der CPU-Expansion überein. Der
++  Nachweis verwendet Mesa Intel Iris Xe mit `librelancer_norgtc=1` und keinen
++  NAP-Container. [Laufzeitnachweis](evidence/renderer/rgtc-opengl-forced-fallback-20261101/README.md).
+ 
+ ### P3 – Cubemaps und PBR
+ 
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLExtensions.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLExtensions.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLExtensions.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLExtensions.cs
+@@ -113,7 +113,8 @@
+         s3tc = ExtensionList.Contains("GL_EXT_texture_compression_s3tc");
+         // RGTC is core in desktop GL 3.0. Do not couple it to S3TC: drivers
+         // can expose either compression family independently.
+-        rgtc = !GL.GLES || ExtensionList.Contains("GL_EXT_texture_compression_rgtc");
++        rgtc = (!GL.GLES || ExtensionList.Contains("GL_EXT_texture_compression_rgtc")) &&
++               !Platform.GetHintBoolean("librelancer_norgtc", false);
+         debugInfo = ExtensionList.Contains("GL_KHR_debug");
+ 
+         if (debugInfo)
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -1003,6 +1003,11 @@
+         if (args.Length == 1 && args[0] == "--gl-render-context-smoke")
+         {
+             Environment.ExitCode = SdlGpuContextSmoke.Run(GraphicsBackend.OpenGL);
++            return;
++        }
++        if (args.Length == 1 && args[0] == "--gl-rgtc-fallback-smoke")
++        {
++            Environment.ExitCode = GlRgtcFallbackSmoke.Run();
+             return;
+         }
+         if (args.Length == 1 && args[0] == "--sdl-gpu-smoke")
+diff --git a/src/lancer/GlRgtcFallbackSmoke.cs b/src/lancer/GlRgtcFallbackSmoke.cs
+new file mode 100644
+index 0000000..f697f35
+--- /dev/null
++++ b/src/lancer/GlRgtcFallbackSmoke.cs
+@@ -0,0 +1,110 @@
++using System;
++using System.Buffers.Binary;
++using System.IO;
++using LibreLancer;
++using LibreLancer.Graphics;
++using LibreLancer.ImageLib;
++using LibreLancer.Platforms;
++
++namespace lancer;
++
++internal static class GlRgtcFallbackSmoke
++{
++    public static int Run()
++    {
++        try
++        {
++            var game = new SmokeGame();
++            game.Run();
++            return game.ExitCode;
++        }
++        catch (Exception exception)
++        {
++            Console.Error.WriteLine($"GL RGTC fallback smoke failed: {exception}");
++            return 1;
++        }
++    }
++
++    private sealed class SmokeGame() : Game(96, 64, false, GameConfiguration.SDL(GraphicsBackend.OpenGL))
++    {
++        private const int TextureWidth = 5;
++        private const int TextureHeight = 3;
++        private Texture2D? texture;
++        private byte[] expected = [];
++        public int ExitCode { get; private set; } = 1;
++
++        protected override void Load()
++        {
++            if (!string.Equals(Renderer?.Split(' ')[0], "OpenGL", StringComparison.OrdinalIgnoreCase))
++                throw new InvalidOperationException($"Expected OpenGL renderer, got '{Renderer}'.");
++            if (RenderContext.HasFeature(GraphicsFeature.RGTC))
++                throw new InvalidOperationException("RGTC is still enabled; set librelancer_norgtc=1 before startup.");
++
++            var dds = CreateBc5Dds();
++            expected = Rgtc.Decompress(SurfaceFormat.Rgtc2, TextureWidth, TextureHeight,
++                dds.AsSpan(128));
++            using var stream = new MemoryStream(dds, writable: false);
++            texture = DDS.FromStream(RenderContext, stream) as Texture2D
++                      ?? throw new InvalidOperationException("Synthetic BC5 DDS did not create a 2D texture.");
++            Console.WriteLine($"GL RGTC fallback active: {RenderContext.HasFeature(GraphicsFeature.RGTC)}; " +
++                              $"renderer={Renderer}; synthetic BC5={TextureWidth}x{TextureHeight}.");
++        }
++
++        protected override void Draw(double elapsed)
++        {
++            RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
++            RenderContext.ClearColor = Color4.Black;
++            RenderContext.ClearAll();
++            var drawList = RenderContext.Renderer2D.CreateDrawList();
++            drawList.DrawImageStretched(texture!, new Rectangle(0, 0, TextureWidth, TextureHeight), Color4.White);
++            drawList.Render();
++            RenderContext.RenderTarget = null;
++
++            var width = Width;
++            var height = RenderContext.DrawableSize.Y;
++            var pixels = new Bgra8[checked(width * height)];
++            RenderContext.ReadBackbuffer(pixels, width, height);
++            for (var y = 0; y < TextureHeight; y++)
++            for (var x = 0; x < TextureWidth; x++)
++            {
++                var readbackY = RenderContext.ReadbackIsBottomUp ? height - 1 - y : y;
++                var actual = pixels[checked(readbackY * width + x)];
++                var expectedOffset = checked((y * TextureWidth + x) * 4);
++                if (actual.B != expected[expectedOffset] || actual.G != expected[expectedOffset + 1] ||
++                    actual.R != expected[expectedOffset + 2] || actual.A != expected[expectedOffset + 3])
++                    throw new InvalidOperationException($"Fallback pixel ({x},{y}) mismatch: " +
++                                                        $"GPU BGRA=({actual.B},{actual.G},{actual.R},{actual.A}), " +
++                                                        $"CPU BGRA=({expected[expectedOffset]},{expected[expectedOffset + 1]}," +
++                                                        $"{expected[expectedOffset + 2]},{expected[expectedOffset + 3]}).");
++            }
++
++            Console.WriteLine("Forced no-RGTC OpenGL upload and sampled backbuffer readback matched CPU BC5 expansion at all 15 pixels.");
++            ExitCode = 0;
++            texture?.Dispose();
++            texture = null;
++            Exit();
++        }
++
++        private static byte[] CreateBc5Dds()
++        {
++            var data = new byte[128 + 32];
++            "DDS "u8.CopyTo(data);
++            void Set(int offset, int value) => BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(offset), value);
++            Set(4, 124);
++            Set(8, 0x81007); // caps, dimensions, pixel format, linear size
++            Set(12, TextureHeight);
++            Set(16, TextureWidth);
++            Set(20, 32);
++            Set(76, 32);
++            Set(80, 4); // FOURCC
++            Set(84, 0x32495441); // ATI2 / BC5
++            Set(108, 0x1000); // texture
++            // Two 4x4 BC5 blocks. All texels select endpoint zero in each channel.
++            data[128] = 220; data[129] = 20;
++            data[136] = 180; data[137] = 10;
++            data[144] = 80; data[145] = 30;
++            data[152] = 40; data[153] = 5;
++            return data;
++        }
++    }
++}
+diff --git a/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/README.md b/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/README.md
+new file mode 100644
+index 0000000..9bc19fe
+--- /dev/null
++++ b/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/README.md
+@@ -0,0 +1,22 @@
++# Erzwungener OpenGL-RGTC-Fallback — 2026-11-01
++
++Der Debug-Client wurde mit `librelancer_norgtc=1` gestartet. Der Override
++meldet RGTC für diesen Prozess als nicht verfügbar, obwohl der Mesa Intel Iris
++Xe OpenGL-4.6-Treiber die Kompression normalerweise anbietet. Der Lauf prüfte
++damit gezielt den Fallbackpfad, nicht ein Gerät ohne physische RGTC-Unterstützung.
++
++Der Smoke erstellte ein synthetisches 5×3-ATI2/BC5-DDS im Speicher, lud es über
++`ImageLib.DDS.FromStream`, zeichnete die resultierende Textur mit Renderer2D und
++las den Backbuffer aus. Alle 15 BGRA-Pixel stimmen exakt mit einer unabhängigen
++Aufrufreferenz der CPU-Funktion `Rgtc.Decompress` überein. Es wurden keine
++NAP-Daten verwendet.
++
++Aufruf:
++
++```sh
++librelancer_norgtc=1 SDL_VIDEODRIVER=x11 \
++  src/lancer/bin/Debug/net10.0/lancer --gl-rgtc-fallback-smoke
++```
++
++Build: 22 Projekte, 0 Fehler, 153 Warnungen. Der gefilterte Laufzeitlog hat
++SHA-256 `7adbf4a25a0fd882b348817698bf3d9189ccfb2182ff5fb79d60cfe89dff096a` und liegt in [runtime.log](runtime.log).
+diff --git a/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/runtime.log b/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/runtime.log
+new file mode 100644
+index 0000000..a0e0b4c
+--- /dev/null
++++ b/docs/evidence/renderer/rgtc-opengl-forced-fallback-20261101/runtime.log
+@@ -0,0 +1,7 @@
++[Info: 13:22:35] SDL: Using SDL3
++[Info: 13:22:35] Engine: Version: cf544ca-git (20261031)
++[Info: 13:22:35] GL: Version String: 4.6 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.4
++[Info: 13:22:35] GL: RGTC extension not supported
++[Info: 13:22:35] Graphics: Renderer: OpenGL Renderer - 4.6 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.4 (Mesa Intel(R) Iris(R) Xe Graphics (RPL-P))
++GL RGTC fallback active: False; renderer=OpenGL Renderer - 4.6 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.4 (Mesa Intel(R) Iris(R) Xe Graphics (RPL-P)); synthetic BC5=5x3.
++Forced no-RGTC OpenGL upload and sampled backbuffer readback matched CPU BC5 expansion at all 15 pixels.
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -781,3 +781,4 @@
+ client 2947-record-current-smaa-context-rerun.patch
+ client 2948-close-vmesh-tangent-index-boundary.patch
+ client 2949-close-surface-map-plan-audit.patch
++client 2950-force-and-readback-opengl-rgtc-fallback.patch
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 774 Client entries, five Protocol patches and two
++The active series contains 775 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -927,3 +927,5 @@
+ | 2948 | Close tangent handedness and 16-bit index boundary coverage |
+ 
+ | 2949 | Close Surface Maps parser, indexing and residency implementation TODOs |
++
++| 2950 | Force and read back the OpenGL RGTC CPU fallback |

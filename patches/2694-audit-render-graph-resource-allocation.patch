@@ -1,0 +1,107 @@
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -552,6 +552,11 @@
+    über den konkreten `RenderContext`, dessen Laufzeitfabrik weiterhin das
+    OpenGL-Backend erzeugt. Der Pass-Graph plant und validiert Callbacks, zeichnet
+    aber keine backendneutralen GPU-Kommandos auf und verwaltet kein Aliasing.
++   Ein aktueller Quellaudit grenzt die fehlenden Eingaben für einen sicheren
++   Allocator ein: Eigentümerschaft, Extents/Subressourcen, vollständige Usage-
++   und Format-Auflösung sowie ein gemeinsamer Lebenszeitplan über Haupt- und
++   Postprocess-Pässe. Die konkrete Ausbaureihenfolge steht im
++   [Ressourcen-Allokationsaudit](evidence/renderer/render-graph-resource-allocation-audit-20261031.md).
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung, Ressourcen-Lebenszeiten und Fehlerwiederherstellung
+    bleiben offen. Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -0,0 +1,62 @@
++# Render-Graph resource allocation audit (2026-10-31)
++
++## Scope
++
++This is a source audit of the maintained Client overlay, not a claim that a
++backend-neutral command recorder or allocator exists. The relevant source is
++`src/LibreLancer.Base/Graphics/SystemRenderPass.cs`; the live forward pass
++callbacks and target creation remain in `src/LibreLancer/Render/SystemRenderer.cs`
++and `AntialiasTarget`.
++
++## What the graph contracts provide today
++
++- Main-pass and post-process subpass descriptors name logical resources using
++  the `SystemRenderResource` bit mask and declare reads, writes, optional
++  accesses and attachment load/store operations.
++- Main passes declare target roles and color/depth/stencil contracts. Subpasses
++  also describe source color/depth, a subset of formats, and selected sample
++  counts.
++- `SystemRenderPassGraph` compiles callback order from explicit edges and
++  resource hazards. Runtime execution guards verify declared pass accesses.
++- The callbacks still bind concrete targets and issue work through
++  `RenderContext`; `SystemRenderer` currently creates OpenGL-backed targets.
++
++These contracts are enough to check frame ordering and some attachment
++compatibility. They are not yet a complete resource-allocation description.
++
++## Missing information for safe allocation or aliasing
++
++| Needed by an allocator | Current limitation |
++|---|---|
++| Resource ownership | `externalResources` marks availability for scheduling only. It does not say whether a resource is swapchain-owned, imported, persistent, transient, or who disposes it. |
++| Shape and subresources | Contracts have no extent expression, mip range, array layer, view, or depth convention. Target dimensions are resolved in renderer code. |
++| Creation usage | Reads/writes are frame-graph hazards, not texture usage flags. Sampling, attachment, storage, transfer, resolve and readback requirements are not fully declared. |
++| Concrete compatibility | `ActiveTarget`, `CallerDefined` and `HdrBlendable` need backend/target resolution. Format, sample and resolve details are incomplete for some paths. |
++| Lifetimes | The frame scheduler and post-process subpass runner are separate execution layers; there is no unified ordered lifetime interval across both. Conditional passes and failed/aborted work also need conservative treatment. |
++| Synchronization and retirement | A logical last use does not establish GPU completion. Existing fence retirement remains owned by concrete resource managers. |
++
++Consequently, reusing two resources because their current enum contracts look
++similar would be unsafe. In particular, format equality alone cannot establish
++matching dimensions, sample counts, usage, ownership, or completion of prior GPU
++use.
++
++## Required implementation sequence
++
++1. Replace bit-only allocation identity with typed logical resource declarations
++   while retaining the existing resource masks as a compatibility view during
++   migration.
++2. Declare imported/persistent/transient ownership, extent and subresource
++   ranges, complete usage, format constraints, samples, and resolve behavior.
++3. Compile a unified schedule spanning the system passes and post-process
++   subpasses. Derive conservative first/last uses from that schedule, treating
++   skipped conditional passes and aborts safely.
++4. Add a backend-neutral allocation plan. Alias only disjoint lifetimes with
++   fully compatible resolved descriptors; keep imported, persistent and
++   externally visible resources out of transient alias pools.
++5. Let each backend resolve abstract formats and allocate the plan. Keep GPU
++   retirement tied to backend completion/fences, then exercise allocation
++   failure, resize, shutdown, and recovery paths before moving production draws.
++
++The present state is before step 1. The SDL_GPU path remains diagnostic and the
++production game renderer remains OpenGL. No resource aliasing or backend
++execution is claimed by this audit.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 530 Client entries, five Protocol patches and two
++The active series contains 531 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -628,3 +628,5 @@
+ | 2691 | Retry transient character snapshot writes |
+ | 2692 | Reject event presence without an active Gateway lease token |
+ | 2693 | Record the Retail asteroid-band fade data flow and required visual comparison |
++| 2694 | Audit resource-allocation prerequisites for backend-neutral render graphs |
++
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -536,3 +536,4 @@
+ client 2691-retry-transient-character-snapshot-writes.patch
+ client 2692-reject-event-presence-without-lease.patch
+ client 2693-record-asteroid-band-retail-fade-flow.patch
++client 2694-audit-render-graph-resource-allocation.patch

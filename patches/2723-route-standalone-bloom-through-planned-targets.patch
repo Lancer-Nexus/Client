@@ -1,0 +1,462 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -145,8 +145,11 @@
+ conditional `ParticleDepthPrepass` produces a framebuffer-sized sampleable depth
+ texture, covered by a Null-backend test. A native shadow smoke loaded game data
+ on Intel Iris Xe but stalled before the first frame and produced no capture; it
+-does not validate shadow rendering. Other direct renderer targets have not yet
+-migrated.
++does not validate shadow rendering. At that stage the SSAO output and the
++standalone Bloom path also remained direct; patches 2722 and 2723 migrate those
++paths. `AntialiasTarget` still creates its HDR/LDR scene, resolve, and tone-map
++targets directly, while its SMAA attachments and SSAO depth target use the
++resource plan.
+ 
+ Patch 2717 routes the SSAO depth target owned by `AntialiasTarget` through the
+ same graph-derived allocation path. The target remains single-sample and uses
+@@ -175,10 +178,15 @@
+ `SystemRenderResourceTargetSet`. The pass still owns that set for its existing
+ lifetime, and the allocator receives the active scene format so LDR remains
+ BGRA8 and HDR remains HDR blendable. Null-backend tests cover odd framebuffer
+-dimensions and both formats. The standalone `BloomPass.Execute` path and
+-standalone `SeparableGaussianBlurPass` still allocate their own targets; the
+-SystemRenderer Bloom schedule uses its planned targets. Native OpenGL resize
+-and allocation-failure injection for the SSAO intermediate remain open.
++dimensions and both formats. Patch 2723 moves the standalone `BloomPass.Execute`
++path to the same seven-resource plan used by the SystemRenderer schedule. Its
++Gaussian blur helper is now stateless and only draws into caller-provided
++targets, so both Bloom entry points use graph-allocated extraction and blur
++targets. Null-backend tests verify that standalone execution consults the plan,
++keeps Bloom outputs unavailable after injected allocation failure, and produces
++all three levels at their planned extents for odd source dimensions. Native
++OpenGL resize and allocation-failure injection for the SSAO intermediate
++remain open.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 559 Client entries, five Protocol patches and two
++The active series contains 560 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -657,3 +657,4 @@
+ | 2720 | Test antialias target fallback after injected allocation failures |
+ | 2721 | Record remaining direct postprocess target allocations |
+ | 2722 | Allocate the SSAO output through the render-resource plan |
++| 2723 | Route standalone Bloom execution through planned targets |
+--- a/patches/series
++++ b/patches/series
+@@ -565,3 +565,4 @@
+ client 2720-test-antialias-target-fallback-on-allocation-failure.patch
+ client 2721-record-remaining-direct-postprocess-target-allocations.patch
+ client 2722-allocate-ssao-output-through-render-resource-plan.patch
++client 2723-route-standalone-bloom-through-planned-targets.patch
+--- a/src/LibreLancer.Base/Graphics/BloomPass.cs
++++ b/src/LibreLancer.Base/Graphics/BloomPass.cs
+@@ -8,7 +8,6 @@
+     private readonly RenderContext context;
+     private readonly Func<RenderContext, SystemRenderResourceAllocationPlan,
+         SystemRenderResourceExtentContext, SystemRenderResourceTargetSet> createFrameTargets;
+-    private RenderTarget2D? extracted;
+     private readonly SeparableGaussianBlurPass blur;
+     private readonly SeparableGaussianBlurPass mediumBlur;
+     private readonly SeparableGaussianBlurPass wideBlur;
+@@ -31,9 +30,7 @@
+     private bool mediumHorizontal;
+     private bool wideHorizontal;
+     public Action<SystemRenderSubpass, SystemRenderSubpassEvent>? GpuSubpassMarker { get; set; }
+-    public long EstimatedMemoryBytes => (extracted?.EstimatedMemoryBytes ?? 0) +
+-        (frameTargets?.EstimatedMemoryBytes ?? 0) + blur.EstimatedMemoryBytes +
+-        mediumBlur.EstimatedMemoryBytes + wideBlur.EstimatedMemoryBytes;
++    public long EstimatedMemoryBytes => frameTargets?.EstimatedMemoryBytes ?? 0;
+ 
+     private readonly record struct BloomLayers(Texture2D Base, Texture2D Medium, Texture2D Wide,
+         float MediumWeight, float WideWeight);
+@@ -132,6 +129,9 @@
+ 
+     private void BeginFrame(PostProcessContext value)
+     {
++        blur.BeginFrame();
++        mediumBlur.BeginFrame();
++        wideBlur.BeginFrame();
+         GpuSubpassMarker = value.GpuSubpassMarker;
+         frameSource = value.Source;
+         frameEnabled = value.BloomEnabled;
+@@ -161,6 +161,9 @@
+         width = targetWidth;
+         height = targetHeight;
+         targetResolutionScale = scale;
++        blur.BeginFrame();
++        mediumBlur.BeginFrame();
++        wideBlur.BeginFrame();
+         var extractTarget = frameTargets!.GetTarget(SystemRenderResourceId.BloomExtractColor);
+         try
+         {
+@@ -328,27 +331,18 @@
+         radius = float.IsFinite(radius) ? System.Math.Clamp(radius, 0.25f, 4f) : 1f;
+         var targetWidth = CalculateBloomExtractExtent(source.Width);
+         var targetHeight = CalculateBloomExtractExtent(source.Height);
+-        if (failed && (width != targetWidth || height != targetHeight))
++        var scale = NormalizeResolutionScale(resolutionScale);
++        if (failed && (width != targetWidth || height != targetHeight || targetResolutionScale != scale))
+             failed = false;
+         if (failed)
+             return null;
+-        if (width != targetWidth || height != targetHeight)
+-        {
+-            DisposeTargets();
+-            width = targetWidth;
+-            height = targetHeight;
+-            try
+-            {
+-                extracted = new RenderTarget2D(context, width, height, null, false, SurfaceFormat.HdrBlendable);
+-            }
+-            catch (System.Exception ex) when (ex is System.InvalidOperationException or System.NotSupportedException)
+-            {
+-                DisposeTargets();
+-                failed = true;
+-                FLLog.Warning("Graphics", $"Bloom targets are unavailable; continuing without bloom. {ex.Message}");
+-                return null;
+-            }
+-        }
++        if (!EnsureFrameTargets(source, scale))
++            return null;
++
++        width = targetWidth;
++        height = targetHeight;
++        targetResolutionScale = scale;
++        var extractTarget = frameTargets!.GetTarget(SystemRenderResourceId.BloomExtractColor);
+ 
+         try
+         {
+@@ -356,7 +350,7 @@
+             var extractionSucceeded = false;
+             try
+             {
+-                Draw(context.BloomExtractShader, source, extracted!, new Vector4(
++                Draw(context.BloomExtractShader, source, extractTarget, new Vector4(
+                     1f / source.Width, 1f / source.Height, threshold, 0.5f));
+                 extractionSucceeded = true;
+             }
+@@ -368,22 +362,36 @@
+         }
+         catch (System.Exception ex) when (ex is System.InvalidOperationException or System.NotSupportedException)
+         {
+-            DisposeTargets();
+-            failed = true;
+-            FLLog.Warning("Graphics", $"Bloom rendering failed; continuing without bloom. {ex.Message}");
++            FailExtraction($"Bloom rendering failed; continuing without bloom. {ex.Message}");
+             return null;
+         }
+-        var baseLayer = blur.Process(extracted!.Texture, radius, SurfaceFormat.HdrBlendable,
+-            GpuSubpassMarker, resolutionScale, kernelPairs);
+-        if (baseLayer == null)
++
++        var baseHorizontalTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomHorizontalColor);
++        var baseOutputTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomBlurredColor);
++        if (!blur.DrawHorizontalTo(extractTarget.Texture, baseHorizontalTarget, radius, kernelPairs,
++                GpuSubpassMarker) ||
++            !blur.DrawVerticalTo(baseHorizontalTarget.Texture, baseOutputTarget, radius, kernelPairs,
++                GpuSubpassMarker))
+             return null;
+-
+-        var mediumLayer = mediumBlur.Process(extracted.Texture, radius, SurfaceFormat.HdrBlendable,
+-            GpuSubpassMarker, resolutionScale * 0.5f, kernelPairs,
+-            SystemRenderSubpass.BloomMediumHorizontalBlur, SystemRenderSubpass.BloomMediumVerticalBlur);
+-        var wideLayer = wideBlur.Process(extracted.Texture, radius, SurfaceFormat.HdrBlendable,
+-            GpuSubpassMarker, resolutionScale * 0.25f, kernelPairs,
+-            SystemRenderSubpass.BloomWideHorizontalBlur, SystemRenderSubpass.BloomWideVerticalBlur);
++        var baseLayer = baseOutputTarget.Texture;
++
++        var mediumHorizontalTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomMediumHorizontalColor);
++        var mediumOutputTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomMediumBlurredColor);
++        Texture2D? mediumLayer = null;
++        if (mediumBlur.DrawHorizontalTo(extractTarget.Texture, mediumHorizontalTarget, radius, kernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomMediumHorizontalBlur) &&
++            mediumBlur.DrawVerticalTo(mediumHorizontalTarget.Texture, mediumOutputTarget, radius, kernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomMediumVerticalBlur))
++            mediumLayer = mediumOutputTarget.Texture;
++
++        var wideHorizontalTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomWideHorizontalColor);
++        var wideOutputTarget = frameTargets.GetTarget(SystemRenderResourceId.BloomWideBlurredColor);
++        Texture2D? wideLayer = null;
++        if (wideBlur.DrawHorizontalTo(extractTarget.Texture, wideHorizontalTarget, radius, kernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomWideHorizontalBlur) &&
++            wideBlur.DrawVerticalTo(wideHorizontalTarget.Texture, wideOutputTarget, radius, kernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomWideVerticalBlur))
++            wideLayer = wideOutputTarget.Texture;
+ 
+         // Keep the remaining pyramid normalized if a smaller target cannot be allocated.
+         var mediumWeight = mediumLayer != null ? (wideLayer != null ? 0.30f : 0.40f) : 0f;
+@@ -448,11 +456,6 @@
+ 
+     private void DisposeTargets()
+     {
+-        extracted?.Dispose();
+-        extracted = null;
+-        blur.Dispose();
+-        mediumBlur.Dispose();
+-        wideBlur.Dispose();
+         var targets = frameTargets;
+         frameTargets = null;
+         if (targets != null)
+--- a/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs
++++ b/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs
+@@ -3,98 +3,29 @@
+ 
+ namespace LibreLancer.Graphics;
+ 
+-/// <summary>
+-/// Reusable horizontal/vertical Gaussian blur for post-processing textures.
+-/// The caller owns input extraction and output composition; resolution scale
+-/// selects the blur target size between one thirty-second and full source resolution.
+-/// </summary>
+-internal sealed class SeparableGaussianBlurPass : IDisposable
++/// <summary>Draws separable Gaussian blur passes into graph-allocated targets.</summary>
++internal sealed class SeparableGaussianBlurPass
+ {
+     private readonly RenderContext context;
+-    private RenderTarget2D? horizontal;
+-    private RenderTarget2D? blurred;
+-    private int width;
+-    private int height;
+-    private SurfaceFormat format;
+     private bool failed;
+-
+-    public long EstimatedMemoryBytes =>
+-        (horizontal?.EstimatedMemoryBytes ?? 0) + (blurred?.EstimatedMemoryBytes ?? 0);
+-    public Texture2D? HorizontalTexture => horizontal?.Texture;
+-    public Texture2D? OutputTexture => blurred?.Texture;
+ 
+     public SeparableGaussianBlurPass(RenderContext context) => this.context = context;
+ 
+-    public Texture2D? Process(Texture2D source, float radius, SurfaceFormat targetFormat,
+-        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker = null, float resolutionScale = 1f,
+-        int kernelPairs = 2,
+-        SystemRenderSubpass horizontalPass = SystemRenderSubpass.BloomHorizontalBlur,
+-        SystemRenderSubpass verticalPass = SystemRenderSubpass.BloomVerticalBlur)
+-    {
+-        if (!Prepare(source, resolutionScale, targetFormat))
+-            return null;
+-        if (!DrawHorizontal(source, radius, kernelPairs, marker, horizontalPass) ||
+-            !DrawVertical(radius, kernelPairs, marker, verticalPass))
+-            return null;
+-        return blurred!.Texture;
+-    }
+-
+-    public bool Prepare(Texture2D source, float resolutionScale, SurfaceFormat targetFormat)
+-    {
+-        resolutionScale = float.IsFinite(resolutionScale)
+-            ? Math.Clamp(resolutionScale, 0.03125f, 1f)
+-            : 1f;
+-        if (source.Width <= 0 || source.Height <= 0)
+-            return false;
+-        // Sampling a full-resolution source into smaller targets gives callers
+-        // a controllable quality/performance trade-off without another pass.
+-        var targetWidth = Math.Max(1, (int)MathF.Round(source.Width * resolutionScale));
+-        var targetHeight = Math.Max(1, (int)MathF.Round(source.Height * resolutionScale));
+-        if (failed && (width != targetWidth || height != targetHeight || format != targetFormat))
+-            failed = false;
+-        if (failed)
+-            return false;
+-
+-        if (width != targetWidth || height != targetHeight || format != targetFormat ||
+-            horizontal == null || blurred == null)
+-        {
+-            DisposeTargets();
+-            width = targetWidth;
+-            height = targetHeight;
+-            format = targetFormat;
+-            try
+-            {
+-                horizontal = new RenderTarget2D(context, width, height, null, false, format);
+-                blurred = new RenderTarget2D(context, width, height, null, false, format);
+-            }
+-            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+-            {
+-                DisposeTargets();
+-                failed = true;
+-                FLLog.Warning("Graphics", $"Gaussian blur targets are unavailable; continuing without blur. {ex.Message}");
+-                return false;
+-            }
+-        }
+-        return true;
+-    }
+-
+-    public bool DrawHorizontal(Texture2D source, float radius, int kernelPairs,
+-        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+-        SystemRenderSubpass pass = SystemRenderSubpass.BloomHorizontalBlur)
+-    {
+-        if (failed || horizontal == null || blurred == null || source.Width <= 0)
+-            return false;
+-        return DrawHorizontalTo(source, horizontal, radius, kernelPairs, marker, pass, ownsTargets: true);
+-    }
++    public void BeginFrame() => failed = false;
+ 
+     public bool DrawHorizontalTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
+         Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+         SystemRenderSubpass pass = SystemRenderSubpass.BloomHorizontalBlur) =>
+-        DrawHorizontalTo(source, target, radius, kernelPairs, marker, pass, ownsTargets: false);
++        DrawTo(source, target, radius, kernelPairs, marker, pass, horizontal: true);
+ 
+-    private bool DrawHorizontalTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
++    public bool DrawVerticalTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
+         Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+-        SystemRenderSubpass pass, bool ownsTargets)
++        SystemRenderSubpass pass = SystemRenderSubpass.BloomVerticalBlur) =>
++        DrawTo(source, target, radius, kernelPairs, marker, pass, horizontal: false);
++
++    private bool DrawTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
++        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
++        SystemRenderSubpass pass, bool horizontal)
+     {
+         if (failed || source.Width <= 0 || source.Height <= 0 || target.Width <= 0 || target.Height <= 0)
+             return false;
+@@ -102,51 +33,12 @@
+         kernelPairs = Math.Clamp(kernelPairs, 1, 4);
+         try
+         {
+-            Draw(source, target, new Vector4(1f / source.Width, 0f, radius, kernelPairs), pass, marker);
++            Draw(source, target, new Vector4(horizontal ? 1f / source.Width : 0f,
++                horizontal ? 0f : 1f / source.Height, radius, kernelPairs), pass, marker);
+             return true;
+         }
+         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+         {
+-            if (ownsTargets)
+-                DisposeTargets();
+-            failed = true;
+-            FLLog.Warning("Graphics", $"Gaussian blur failed; continuing without blur. {ex.Message}");
+-            return false;
+-        }
+-    }
+-
+-    public bool DrawVertical(float radius, int kernelPairs,
+-        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+-        SystemRenderSubpass pass = SystemRenderSubpass.BloomVerticalBlur)
+-    {
+-        if (failed || horizontal == null || blurred == null)
+-            return false;
+-        return DrawVerticalTo(horizontal.Texture, blurred, radius, kernelPairs, marker, pass,
+-            ownsTargets: true);
+-    }
+-
+-    public bool DrawVerticalTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
+-        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+-        SystemRenderSubpass pass = SystemRenderSubpass.BloomVerticalBlur) =>
+-        DrawVerticalTo(source, target, radius, kernelPairs, marker, pass, ownsTargets: false);
+-
+-    private bool DrawVerticalTo(Texture2D source, RenderTarget2D target, float radius, int kernelPairs,
+-        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
+-        SystemRenderSubpass pass, bool ownsTargets)
+-    {
+-        if (failed || source.Width <= 0 || source.Height <= 0 || target.Width <= 0 || target.Height <= 0)
+-            return false;
+-        radius = float.IsFinite(radius) ? Math.Clamp(radius, 0.25f, 4f) : 1f;
+-        kernelPairs = Math.Clamp(kernelPairs, 1, 4);
+-        try
+-        {
+-            Draw(source, target, new Vector4(0f, 1f / source.Height, radius, kernelPairs), pass, marker);
+-            return true;
+-        }
+-        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+-        {
+-            if (ownsTargets)
+-                DisposeTargets();
+             failed = true;
+             FLLog.Warning("Graphics", $"Gaussian blur failed; continuing without blur. {ex.Message}");
+             return false;
+@@ -216,12 +108,4 @@
+         }
+     }
+ 
+-    private void DisposeTargets()
+-    {
+-        horizontal?.Dispose();
+-        blurred?.Dispose();
+-        horizontal = blurred = null;
+-    }
+-
+-    public void Dispose() => DisposeTargets();
+ }
+--- a/src/LibreLancer.Tests/BloomPyramidPassTests.cs
++++ b/src/LibreLancer.Tests/BloomPyramidPassTests.cs
+@@ -79,6 +79,73 @@
+     }
+ 
+     [Fact]
++    public void StandaloneExecutionAllocatesBloomTargetsFromTheResourcePlan()
++    {
++        using var graphics = new RenderContext(new NullRenderContext());
++        using var source = new Texture2D(graphics, 640, 360, format: SurfaceFormat.HdrBlendable);
++        var allocationFailure = new RenderResourceAllocationException(
++            SystemRenderResourceId.BloomExtractColor, new InvalidOperationException("Injected allocation failure"));
++        var allocationPlanObserved = false;
++        using var bloom = new BloomPass(graphics, (_, plan, _) =>
++        {
++            var allocations = plan.Allocations.ToArray();
++            allocationPlanObserved = allocations.Length == 7 && Array.Exists(allocations,
++                x => x.Resource == SystemRenderResourceId.BloomExtractColor);
++            throw allocationFailure;
++        });
++        var context = new PostProcessContext
++        {
++            Graphics = graphics,
++            Source = source,
++            Width = source.Width,
++            Height = source.Height,
++            BloomEnabled = true,
++            BloomThreshold = 1f,
++            BloomRadius = 1f,
++            BloomResolutionScale = 0.5f,
++            BloomKernelPairs = 2
++        };
++
++        bloom.Execute(ref context);
++
++        Assert.True(allocationPlanObserved);
++        Assert.Null(context.BloomTexture);
++        Assert.Null(context.BloomMediumTexture);
++        Assert.Null(context.BloomWideTexture);
++    }
++
++    [Fact]
++    public void StandaloneExecutionProducesEveryBloomLevelAtItsPlannedExtent()
++    {
++        using var graphics = new RenderContext(new NullRenderContext());
++        using var source = new Texture2D(graphics, 641, 361, format: SurfaceFormat.HdrBlendable);
++        using var bloom = new BloomPass(graphics);
++        var context = new PostProcessContext
++        {
++            Graphics = graphics,
++            Source = source,
++            Width = source.Width,
++            Height = source.Height,
++            BloomEnabled = true,
++            BloomThreshold = 1f,
++            BloomRadius = 1f,
++            BloomResolutionScale = 0.5f,
++            BloomKernelPairs = 2
++        };
++
++        bloom.Execute(ref context);
++
++        Assert.NotNull(context.BloomTexture);
++        Assert.Equal((80, 46), (context.BloomTexture!.Width, context.BloomTexture.Height));
++        Assert.NotNull(context.BloomMediumTexture);
++        Assert.Equal((40, 23), (context.BloomMediumTexture!.Width, context.BloomMediumTexture.Height));
++        Assert.NotNull(context.BloomWideTexture);
++        Assert.Equal((20, 11), (context.BloomWideTexture!.Width, context.BloomWideTexture.Height));
++        Assert.Equal(0.3f, context.BloomMediumWeight);
++        Assert.Equal(0.2f, context.BloomWideWeight);
++    }
++
++    [Fact]
+     public void ToneMapReadsAllBloomLevels()
+     {
+         var reads = SystemRenderPasses.GetSubpass(SystemRenderSubpass.ToneMap).Reads;

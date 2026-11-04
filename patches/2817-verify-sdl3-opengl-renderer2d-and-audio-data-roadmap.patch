@@ -1,0 +1,392 @@
+--- a/src/lancer/SdlGpuContextSmoke.cs
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -6,27 +6,27 @@
+ 
+ namespace lancer;
+ 
+-/// <summary>Exercises the selected SDL_GPU IRenderContext, presentation target and screenshot readback.</summary>
++/// <summary>Exercises an IRenderContext, presentation target and screenshot readback.</summary>
+ internal static class SdlGpuContextSmoke
+ {
+-    public static int Run()
++    public static int Run(GraphicsBackend backend = GraphicsBackend.SDLGpuVulkan)
+     {
+         try
+         {
+-            var game = new ContextSmokeGame();
++            var game = new ContextSmokeGame(backend);
+             game.ScreenshotSave = game.OnScreenshot;
+             game.Run();
+             return game.ExitCode;
+         }
+         catch (Exception exception)
+         {
+-            Console.Error.WriteLine($"SDL_GPU render-context smoke failed: {exception}");
++            Console.Error.WriteLine($"Render-context smoke failed: {exception}");
+             return 1;
+         }
+     }
+ 
+-    private sealed class ContextSmokeGame() : Game(96, 64, false,
+-        GameConfiguration.SDL(GraphicsBackend.SDLGpuVulkan))
++    private sealed class ContextSmokeGame(GraphicsBackend backend) : Game(96, 64, false,
++        GameConfiguration.SDL(backend))
+     {
+         private static readonly Color4 expected = Color4.Magenta;
+         private Texture2D? uiTexture;
+@@ -39,8 +39,11 @@
+ 
+         protected override void Load()
+         {
+-            if (!string.Equals(Renderer, "vulkan", StringComparison.OrdinalIgnoreCase))
+-                throw new InvalidOperationException($"SDL_GPU Vulkan was requested but the active renderer is '{Renderer}'.");
++            var expectedRenderer = backend == GraphicsBackend.SDLGpuVulkan
++                ? string.Equals(Renderer, "vulkan", StringComparison.OrdinalIgnoreCase)
++                : Renderer?.StartsWith("OpenGL", StringComparison.OrdinalIgnoreCase) == true;
++            if (!expectedRenderer)
++                throw new InvalidOperationException($"Renderer backend {backend} was requested but the active renderer is '{Renderer}'.");
+             uiTexture = new Texture2D(RenderContext, 4, 4, false, SurfaceFormat.Bgra8);
+             uiTexture.SetData(new byte[]
+             {
+@@ -50,7 +53,7 @@
+                 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255
+             });
+             RenderContext.ClearColor = expected;
+-            Console.WriteLine($"Live SDL_GPU IRenderContext renderer: {Renderer}.");
++            Console.WriteLine($"Live {backend} IRenderContext renderer: {Renderer}.");
+         }
+ 
+         protected override void Draw(double elapsed)
+@@ -67,7 +70,7 @@
+             if (phase == 1)
+             {
+                 if (++minimizedWaitFrames > 120)
+-                    throw new TimeoutException("SDL_GPU window did not enter the minimized state.");
++                    throw new TimeoutException("Render-context smoke window did not enter the minimized state.");
+                 if (!IsWindowMinimizedForSmoke())
+                     return;
+ 
+@@ -88,8 +91,8 @@
+                 {
+                 }
+                 Console.WriteLine(readbackSucceeded
+-                    ? $"SDL_GPU minimized window remained drawable at {drawable.X}x{drawable.Y}; clear/readback completed."
+-                    : $"SDL_GPU minimized frame skipped cleanly at drawable {drawable.X}x{drawable.Y}.");
++                    ? $"Minimized render-context window remained drawable at {drawable.X}x{drawable.Y}; clear/readback completed."
++                    : $"Minimized render-context frame skipped cleanly at drawable {drawable.X}x{drawable.Y}.");
+ 
+                 SetWindowMinimizedForSmoke(false);
+                 SetWindowSizeForSmoke(128, 80);
+@@ -100,7 +103,7 @@
+             if (phase != 2)
+                 return;
+             if (++resizeWaitFrames > 120)
+-                throw new TimeoutException($"SDL_GPU presentation target resize timed out at {Width}x{RenderContext.DrawableSize.Y}.");
++                throw new TimeoutException($"Render-context presentation target resize timed out at {Width}x{RenderContext.DrawableSize.Y}.");
+             if (Width != 128 || RenderContext.DrawableSize.Y != 80)
+                 return;
+             RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
+@@ -113,29 +116,34 @@
+ 
+         public void OnScreenshot(string? filename, int width, int height, Bgra8[] pixels)
+         {
+-            if (phase == 3 && ssaoPassEnds != 1)
+-                throw new InvalidOperationException($"SDL_GPU SSAO pass completed {ssaoPassEnds} times, expected once.");
++            if (phase == 3 && backend == GraphicsBackend.SDLGpuVulkan && ssaoPassEnds != 1)
++                throw new InvalidOperationException($"SSAO pass completed {ssaoPassEnds} times, expected once.");
+             var completedTarget = activeAntialiasTarget;
+             activeAntialiasTarget = null;
+             completedTarget?.Dispose();
+             if (width < 1 || height < 1 || pixels.Length < checked(width * height))
+                 throw new InvalidOperationException($"SDL_GPU screenshot returned invalid dimensions {width}x{height}.");
+-            var center = pixels[checked((height / 2) * width + width / 2)];
+-            var corner = pixels[0];
+-            var topLeft = pixels[14 * width + 14];
+-            var topRight = pixels[14 * width + 26];
+-            var bottomLeft = pixels[26 * width + 14];
+-            var bottomRight = pixels[26 * width + 26];
+-            var toneMapped = width == 128;
+-            var bloomProbe = pixels[(height / 2) * width + Math.Min(width - 1, width / 2 + 20)];
+-            var ssaoEdgeProbe = pixels[52 * width + 46];
+-            var ssaoInteriorProbe = pixels[52 * width + 24];
++            Bgra8 ReadPixel(int x, int y)
++            {
++                var row = backend == GraphicsBackend.OpenGL ? height - 1 - y : y;
++                return pixels[checked(row * width + x)];
++            }
++            var center = ReadPixel(width / 2, height / 2);
++            var corner = ReadPixel(0, 0);
++            var topLeft = ReadPixel(14, 14);
++            var topRight = ReadPixel(26, 14);
++            var bottomLeft = ReadPixel(14, 26);
++            var bottomRight = ReadPixel(26, 26);
++            var toneMapped = backend == GraphicsBackend.SDLGpuVulkan && width == 128;
++            var bloomProbe = ReadPixel(Math.Min(width - 1, width / 2 + 20), height / 2);
++            var ssaoEdgeProbe = ReadPixel(46, 52);
++            var ssaoInteriorProbe = ReadPixel(24, 52);
+             var whiteGlyphPixels = 0;
+             var limeGlyphPixels = 0;
+             for (var y = 8; y < Math.Min(height, 34); y++)
+             for (var x = 64; x < Math.Min(width, 96); x++)
+             {
+-                var pixel = pixels[y * width + x];
++                var pixel = ReadPixel(x, y);
+                 if (x < 76 && pixel.R > 180 && pixel.G > 180 && pixel.B > 180)
+                     whiteGlyphPixels++;
+                 if (x >= 76 && pixel.G > 150 && pixel.R < 80 && pixel.B < 80)
+@@ -153,7 +161,7 @@
+                 whiteGlyphPixels < 4 || limeGlyphPixels < 4 ||
+                 toneMapped && (bloomProbe.G < 2 || ssaoEdgeProbe.R + 2 >= ssaoInteriorProbe.R))
+                 throw new InvalidOperationException(
+-                    $"SDL_GPU 2D UI readback at {width}x{height}: center {center}, corner {corner}, " +
++                    $"Render-context 2D UI readback at {width}x{height}: center {center}, corner {corner}, " +
+                     $"textured quadrants TL {topLeft}, TR {topRight}, BL {bottomLeft}, BR {bottomRight}; " +
+                     $"white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
+                     $"bloom probe {bloomProbe}, SSAO edge/interior {ssaoEdgeProbe}/{ssaoInteriorProbe}; " +
+@@ -162,8 +170,8 @@
+             if (phase == 0)
+             {
+                 if (width != 96 || height != 64)
+-                    throw new InvalidOperationException($"Initial SDL_GPU screenshot size was {width}x{height}, expected 96x64.");
+-                Console.WriteLine($"SDL_GPU Renderer2D solid/textured draws and readback passed at {width}x{height}: " +
++                    throw new InvalidOperationException($"Initial render-context screenshot size was {width}x{height}, expected 96x64.");
++                Console.WriteLine($"Renderer2D solid/textured draws and readback passed at {width}x{height}: " +
+                                   $"center {center}, texture TL {topLeft}, TR {topRight}, BL {bottomLeft}, " +
+                                   $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}.");
+                 phase = 1;
+@@ -173,8 +181,8 @@
+                 return;
+             }
+             if (phase != 3 || width != 128 || height != 80)
+-                throw new InvalidOperationException($"Resized SDL_GPU screenshot size was {width}x{height}, expected 128x80.");
+-            Console.WriteLine($"SDL_GPU resized HDR/Bloom/SMAA Renderer2D/readback passed at {width}x{height}: " +
++                throw new InvalidOperationException($"Resized render-context screenshot size was {width}x{height}, expected 128x80.");
++            Console.WriteLine($"Resized render-context Renderer2D/readback passed at {width}x{height}: " +
+                               $"center {center}, texture TL {topLeft}, TR {topRight}, BL {bottomLeft}, " +
+                               $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
+                               $"bloom probe {bloomProbe}, SSAO edge/interior {ssaoEdgeProbe}/{ssaoInteriorProbe}.");
+@@ -186,24 +194,26 @@
+ 
+         private void DrawUiProbe()
+         {
++            var advancedPipeline = backend == GraphicsBackend.SDLGpuVulkan && phase == 2;
++            var aaMode = backend == GraphicsBackend.OpenGL ? AntialiasMode.MSAA2x : AntialiasMode.SMAALow;
+             activeAntialiasTarget = new AntialiasTarget(RenderContext, Width,
+-                RenderContext.DrawableSize.Y, AntialiasMode.SMAALow, hdrOutput: phase == 2,
+-                ssao: phase == 2);
+-            activeAntialiasTarget.BloomEnabled = phase == 2;
++                RenderContext.DrawableSize.Y, aaMode, hdrOutput: advancedPipeline,
++                ssao: advancedPipeline);
++            activeAntialiasTarget.BloomEnabled = advancedPipeline;
+             activeAntialiasTarget.BloomThreshold = 0.5f;
+             activeAntialiasTarget.BloomStrength = 1f;
+             activeAntialiasTarget.BloomRadius = 2f;
+             activeAntialiasTarget.SsaoRadius = 50f;
+             activeAntialiasTarget.SsaoStrength = 4f;
+             activeAntialiasTarget.SsaoBias = 0.0001f;
+-            if (phase == 2)
++            if (advancedPipeline)
+                 activeAntialiasTarget.GpuSubpassMarker = (pass, result) =>
+                 {
+                     if (pass == SystemRenderSubpass.ScreenSpaceAmbientOcclusion &&
+                         result == SystemRenderSubpassEvent.End)
+                         ssaoPassEnds++;
+                 };
+-            if (phase == 2)
++            if (advancedPipeline)
+             {
+                 RenderContext.RenderTarget = activeAntialiasTarget.SsaoDepthTarget
+                     ?? throw new InvalidOperationException("SDL_GPU HDR/Bloom/SSAO target did not expose its depth texture.");
+@@ -213,14 +223,15 @@
+                 ClearDepthRegion(new Rectangle(80, 12, 32, 56), 0.35f);
+             }
+             RenderContext.RenderTarget = activeAntialiasTarget;
+-            RenderContext.ClearColor = phase == 2 ? Color4.Black : expected;
++            RenderContext.ClearColor = advancedPipeline ? Color4.Black : expected;
+             RenderContext.ClearAll();
+             var drawList = RenderContext.Renderer2D.CreateDrawList();
+             BuiltRichText? sceneText = null;
+-            if (phase == 2)
+-            {
+-                drawList.FillRectangle(new Rectangle(0, 0, Width, RenderContext.DrawableSize.Y),
+-                    new Color4(0.18f, 0.18f, 0.18f, 1f));
++            if (advancedPipeline || backend == GraphicsBackend.OpenGL)
++            {
++                if (advancedPipeline)
++                    drawList.FillRectangle(new Rectangle(0, 0, Width, RenderContext.DrawableSize.Y),
++                        new Color4(0.18f, 0.18f, 0.18f, 1f));
+                 sceneText = AddTexturedAndRichTextUi(drawList);
+             }
+             drawList.FillRectangle(new Rectangle(Width / 2 - 12,
+@@ -230,10 +241,13 @@
+             RenderContext.RenderTarget = null;
+             activeAntialiasTarget.BlitToScreen(Point.Zero);
+ 
+-            var uiDrawList = RenderContext.Renderer2D.CreateDrawList();
+-            var overlayText = AddTexturedAndRichTextUi(uiDrawList);
+-            uiDrawList.Render();
+-            overlayText.Dispose();
++            if (backend == GraphicsBackend.SDLGpuVulkan)
++            {
++                var uiDrawList = RenderContext.Renderer2D.CreateDrawList();
++                var overlayText = AddTexturedAndRichTextUi(uiDrawList);
++                uiDrawList.Render();
++                overlayText.Dispose();
++            }
+         }
+ 
+         private void ClearDepthRegion(Rectangle region, float depth)
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -615,6 +615,11 @@
+             Environment.ExitCode = SdlGpuContextSmoke.Run();
+             return;
+         }
++        if (args.Length == 1 && args[0] == "--gl-render-context-smoke")
++        {
++            Environment.ExitCode = SdlGpuContextSmoke.Run(GraphicsBackend.OpenGL);
++            return;
++        }
+         if (args.Length == 1 && args[0] == "--sdl-gpu-smoke")
+         {
+             Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
+@@ -831,6 +836,7 @@
+             Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (standalone capture after 120 fixed particle-render updates with deterministic per-effect randomness)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-context-smoke (live IRenderContext clear, presentation, and screenshot readback)");
++            Console.WriteLine("       Renderer backend diagnostic: --gl-render-context-smoke (OpenGL Renderer2D, text, texture, and screenshot readback)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dds-upload-smoke (compressed two-mip DDS upload and retirement test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1916,10 +1916,33 @@
+ The migration remains open. Native SDL3 discovery is environment-dependent and
+ currently falls back to SDL2 when the library is unavailable; packaged runtime
+ availability has not been checked on each supported OS. A focused SDL3/OpenGL
+-Renderer2D comparison drew its solid-color probe but missed the synthetic
+-texture and rich-text probes. Diagnose that path before claiming OpenGL parity.
+-Remaining work: make the SDL3 runtime dependency explicit in packaging and
+-startup diagnostics, verify SDL3/OpenGL textured UI and text on supported
+-platforms, and retire the SDL2 fallback only after platform coverage is
+-established. See [SDL3 OpenGL lifecycle checkpoint]
++Renderer2D comparison now passes its solid and four-quadrant texture probes plus
++regular and bold-italic rich text at 96×64 and after resize to 128×80. The
++initial apparent failure was a probe-coordinate error: OpenGL returns
++bottom-up `ReadPixels` rows, while SDL_GPU readback is top-down. The probe now
++normalizes those coordinates. Retail-scene visual parity and cross-platform
++runtime packaging remain open. See [SDL3 OpenGL lifecycle checkpoint]
+ (evidence/renderer/sdl3-opengl-renderer-lifecycle-20261101.md).
++
++### SDL3 data and audio feasibility (2026-11-01)
++
++The SDL3 binding includes IOStream and audio-device/audio-stream API declarations
++inside disabled `SDL3_FULL` sections, so those APIs are not yet available to the
++active managed code. The client VFS already exposes seekable .NET `Stream`
++providers and composes loose folders, ZIP, LRPK and NAP overlays. SDL3 IOStream
++could back a raw-filesystem provider or platform path lookup, but it cannot
++replace the archive/NAP providers and no current limitation shows a benefit
++over the existing VFS boundary. Keep SDL3 IO as an optional provider candidate;
++first identify a platform-specific path or storage requirement that the current
++providers cannot satisfy.
++
++Audio is a larger port. `AudioManager` owns an OpenAL audio thread, spatial
++position/velocity/direction and cone attenuation, listener orientation and
++Doppler, queued streaming sources, and OpenAL device-recovery extensions. SDL3
++audio streams provide device management and format conversion, but not that 3D
++mixing/source model. A replacement would need a mixer, spatialization, streaming,
++looping, gain controls, device recovery and audio-focused runtime comparisons.
++Treat it as a separate backend project; keep OpenAL as the proven backend until
++an SDL3 audio prototype demonstrates feature and latency parity. The source
++audit is recorded in [SDL3 data/audio feasibility]
++(evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+--- a/docs/evidence/renderer/sdl3-opengl-renderer-lifecycle-20261101.md
++++ b/docs/evidence/renderer/sdl3-opengl-renderer-lifecycle-20261101.md
+@@ -13,12 +13,20 @@
+ passed. This confirms that SDL3 can run the current OpenGL render-target path on
+ this Linux host.
+ 
+-The SDL3/Vulkan `--sdl-gpu-context-smoke` was also rerun after the OpenGL
+-diagnostic attempt. Renderer2D solid and textured draws, rich-text glyphs,
+-minimize/restore, and resized HDR/Bloom/SSAO/SMAA readback all passed. The
+-synthetic OpenGL Renderer2D comparison did not pass: it drew the solid probe,
+-but its texture and rich-text probes were absent. That result is not accepted as
+-OpenGL/SDL3 Renderer2D parity evidence and remains a focused investigation item.
++The `--gl-render-context-smoke` compares the same four texture quadrants, solid
++rectangle and two rich-text spans on SDL3/OpenGL. It uses an MSAA target and
++normalizes the pixel lookup for OpenGL's bottom-up `ReadPixels` rows. Both the
++96×64 initial readback and 128×80 post-minimize/restore readback passed; the
++first measured 26 white and 44 lime glyph pixels, and the resized frame measured
++21 white and 44 lime glyph pixels. The initial failed probe sampled OpenGL rows
++as if they were top-down. Correcting the probe orientation resolved the apparent
++missing texture/text; no renderer change was needed.
++
++The SDL3/Vulkan `--sdl-gpu-context-smoke` was also rerun. Renderer2D solid and
++textured draws, rich-text glyphs, minimize/restore, and resized
++HDR/Bloom/SSAO/SMAA readback all passed. Pixel evidence is shared by the
++SDL3/OpenGL/Vulkan diagnostic but does not constitute retail-scene visual or
++performance parity.
+ 
+ SDL3 selection depends on the native `SDL3` library being discoverable. Without
+ it, `GameConfiguration.SDL()` currently falls back to SDL2. The completed
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -751,3 +751,4 @@
+ | 2814 | Smoke SDL_GPU window minimize, clear and restore |
+ | 2815 | Smoke OpenGL window minimize, clear and restore |
+ | 2816 | Record SDL3 OpenGL renderer lifecycle and migration checkpoint |
++| 2817 | Verify SDL3 OpenGL Renderer2D and audit SDL3 data/audio migration |
+--- a/patches/series
++++ b/patches/series
+@@ -659,3 +659,4 @@
+ client 2814-smoke-sdl-gpu-window-minimize-restore.patch
+ client 2815-smoke-opengl-window-minimize-restore.patch
+ client 2816-record-sdl3-opengl-renderer-checkpoint.patch
++client 2817-verify-sdl3-opengl-renderer2d-and-audio-data-roadmap.patch
+--- /dev/null
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -0,0 +1,44 @@
++# SDL3 data and audio feasibility audit (2026-11-01)
++
++## Data access
++
++`LibreLancer.Data.IO.FileSystem` resolves assets through `IFileProvider.Open`,
++which returns managed `Stream` instances. Providers currently include loose
++directories and archive/container-backed sources; the newer NAP provider also
++needs priority and overlay behavior. `GameDataManager.GetAudioStream` already
++uses this same VFS boundary for audio assets.
++
++SDL3 exposes `SDL_IOStream` file and memory functions, but the corresponding
++bindings in `src/LibreLancer.Base/SDL/SDL3.cs` are inside disabled `SDL3_FULL`
++blocks. Enabling them could support a raw filesystem provider or SDL-owned
++base/preference paths. It would not replace ZIP, LRPK or NAP providers, and no
++current platform-specific I/O gap was identified that would justify routing all
++game-data reads through SDL. Revisit this if a concrete platform storage or
++packaging requirement needs SDL's path APIs.
++
++## Audio
++
++`LibreLancer.Media.AudioManager` owns a dedicated audio thread and uses OpenAL
++sources and buffers. Its active behavior includes 2D and 3D sounds, positional
++velocity/direction, listener orientation, reference/max distance, cone gain,
++Doppler, streaming buffer queues, per-category gain and device-disconnect
++recovery through OpenAL extensions.
++
++SDL3 provides audio devices, audio streams, format conversion, queueing and
++callbacks, but not a replacement for the current spatial source/mixer model.
++The SDL3 audio bindings are also currently disabled in `SDL3.cs`. A true SDL3
++backend would need a software mixer or equivalent source layer, spatialization,
++streaming/loop behavior, gain controls, device recovery, and latency/runtime
++comparison against OpenAL. This is feasible as a separate backend prototype,
++but it is not a drop-in API substitution. Retain OpenAL until an SDL3 prototype
++demonstrates feature parity and stable latency.
++
++## Recommended next steps
++
++1. Record a concrete SDL3 path/storage requirement before adding a new VFS
++   provider; preserve the existing archive and NAP overlay order.
++2. Prototype SDL3 audio behind the existing audio-manager boundary. Start with
++   device lifecycle and one-shots, then add looping and streamed music before
++   spatial sound and device-loss recovery.
++3. Compare decoded samples, loop continuity, 3D attenuation, device changes and
++   output latency against the current OpenAL backend on each target OS.

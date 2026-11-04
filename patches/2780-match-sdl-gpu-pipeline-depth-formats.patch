@@ -1,0 +1,180 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -129,3 +129,9 @@
+ depth-target usage and report their selected texel size accurately. SDL documents
+ that D24/D32 support varies by device and recommends querying formats before
+ creation ([SDL_GPUTextureFormat](https://wiki.libsdl.org/SDL3/SDL_GPUTextureFormat)).
++
++Patch 2780 carries the selected attachment format into pipeline creation and
++includes it in the pipeline-cache key. Without this, a device that selected
++D24 or D16 would still receive a pipeline declaring D32, so the fallback would
++not be usable for depth-tested draws. Depth-disabled pipelines omit the depth
++format; depth-enabled draws require an attachment format from the active target.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -714,3 +714,4 @@
+ | 2777 | Add SDL_GPU offscreen render-target sessions |
+ | 2778 | Blit SDL_GPU offscreen targets in-frame |
+ | 2779 | Select SDL_GPU depth formats per device |
++| 2780 | Match SDL_GPU pipeline depth formats to attachments |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -622,3 +622,4 @@
+ client 2777-add-sdl-gpu-offscreen-render-target-sessions.patch
+ client 2778-blit-sdl-gpu-render-targets.patch
+ client 2779-select-sdl-gpu-depth-formats-per-device.patch
++client 2780-match-sdl-gpu-pipeline-depth-formats.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+@@ -13,6 +13,7 @@
+     private readonly SDL3GpuFrame frame;
+     private readonly SDL3GpuGraphicsPipelineCache pipelines;
+     private readonly SDL3.SDL_GPUTextureFormat colorFormat;
++    private readonly SDL3.SDL_GPUTextureFormat depthFormat;
+     private readonly SDL3GpuRenderTarget2D? target;
+     private GraphicsState state;
+     private bool hasState;
+@@ -28,6 +29,7 @@
+         this.frame = frame ?? throw new ArgumentNullException(nameof(frame));
+         this.pipelines = pipelines ?? throw new ArgumentNullException(nameof(pipelines));
+         this.target = target;
++        depthFormat = target?.GpuDepthFormat ?? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
+         if (colorFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
+             throw new ArgumentOutOfRangeException(nameof(colorFormat));
+         this.colorFormat = colorFormat;
+@@ -61,10 +63,12 @@
+                      ?? throw new InvalidOperationException("SDL_GPU draw state requires an SDL_GPU shader.");
+         if ((state.DepthEnabled || state.DepthWrite) && (target == null || !target.HasDepth))
+             throw new NotSupportedException("SDL_GPU draw state enables depth without an attached depth target.");
++        if ((state.DepthEnabled || state.DepthWrite) && depthFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
++            throw new NotSupportedException("SDL_GPU draw state enables depth without a compatible depth format.");
+         var pipelineState = SDL3GpuPipelineState.FromGraphicsState(in state);
+         var vertexLayout = SDL3GpuVertexInputLayout.From(vertexType);
+         var pipeline = pipelines.GetOrCreate(shader.VertexHandle, shader.FragmentHandle,
+-            colorFormat, in pipelineState, vertexLayout, primitiveType);
++            colorFormat, in pipelineState, vertexLayout, primitiveType, depthFormat);
+         pass.BindPipeline(pipeline.Handle);
+         shader.PushUniforms(frame.CommandBuffer);
+ 
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
+@@ -24,7 +24,8 @@
+     public static unsafe SDL3GpuGraphicsPipeline Create(IntPtr device, IntPtr vertexShader,
+         IntPtr fragmentShader, SDL3GpuWorkQueue workQueue, SDL3.SDL_GPUTextureFormat colorFormat,
+         in SDL3GpuPipelineState pipelineState, SDL3GpuVertexInputLayout? vertexLayout = null,
+-        PrimitiveTypes primitiveType = PrimitiveTypes.TriangleList)
++        PrimitiveTypes primitiveType = PrimitiveTypes.TriangleList,
++        SDL3.SDL_GPUTextureFormat depthFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -35,6 +36,11 @@
+         ArgumentNullException.ThrowIfNull(workQueue);
+         if (colorFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
+             throw new ArgumentOutOfRangeException(nameof(colorFormat));
++        var usesDepth = pipelineState.DepthTest || pipelineState.DepthWrite;
++        if (usesDepth && depthFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
++            throw new ArgumentOutOfRangeException(nameof(depthFormat), "Depth-enabled pipelines require a depth attachment format.");
++        if (!usesDepth)
++            depthFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
+ 
+         var layout = vertexLayout ?? DefaultProbeVertexLayout();
+         if (layout.Stride == 0 || layout.Attributes == null)
+@@ -90,10 +96,8 @@
+                 {
+                     color_target_descriptions = &colorTarget,
+                     num_color_targets = 1,
+-                    depth_stencil_format = pipelineState.DepthTest || pipelineState.DepthWrite
+-                        ? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+-                        : SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID,
+-                    has_depth_stencil_target = pipelineState.DepthTest || pipelineState.DepthWrite
++                    depth_stencil_format = depthFormat,
++                    has_depth_stencil_target = usesDepth
+                 }
+             };
+             var handle = SDL3.SDL_CreateGPUGraphicsPipeline(device, info);
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipelineCache.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipelineCache.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipelineCache.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipelineCache.cs
+@@ -27,16 +27,20 @@
+ 
+     public SDL3GpuGraphicsPipeline GetOrCreate(IntPtr vertexShader, IntPtr fragmentShader,
+         SDL3.SDL_GPUTextureFormat colorFormat, in SDL3GpuPipelineState state,
+-        SDL3GpuVertexInputLayout? vertexLayout = null, PrimitiveTypes primitiveType = PrimitiveTypes.TriangleList)
++        SDL3GpuVertexInputLayout? vertexLayout = null, PrimitiveTypes primitiveType = PrimitiveTypes.TriangleList,
++        SDL3.SDL_GPUTextureFormat depthFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+     {
+         CheckThread();
+         ObjectDisposedException.ThrowIf(disposed, this);
+-        var key = new PipelineKey(vertexShader, fragmentShader, colorFormat, state, vertexLayout, primitiveType);
++        var usesDepth = state.DepthTest || state.DepthWrite;
++        if (!usesDepth)
++            depthFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
++        var key = new PipelineKey(vertexShader, fragmentShader, colorFormat, depthFormat, state, vertexLayout, primitiveType);
+         if (pipelines.TryGetValue(key, out var existing))
+             return existing;
+ 
+         var created = SDL3GpuGraphicsPipeline.Create(device, vertexShader, fragmentShader,
+-            workQueue, colorFormat, in state, vertexLayout, primitiveType);
++            workQueue, colorFormat, in state, vertexLayout, primitiveType, depthFormat);
+         pipelines.Add(key, created);
+         return created;
+     }
+@@ -69,6 +73,7 @@
+         private readonly IntPtr vertexShader;
+         private readonly IntPtr fragmentShader;
+         private readonly SDL3.SDL_GPUTextureFormat colorFormat;
++        private readonly SDL3.SDL_GPUTextureFormat depthFormat;
+         private readonly SDL3GpuPipelineState state;
+         private readonly uint stride;
+         private readonly PrimitiveTypes primitiveType;
+@@ -76,12 +81,13 @@
+         private readonly int hashCode;
+ 
+         public PipelineKey(IntPtr vertexShader, IntPtr fragmentShader,
+-            SDL3.SDL_GPUTextureFormat colorFormat, SDL3GpuPipelineState state,
++            SDL3.SDL_GPUTextureFormat colorFormat, SDL3.SDL_GPUTextureFormat depthFormat, SDL3GpuPipelineState state,
+             SDL3GpuVertexInputLayout? layout, PrimitiveTypes primitiveType)
+         {
+             this.vertexShader = vertexShader;
+             this.fragmentShader = fragmentShader;
+             this.colorFormat = colorFormat;
++            this.depthFormat = depthFormat;
+             this.state = state;
+             this.primitiveType = primitiveType;
+             stride = layout?.Stride ?? 0;
+@@ -91,6 +97,7 @@
+             hash.Add(vertexShader);
+             hash.Add(fragmentShader);
+             hash.Add(colorFormat);
++            hash.Add(depthFormat);
+             hash.Add(state);
+             hash.Add(primitiveType);
+             hash.Add(stride);
+@@ -114,7 +121,7 @@
+                 return true;
+             if (other is null || hashCode != other.hashCode ||
+                 vertexShader != other.vertexShader || fragmentShader != other.fragmentShader ||
+-                colorFormat != other.colorFormat || state != other.state || primitiveType != other.primitiveType ||
++                colorFormat != other.colorFormat || depthFormat != other.depthFormat || state != other.state || primitiveType != other.primitiveType ||
+                 stride != other.stride)
+                 return false;
+             if (attributes == null || other.attributes == null)
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderTarget2D.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderTarget2D.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderTarget2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderTarget2D.cs
+@@ -24,6 +24,9 @@
+     public SDL3.SDL_GPUTextureFormat GpuColorFormat => HasColor
+         ? colorTexture.Resource.Format
+         : SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
++    public SDL3.SDL_GPUTextureFormat GpuDepthFormat => depthOnly
++        ? colorTexture.Resource.Format
++        : depthBuffer?.Resource.Format ?? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
+     internal SDL3GpuTexture ColorTextureResource => colorTexture.Resource;
+     internal bool HasActiveSession => activeSession != null;
+ 

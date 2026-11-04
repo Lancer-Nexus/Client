@@ -1,0 +1,354 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -200,6 +200,15 @@
+ created through the backend's dedicated multisample API; native OpenGL
+ resize/resolve validation remains outstanding.
+ 
++Patch 2726 adds a dedicated mode-selected multisample scene resource with an
++explicit color-resolve-source contract. The allocation plan now resolves the
++selected sample count and scene format before asking the active backend to
++create its coupled color/depth target. `AntialiasTarget` retains that target
++set as the owner, and memory reporting uses the backend estimate. Null-backend
++tests cover 2x, 4x and 8x sample selection at odd framebuffer dimensions.
++They do not validate GL storage formats, actual resolve pixels, resize
++replacement, or native GPU retirement; those checks remain open.
++
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+ or NAP visual check.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -644,7 +644,9 @@
+    Ausgabeziel, Patch 2723 die eigenständigen Bloom-Ziele und Patch 2724 die
+    MSAA-Resolve- sowie SMAA-Tonemap-Ziele in den Ressourcenplan. Patch 2725
+    migriert auch HDR-/LDR-/SMAA-Szenenziele samt separatem D24-Depth-Backing.
+-   Noch direkt über die Backend-API läuft das multisamplefähige Szenenziel.
++   Patch 2726 ergänzt das multisamplefähige Szenenziel mit gewählter Samplezahl
++   und Format als Planressource; das Backend erzeugt weiterhin sein gekoppeltes
++   Multisample-Color/Depth-Target und meldet dessen Speicherbedarf.
+    Native OpenGL-Resize-/Resolve-Abnahme, weitere Subressourcen wie Mip-/Layer-
+    Bereiche sowie GPU-Synchronisierung und sichere Freigabe nach letztem
+    GPU-Zugriff bleiben offen. SDL_GPU besitzt weiterhin nur einen separaten
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 562 Client entries, five Protocol patches and two
++The active series contains 563 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -660,3 +660,4 @@
+ | 2723 | Route standalone Bloom execution through planned targets |
+ | 2724 | Allocate antialias resolve and tone-map outputs through the plan |
+ | 2725 | Allocate antialias scene color and depth through the plan |
++| 2726 | Allocate the multisample scene target through the plan |
+--- a/patches/series
++++ b/patches/series
+@@ -568,3 +568,4 @@
+ client 2723-route-standalone-bloom-through-planned-targets.patch
+ client 2724-allocate-antialias-outputs-through-render-resource-plan.patch
+ client 2725-allocate-antialias-scene-and-depth-through-render-plan.patch
++client 2726-allocate-multisample-scene-through-render-plan.patch
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -39,7 +39,7 @@
+             SystemRenderAttachmentFormat.RgbaImplementationDefined,
+         _ => SystemRenderAttachmentFormat.MultisampleColor
+     };
+-    public long EstimatedMemoryBytes => (msaa?.EstimatedMemoryBytes ?? 0) +
++    public long EstimatedMemoryBytes => (msaaTargets?.EstimatedMemoryBytes ?? 0) +
+         (postProcess?.EstimatedMemoryBytes ?? 0) +
+         (sceneTargets?.EstimatedMemoryBytes ?? 0) +
+         (smaaResourceTargets?.EstimatedMemoryBytes ?? 0) +
+@@ -58,6 +58,7 @@
+     private RenderTarget2D? ldrScene;
+     private RenderTarget2D? ldrResolve;
+     private SystemRenderResourceTargetSet? ssaoDepthTargets;
++    private SystemRenderResourceTargetSet? msaaTargets;
+     private SystemRenderResourceTargetSet? antialiasOutputTargets;
+     private PostProcessPipeline? postProcess;
+     private SystemRenderResourceTargetSet? smaaResourceTargets;
+@@ -88,12 +89,17 @@
+             }
+             else if (mode >= AntialiasMode.MSAA2x)
+             {
+-                msaa = ownedResources.Own(renderContext.Backend.CreateMultisampleTarget(width, height, mode switch
++                var samples = mode switch
+                 {
+                     AntialiasMode.MSAA4x => 4,
+                     AntialiasMode.MSAA8x => 8,
+                     _ => 2
+-                }, hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
++                };
++                msaaTargets = ownedResources.Own(CreateAntialiasMultisampleTarget(
++                    renderContext, width, height, samples,
++                    hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
++                msaa = msaaTargets.GetMultisampleTarget(
++                    SystemRenderResourceId.AntialiasMultisampleSceneColor);
+                 Target = msaa;
+             }
+             else if (mode == AntialiasMode.None)
+@@ -171,6 +177,29 @@
+         return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents,
+             targetCreated: null, allocationFailure: null,
+             formatOverride: id => id == SystemRenderResourceId.AntialiasSceneColor ? sceneFormat : null);
++    }
++
++    internal static SystemRenderResourceTargetSet CreateAntialiasMultisampleTarget(
++        RenderContext renderContext, int width, int height, int samples, SurfaceFormat sceneFormat)
++    {
++        var graph = new SystemRenderPassGraph();
++        var resource = SystemRenderResource.AntialiasMultisampleSceneColor;
++        graph.AddResourceAction("Antialias multisample scene", static () => { },
++            SystemRenderResource.None, resource, SystemRenderResource.None,
++            SystemRenderResource.None, 0);
++        graph.AddResourceAction("Antialias multisample resolve", static () => { }, resource,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, 1);
++        var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes());
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents,
++            targetCreated: null, allocationFailure: null,
++            formatOverride: id => id == SystemRenderResourceId.AntialiasMultisampleSceneColor
++                ? sceneFormat
++                : null,
++            sampleCountOverride: id => id == SystemRenderResourceId.AntialiasMultisampleSceneColor
++                ? samples
++                : null);
+     }
+ 
+     internal static SystemRenderResourceTargetSet CreateAntialiasOutputTargets(
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -47,7 +47,8 @@
+     AntialiasLdrResolveColor = 1 << 23,
+     AntialiasToneMappedLdrColor = 1 << 24,
+     AntialiasSceneColor = 1 << 25,
+-    AntialiasSceneDepth = 1 << 26
++    AntialiasSceneDepth = 1 << 26,
++    AntialiasMultisampleSceneColor = 1 << 27
+ }
+ 
+ public enum SystemRenderTargetRole
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -68,14 +68,16 @@
+     {
+         if (description.Owner != SystemRenderResourceOwner.Renderer ||
+             description.Resolve is not (SystemRenderResourceResolveBehavior.None or
+-                SystemRenderResourceResolveBehavior.ColorResolveDestination) ||
++                SystemRenderResourceResolveBehavior.ColorResolveDestination or
++                SystemRenderResourceResolveBehavior.ColorResolveSource) ||
+             description.BackingCount != 1)
+             return false;
+ 
+         var colorTarget = description.Aspect == SystemRenderResourceAspect.Color &&
+             (description.Usage & SystemRenderResourceUsage.ColorAttachment) != 0 &&
+             description.Resolve is SystemRenderResourceResolveBehavior.None or
+-                SystemRenderResourceResolveBehavior.ColorResolveDestination &&
++                SystemRenderResourceResolveBehavior.ColorResolveDestination or
++                SystemRenderResourceResolveBehavior.ColorResolveSource &&
+             description.Extent is SystemRenderResourceExtentKind.Framebuffer or
+                 SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled;
+         var sampleableDepthTarget = description.Aspect == SystemRenderResourceAspect.Depth &&
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
+@@ -188,7 +188,12 @@
+         Describe(SystemRenderResourceId.AntialiasSceneDepth, SystemRenderResourceOwner.Renderer,
+             SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Depth,
+             SystemRenderResourceUsage.DepthStencilAttachment,
+-            SystemRenderAttachmentFormat.Depth24, SystemRenderSampleCount.Single)
++            SystemRenderAttachmentFormat.Depth24, SystemRenderSampleCount.Single),
++        Describe(SystemRenderResourceId.AntialiasMultisampleSceneColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.ResolveSource,
++            SystemRenderAttachmentFormat.MultisampleColor, SystemRenderSampleCount.ModeSelected,
++            SystemRenderResourceResolveBehavior.ColorResolveSource)
+     ];
+ 
+     static SystemRenderResourceMetadata()
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+@@ -31,7 +31,8 @@
+     AntialiasLdrResolveColor,
+     AntialiasToneMappedLdrColor,
+     AntialiasSceneColor,
+-    AntialiasSceneDepth
++    AntialiasSceneDepth,
++    AntialiasMultisampleSceneColor
+ }
+ 
+ /// <summary>
+@@ -155,6 +156,8 @@
+         SystemRenderResourceId.AntialiasToneMappedLdrColor => SystemRenderResource.AntialiasToneMappedLdrColor,
+         SystemRenderResourceId.AntialiasSceneColor => SystemRenderResource.AntialiasSceneColor,
+         SystemRenderResourceId.AntialiasSceneDepth => SystemRenderResource.AntialiasSceneDepth,
++        SystemRenderResourceId.AntialiasMultisampleSceneColor =>
++            SystemRenderResource.AntialiasMultisampleSceneColor,
+         _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.")
+     };
+ }
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.Collections.Generic;
++using LibreLancer.Graphics.Backends;
+ 
+ namespace LibreLancer.Graphics;
+ 
+@@ -11,14 +12,17 @@
+ public sealed class SystemRenderResourceTargetSet : IDisposable
+ {
+     private readonly Dictionary<SystemRenderResourceId, RenderTarget2D> targets;
++    private readonly Dictionary<SystemRenderResourceId, IMultisampleTarget> multisampleTargets;
+     private readonly Dictionary<SystemRenderResourceId, DepthBuffer> depthBuffers;
+     private readonly RenderResourceScope ownedResources;
+     private bool disposed;
+ 
+     private SystemRenderResourceTargetSet(Dictionary<SystemRenderResourceId, RenderTarget2D> targets,
++        Dictionary<SystemRenderResourceId, IMultisampleTarget> multisampleTargets,
+         Dictionary<SystemRenderResourceId, DepthBuffer> depthBuffers, RenderResourceScope ownedResources)
+     {
+         this.targets = targets;
++        this.multisampleTargets = multisampleTargets;
+         this.depthBuffers = depthBuffers;
+         this.ownedResources = ownedResources;
+     }
+@@ -33,6 +37,10 @@
+             foreach (var target in targets.Values)
+                 if (countedTargets.Add(target))
+                     total = checked(total + target.Texture.EstimatedTextureMemory);
++            var countedMultisample = new HashSet<IMultisampleTarget>();
++            foreach (var target in multisampleTargets.Values)
++                if (countedMultisample.Add(target))
++                    total = checked(total + target.EstimatedMemoryBytes);
+             var countedDepth = new HashSet<DepthBuffer>();
+             foreach (var depth in depthBuffers.Values)
+                 if (countedDepth.Add(depth))
+@@ -49,12 +57,14 @@
+         SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents,
+         Action<RenderTarget2D>? targetCreated,
+         Func<SystemRenderResourceId, Exception?>? allocationFailure = null,
+-        Func<SystemRenderResourceId, SurfaceFormat?>? formatOverride = null)
++        Func<SystemRenderResourceId, SurfaceFormat?>? formatOverride = null,
++        Func<SystemRenderResourceId, int?>? sampleCountOverride = null)
+     {
+         ArgumentNullException.ThrowIfNull(context);
+         ArgumentNullException.ThrowIfNull(plan);
+         var scope = new RenderResourceScope();
+         var targets = new Dictionary<SystemRenderResourceId, RenderTarget2D>();
++        var multisampleTargets = new Dictionary<SystemRenderResourceId, IMultisampleTarget>();
+         var depthBuffers = new Dictionary<SystemRenderResourceId, DepthBuffer>();
+         var sharedDepths = new Dictionary<(SystemRenderResource Depth, SystemRenderResource Stencil),
+             (DepthBuffer Buffer, int Width, int Height)>();
+@@ -69,6 +79,24 @@
+                 var members = GetSlotMembers(plan, slot);
+                 if (members.Length == 0)
+                     throw new InvalidOperationException($"Allocation slot {slot} has no logical resources.");
++
++                if (IsMultisampleColor(description))
++                {
++                    ValidateMultisampleDescription(description);
++                    var samples = sampleCountOverride?.Invoke(members[0]) ?? 0;
++                    if (samples < 2)
++                        throw new NotSupportedException(
++                            $"Render resource '{description.Id}' requires a selected multisample count of at least two.");
++                    var multisampleFormat = formatOverride?.Invoke(members[0]) ??
++                        throw new NotSupportedException(
++                            $"Render resource '{description.Id}' requires a multisample color format override.");
++                    var multisampleTarget = scope.Own(Allocate(members[0],
++                        () => context.Backend.CreateMultisampleTarget(
++                            dimensions.Width, dimensions.Height, samples, multisampleFormat), allocationFailure));
++                    foreach (var member in members)
++                        multisampleTargets.Add(member, multisampleTarget);
++                    continue;
++                }
+ 
+                 if (IsSampleableDepthTexture(description))
+                 {
+@@ -126,7 +154,7 @@
+                     targets.Add(member, target);
+                 targetCreated?.Invoke(target);
+             }
+-            return new SystemRenderResourceTargetSet(targets, depthBuffers, scope);
++            return new SystemRenderResourceTargetSet(targets, multisampleTargets, depthBuffers, scope);
+         }
+         catch (Exception constructionError)
+         {
+@@ -168,6 +196,15 @@
+             : throw new KeyNotFoundException($"Render resource '{resource}' has no allocated color target.");
+     }
+ 
++    internal IMultisampleTarget GetMultisampleTarget(SystemRenderResourceId resource)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        return multisampleTargets.TryGetValue(resource, out var target)
++            ? target
++            : throw new KeyNotFoundException(
++                $"Render resource '{resource}' has no allocated multisample target.");
++    }
++
+     public DepthBuffer GetDepthBuffer(SystemRenderResourceId resource)
+     {
+         ObjectDisposedException.ThrowIf(disposed, this);
+@@ -188,6 +225,7 @@
+         finally
+         {
+             targets.Clear();
++            multisampleTargets.Clear();
+             depthBuffers.Clear();
+         }
+     }
+@@ -205,6 +243,23 @@
+     private static bool IsSampleableDepthTexture(SystemRenderResourceDescription description) =>
+         description.Aspect == SystemRenderResourceAspect.Depth &&
+         description.Format == SystemRenderAttachmentFormat.DepthTexture;
++
++    private static bool IsMultisampleColor(SystemRenderResourceDescription description) =>
++        description.Aspect == SystemRenderResourceAspect.Color &&
++        description.Format == SystemRenderAttachmentFormat.MultisampleColor;
++
++    private static void ValidateMultisampleDescription(SystemRenderResourceDescription description)
++    {
++        var requiredUsage = SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.ResolveSource;
++        if (!IsMultisampleColor(description) ||
++            description.Extent != SystemRenderResourceExtentKind.Framebuffer ||
++            (description.Usage & requiredUsage) != requiredUsage ||
++            description.Samples != SystemRenderSampleCount.ModeSelected ||
++            description.Resolve != SystemRenderResourceResolveBehavior.ColorResolveSource ||
++            description.BackingCount != 1)
++            throw new NotSupportedException(
++                $"Render resource '{description.Id}' is not a supported mode-selected multisample color target.");
++    }
+ 
+     private static void ValidateDepthTextureDescription(SystemRenderResourceDescription description)
+     {
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -445,6 +445,23 @@
+         Assert.Equal(640, target.Width);
+         Assert.Equal(360, target.Height);
+         Assert.NotNull(target.Target);
++    }
++
++    [Theory]
++    [InlineData(AntialiasMode.MSAA2x, 2)]
++    [InlineData(AntialiasMode.MSAA4x, 4)]
++    [InlineData(AntialiasMode.MSAA8x, 8)]
++    public void AntialiasMultisampleTargetUsesTheAllocationPlan(AntialiasMode mode, int samples)
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var target = new AntialiasTarget(context, 1279, 719, mode);
++
++        Assert.Equal(samples, target.Samples);
++        Assert.NotNull(target.Target);
++        Assert.True(target.EstimatedMemoryBytes > 0);
++        Assert.Equal(SystemRenderResourceResolveBehavior.ColorResolveSource,
++            SystemRenderResourceMetadata.Get(
++                SystemRenderResourceId.AntialiasMultisampleSceneColor).Resolve);
+     }
+ 
+     [Fact]

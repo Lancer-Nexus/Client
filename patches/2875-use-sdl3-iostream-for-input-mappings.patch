@@ -1,0 +1,169 @@
+--- a/src/LibreLancer.Base/SDL/SDLIOStream.cs
++++ b/src/LibreLancer.Base/SDL/SDLIOStream.cs
+@@ -37,14 +37,27 @@
+     [LibraryImport(nativeLibName)]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+     internal static partial UIntPtr SDL_ReadIO(IntPtr context, IntPtr ptr, UIntPtr size);
++
++    [LibraryImport(nativeLibName, EntryPoint = "SDL_WriteIO")]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial UIntPtr SDL_WriteIOStream(IntPtr context, IntPtr ptr, UIntPtr size);
++
++    [LibraryImport(nativeLibName, EntryPoint = "SDL_FlushIO")]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial SDLBool SDL_FlushIOStream(IntPtr context);
+ }
+ 
+ /// <summary>Read-only managed stream backed by an SDL3 IOStream.</summary>
+ public sealed unsafe class SDLIOStream : Stream
+ {
+     private IntPtr handle;
++    private readonly FileAccess access;
+ 
+-    private SDLIOStream(IntPtr handle) => this.handle = handle;
++    private SDLIOStream(IntPtr handle, FileAccess access)
++    {
++        this.handle = handle;
++        this.access = access;
++    }
+ 
+     /// <summary>
+     /// Opens a file through SDL3 when available, preserving the normal file stream
+@@ -56,19 +69,35 @@
+         {
+             var io = SDL3.SDL_IOFromFile(path, "rb");
+             if (io != IntPtr.Zero)
+-                return new SDLIOStream(io);
++                return new SDLIOStream(io, FileAccess.Read);
+         }
+ 
+         return File.OpenRead(path);
++    }
++
++    /// <summary>
++    /// Creates or truncates a file through SDL3 when available, preserving the
++    /// normal file stream fallback for tools and deployments without SDL3.
++    /// </summary>
++    public static Stream OpenWrite(string path)
++    {
++        if (SDL3.Supported)
++        {
++            var io = SDL3.SDL_IOFromFile(path, "wb");
++            if (io != IntPtr.Zero)
++                return new SDLIOStream(io, FileAccess.Write);
++        }
++
++        return File.Create(path);
+     }
+ 
+     private IntPtr Handle => handle != IntPtr.Zero
+         ? handle
+         : throw new ObjectDisposedException(nameof(SDLIOStream));
+ 
+-    public override bool CanRead => handle != IntPtr.Zero;
++    public override bool CanRead => handle != IntPtr.Zero && (access & FileAccess.Read) != 0;
+     public override bool CanSeek => handle != IntPtr.Zero;
+-    public override bool CanWrite => false;
++    public override bool CanWrite => handle != IntPtr.Zero && (access & FileAccess.Write) != 0;
+ 
+     public override long Length
+     {
+@@ -102,6 +131,7 @@
+ 
+     public override int Read(Span<byte> buffer)
+     {
++        if (!CanRead) throw new NotSupportedException("This SDL IOStream is not readable.");
+         fixed (byte* ptr = buffer)
+         {
+             var read = SDL3.SDL_ReadIO(Handle, (IntPtr)ptr, (UIntPtr)buffer.Length).ToUInt64();
+@@ -124,9 +154,38 @@
+         return position;
+     }
+ 
+-    public override void Flush() { }
++    public override void Write(byte[] buffer, int offset, int count)
++    {
++        ArgumentNullException.ThrowIfNull(buffer);
++        ArgumentOutOfRangeException.ThrowIfNegative(offset);
++        ArgumentOutOfRangeException.ThrowIfNegative(count);
++        if (offset > buffer.Length - count) throw new ArgumentException("Invalid buffer range.");
++        Write(buffer.AsSpan(offset, count));
++    }
++
++    public override void Write(ReadOnlySpan<byte> buffer)
++    {
++        if (!CanWrite) throw new NotSupportedException("This SDL IOStream is not writable.");
++        fixed (byte* ptr = buffer)
++        {
++            var written = 0;
++            while (written < buffer.Length)
++            {
++                var remaining = (UIntPtr)(uint)(buffer.Length - written);
++                var count = SDL3.SDL_WriteIOStream(Handle, (IntPtr)(ptr + written), remaining).ToUInt64();
++                if (count == 0 || count > (ulong)(buffer.Length - written))
++                    throw new IOException("SDL3 could not write the complete IOStream buffer.");
++                written += (int)count;
++            }
++        }
++    }
++
++    public override void Flush()
++    {
++        if (CanWrite && !SDL3.SDL_FlushIOStream(Handle))
++            throw new IOException("SDL3 could not flush the IOStream.");
++    }
+     public override void SetLength(long value) => throw new NotSupportedException();
+-    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+ 
+     protected override void Dispose(bool disposing)
+     {
+--- a/src/LibreLancer/Input/InputMap.cs
++++ b/src/LibreLancer/Input/InputMap.cs
+@@ -81,7 +81,7 @@
+     public void LoadMapping()
+     {
+         if (!File.Exists(FilePath)) return;
+-        using var stream = File.OpenRead(FilePath);
++        using var stream = SDLIOStream.OpenRead(FilePath);
+         for (int i = 0; i < Actions.Length; i++) Actions[i] = new InputBinding();
+         foreach (var section in IniFile.ParseFile(FilePath, stream))
+         {
+@@ -110,6 +110,8 @@
+                     Actions[i].Secondary.ToInt32());
+             }
+         }
+-        File.WriteAllText(FilePath, builder.ToString());
++        using var stream = SDLIOStream.OpenWrite(FilePath);
++        using var writer = new StreamWriter(stream);
++        writer.Write(builder);
+     }
+ }
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -503,8 +503,10 @@
+   LancerEdit und NAP-Diagnosen reichen `SDLIOStream.OpenRead` bis zum
+   chunkweisen NAP-Payload-Lesen durch, während Server und Packaging-CLI ihren
+   `FileStream`-Standard behalten. Der aktive Manifest- und NAP-Payloadpfad
+-  wurde mit einem
+-  verifizierten QA-Paket geprüft. Der synthetische Vergleich zeigt bei großen
++  wurde mit einem verifizierten QA-Paket geprüft. Das Client-Keymap-Format liest
++  und schreibt jetzt ebenfalls über `SDLIOStream`, mit `FileStream`-Fallback
++  außerhalb von SDL3 und unveränderter UTF-8-/Truncate-Semantik. Der synthetische
++  Vergleich zeigt bei großen
+   sequentiellen Reads Gleichstand, bei zufälligen Reads aber Nachteile für
+   SDLIOStream; weitere Umstellungen brauchen daher einen konkreten Verbraucher.
+ - [x] SDL3-Audio-Machbarkeit für `AudioManager` untersucht: Decoder-Streaming,
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -810,3 +810,4 @@
+ | 2872 | Identify OpenGL sampler-unit conflicts on draw failure |
+ | 2873 | Preserve DXC combined-image bindings in OpenGL sampler metadata |
+ | 2874 | Record required render-pass write validation as complete in the roadmap |
++| 2875 | Use SDL3 IOStream for client input-map reads and writes |
+--- a/patches/series
++++ b/patches/series
+@@ -718,3 +718,4 @@
+ client 2872-identify-opengl-sampler-unit-conflicts.patch
+ client 2873-preserve-gl-sampled-image-bindings.patch
+ client 2874-record-render-pass-required-write-completion.patch
++client 2875-use-sdl3-iostream-for-input-mappings.patch

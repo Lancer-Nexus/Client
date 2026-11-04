@@ -1,0 +1,342 @@
+diff --git a/src/LibreLancer.Base/Game.cs b/src/LibreLancer.Base/Game.cs
+--- a/src/LibreLancer.Base/Game.cs
++++ b/src/LibreLancer.Base/Game.cs
+@@ -172,6 +172,8 @@
+     {
+         frozenTime ??= impl.TotalTime;
+     }
++
++    protected void UnfreezeTimeForCapture() => frozenTime = null;
+     public double TimerTick => impl.TimerTick;
+     public string Title
+     {
+diff --git a/src/LibreLancer/Fx/ParticleEffectInstance.cs b/src/LibreLancer/Fx/ParticleEffectInstance.cs
+--- a/src/LibreLancer/Fx/ParticleEffectInstance.cs
++++ b/src/LibreLancer/Fx/ParticleEffectInstance.cs
+@@ -17,9 +17,66 @@
+     public static class FxRandom
+     {
+         private static int seed = Environment.TickCount;
+-
+         private static readonly ThreadLocal<Random> random = new(() => new Random(Interlocked.Increment(ref seed)));
+-        public static float NextFloat(float min, float max) => random.Value!.NextFloat(min, max);
++        [ThreadStatic] private static Random? instanceRandom;
++        private static int captureSeed;
++        private static int captureActive;
++
++        public static void BeginDeterministicCapture(int seed)
++        {
++            Volatile.Write(ref captureSeed, seed);
++            Volatile.Write(ref captureActive, 1);
++        }
++
++        public static void EndDeterministicCapture() => Volatile.Write(ref captureActive, 0);
++
++        public static Random? CreateInstanceRandom(string nickname, Vector3 position)
++        {
++            if (Volatile.Read(ref captureActive) == 0)
++                return null;
++
++            unchecked
++            {
++                uint hash = 2166136261;
++                void Add(uint value)
++                {
++                    for (var i = 0; i < 4; i++)
++                    {
++                        hash = (hash ^ (byte)value) * 16777619;
++                        value >>= 8;
++                    }
++                }
++
++                Add((uint)Volatile.Read(ref captureSeed));
++                foreach (var character in nickname.ToUpperInvariant())
++                {
++                    hash = (hash ^ (byte)character) * 16777619;
++                    hash = (hash ^ (byte)(character >> 8)) * 16777619;
++                }
++                Add((uint)BitConverter.SingleToInt32Bits(position.X));
++                Add((uint)BitConverter.SingleToInt32Bits(position.Y));
++                Add((uint)BitConverter.SingleToInt32Bits(position.Z));
++                return new Random((int)(hash & 0x7FFFFFFF));
++            }
++        }
++
++        public readonly struct InstanceRandomScope : IDisposable
++        {
++            private readonly Random? previous;
++
++            internal InstanceRandomScope(Random? current)
++            {
++                previous = instanceRandom;
++                instanceRandom = Volatile.Read(ref captureActive) != 0 ? current : null;
++            }
++
++            public void Dispose() => instanceRandom = previous;
++        }
++
++        public static InstanceRandomScope UseInstanceRandom(Random? current) => new(current);
++
++        public static float NextFloat(float min, float max) =>
++            (instanceRandom ?? random.Value!).NextFloat(min, max);
+     }
+ 
+     public struct EmitterState
+@@ -54,6 +111,7 @@
+         private HashSet<int>? activeChildParticleScratch;
+         private List<(int Appearance, int Particle)>? staleChildEffectScratch;
+         private int nextParticleId;
++        private Random? captureRandom;
+ 
+         public Matrix4x4[] NodeTransforms;
+         public Matrix4x4[] EmitterParticleSpawnTransforms;
+@@ -99,6 +157,7 @@
+         public void Reset()
+         {
+             globaltime = 0;
++            captureRandom = null;
+             Buffer.Reset();
+             Array.Clear(Emitters);
+             childEffects.Clear();
+@@ -344,6 +403,8 @@
+             }
+ 
+             Position = Vector3.Transform(Vector3.Zero, transform);
++            captureRandom ??= FxRandom.CreateInstanceRandom(Effect.Nickname, Position);
++            using var randomScope = FxRandom.UseInstanceRandom(captureRandom);
+             lasttime = globaltime;
+             globaltime += delta;
+ 
+diff --git a/src/LibreLancer/FreelancerGame.cs b/src/LibreLancer/FreelancerGame.cs
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -9,6 +9,7 @@
+ using System.Threading;
+ using System.Threading.Tasks;
+ using LibreLancer.Graphics;
++using LibreLancer.Fx;
+ using LibreLancer.Input;
+ using LibreLancer.Interface;
+ using LibreLancer.Media;
+@@ -58,14 +59,48 @@
+         public bool StartInvulnerableOnLaunch { get; set; }
+         public bool PauseAfterSpaceLoad { get; set; }
+         public string? ScreenshotOnFirstSpaceFrame { get; set; }
++        public bool DeterministicSpaceFrameCapture { get; set; }
+         public bool CaptureTimeFrozen { get; private set; }
++        public bool DeterministicCaptureWarmup { get; private set; }
+         private bool screenshotOnFirstSpaceFrameQueued;
+-        private int screenshotSpaceFrameDelay;
+         private int shadowAbCaptureStage;
+         private int shadowAbCaptureDelay;
+         private bool shadowAbOriginalShadows;
++        public const int CaptureParticleFrameTarget = 120;
++        private int screenshotSpaceFrameDelay;
++        public int CaptureParticleFrames { get; private set; }
+         public long DroppedSimulationTicks { get; private set; }
+ 
++        public bool RecordCaptureParticleFrame()
++        {
++            if (!DeterministicSpaceFrameCapture || CaptureTimeFrozen)
++                return false;
++            if (CaptureParticleFrames < CaptureParticleFrameTarget)
++                CaptureParticleFrames++;
++            if (CaptureParticleFrames < CaptureParticleFrameTarget)
++                return false;
++            FreezeCaptureScene();
++            return true;
++        }
++
++        public void BeginCaptureWarmup() => DeterministicCaptureWarmup = true;
++
++        private void FreezeCaptureScene()
++        {
++            DeterministicCaptureWarmup = false;
++            FreezeCaptureTime();
++        }
++
++        public void CompleteDeterministicCapture()
++        {
++            if (!DeterministicSpaceFrameCapture)
++                return;
++            FxRandom.EndDeterministicCapture();
++            DeterministicSpaceFrameCapture = false;
++            CaptureTimeFrozen = false;
++            UnfreezeTimeForCapture();
++        }
++
+         public void RecordDroppedSimulationTicks(long count)
+         {
+             if (count > 0)
+@@ -74,6 +109,13 @@
+                     : DroppedSimulationTicks + count;
+         }
+ 
++        public bool IsSpaceFrameCaptureReady()
++        {
++            if (DeterministicSpaceFrameCapture)
++                return CaptureTimeFrozen;
++            return ++screenshotSpaceFrameDelay >= 120;
++        }
++
+         public void FreezeCaptureTime()
+         {
+             if (ScreenshotOnFirstSpaceFrame is null || CaptureTimeFrozen)
+@@ -273,7 +315,7 @@
+             if (!screenshotOnFirstSpaceFrameQueued && ScreenshotOnFirstSpaceFrame is { } screenshotPath &&
+                 drawnState is SpaceGameplay spaceCapture && spaceCapture.IsReadyForSpaceFrameCapture &&
+                 !spaceCapture.CaptureFadeActive && currentState == drawnState &&
+-                ++screenshotSpaceFrameDelay >= 120)
++                IsSpaceFrameCaptureReady())
+             {
+                 screenshotOnFirstSpaceFrameQueued = true;
+                 try
+@@ -289,6 +331,12 @@
+                 {
+                     FLLog.Error("Screenshot", $"Could not prepare first space-game frame capture: {e.Message}");
+                 }
++                finally
++                {
++                    if (drawnState is SpaceGameplay spaceGameplay)
++                        spaceGameplay.ResumeAfterCapture();
++                    CompleteDeterministicCapture();
++                }
+             }
+ 			if (shadowAbReady && shadowAbCaptureStage < 5 &&
+ 				(shadowAbCaptureStage > 0 || ++shadowAbCaptureDelay >= 120))
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -1,4 +1,4 @@
+-// MIT License - Copyright (c) Callum McGing
++﻿// MIT License - Copyright (c) Callum McGing
+ // This file is subject to the terms and conditions defined in
+ // LICENSE, which is part of this source code package
+ 
+@@ -538,9 +538,8 @@
+                 systemAnnouncementDelay = 5;
+             GC.Collect();
+             updateStartDelay = 3;
+-            if (Game.PauseAfterSpaceLoad && !session.Multiplayer)
++            if (Game.PauseAfterSpaceLoad && !session.Multiplayer && !Game.DeterministicSpaceFrameCapture)
+             {
+-                Game.FreezeCaptureTime();
+                 paused = true;
+                 session.Pause();
+                 FLLog.Info("Game", "Paused standalone simulation after space load");
+@@ -1407,7 +1406,6 @@
+ 
+                 world.Update(paused ? 0 : FixedDelta);
+                 UpdateTransientShipEffects(FixedDelta);
+-
+                 if (session.Update())
+                 {
+                     return;
+@@ -1453,7 +1451,8 @@
+             var fraction = accum / updateInterval;
+ 
+             world.UpdateInterpolation((float)fraction);
+-            UpdateCamera(delta);
++            if (!Game.CaptureTimeFrozen && !Game.DeterministicCaptureWarmup)
++                UpdateCamera(delta);
+         }
+ 
+         private LookAtCamera undockCamera = new()
+@@ -1706,6 +1705,16 @@
+             }
+         }
+ 
++        internal void ResumeAfterCapture()
++        {
++            if (!captureSimulationPaused)
++                return;
++            captureSimulationPaused = false;
++            paused = false;
++            session.Resume();
++            FLLog.Info("Game", "Resumed standalone simulation after particle capture");
++        }
++
+         internal string CaptureDiagnosticSummary()
+         {
+             var ship = player.Transform;
+@@ -2548,6 +2557,7 @@
+ 
+         // RigidBody debugDrawBody;
+         private int waitObjectiveFrames = 120;
++        private bool captureSimulationPaused;
+ 
+         public override unsafe void Draw(double delta)
+         {
+@@ -2644,6 +2654,16 @@
+                 }
+             }
+ 
++            if (Game.DeterministicSpaceFrameCapture && !paused && updateStartDelay == 0)
++            {
++                paused = true;
++                captureSimulationPaused = true;
++                session.Pause();
++                accum = 0;
++                Game.BeginCaptureWarmup();
++                FLLog.Info("Game", "Paused standalone simulation before deterministic particle capture warm-up");
++            }
++
+             if (waitObjectiveFrames > 0)
+             {
+                 waitObjectiveFrames--;
+@@ -2656,7 +2676,14 @@
+             }
+ 
+             UpdateWaypointRenderStyle();
+-            world.RenderUpdate(Game.CaptureTimeFrozen ? 0 : delta);
++            var renderDelta = Game.CaptureTimeFrozen
++                ? 0
++                : Game.DeterministicSpaceFrameCapture ? 1.0 / 60.0 : delta;
++            world.RenderUpdate(renderDelta);
++            if (Game.DeterministicSpaceFrameCapture && Game.RecordCaptureParticleFrame())
++            {
++                FLLog.Info("Game", $"Froze particle capture scene after {Game.CaptureParticleFrames} fixed render updates");
++            }
+             sysrender.DebugRenderer.StartFrame(Game.RenderContext);
+ 
+             sysrender.Draw(Game.RenderContext.CurrentViewport.Width, Game.RenderContext.CurrentViewport.Height);
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -1,4 +1,4 @@
+-// MIT License - Copyright (c) Callum McGing
++﻿// MIT License - Copyright (c) Callum McGing
+ // This file is subject to the terms and conditions defined in
+ // LICENSE, which is part of this source code package
+ 
+@@ -13,6 +13,7 @@
+ using LibreLancer.Data.IO;
+ using LibreLancer.Data.Schema;
+ using LibreLancer.Graphics;
++using LibreLancer.Fx;
+ using LibreLancer.Graphics.Vertices;
+ using LibreLancer;
+ using LibreLancer.Platforms;
+@@ -777,7 +778,7 @@
+             Console.WriteLine("Usage: lancer [configuration-path] [--new-game | --load-save <savegame.fl>]");
+             Console.WriteLine("       Standalone test option: --invulnerable=on|off (local embedded server only)");
+             Console.WriteLine("       Standalone capture option: --pause-after-space-load (freeze simulation without opening the pause menu)");
+-            Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (capture after 120 loaded, non-cutscene frames with render time frozen after load)");
++            Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (standalone capture after 120 fixed particle-render updates with deterministic per-effect randomness)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+@@ -914,8 +915,12 @@
+                 LoadSaveOnLaunch = loadSavePath,
+                 StartInvulnerableOnLaunch = startInvulnerable,
+                 PauseAfterSpaceLoad = pauseAfterSpaceLoad,
+-                ScreenshotOnFirstSpaceFrame = screenshotOnSpaceFrame
++                ScreenshotOnFirstSpaceFrame = screenshotOnSpaceFrame,
++                DeterministicSpaceFrameCapture = screenshotOnSpaceFrame is not null &&
++                    string.IsNullOrWhiteSpace(cfg.ClusterGatewayUrl)
+             };
++            if (game.DeterministicSpaceFrameCapture)
++                FxRandom.BeginDeterministicCapture(0x4C4E5801);
+ #if DEBUG
+             game.DebugLoginEmail = email;
+             game.DebugLoginPassword = password;

@@ -1,0 +1,120 @@
+--- a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
++++ b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+@@ -52,6 +52,14 @@
+     [LibraryImport(nativeLibName)]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+     internal static partial int SDL_GetAudioStreamQueued(IntPtr stream);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial SDLBool SDL_SetAudioStreamGain(IntPtr stream, float gain);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial float SDL_GetAudioStreamGain(IntPtr stream);
+ 
+     [LibraryImport(nativeLibName)]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+@@ -203,6 +211,14 @@
+             streamB = SDL3.SDL_CreateAudioStream(ref inputB, ref output);
+             if (streamB == IntPtr.Zero)
+                 throw new InvalidOperationException($"Creating SDL audio source B failed: {SDL3.SDL_GetError()}");
++            const float sourceGainA = 0.5f;
++            const float sourceGainB = 0.0f;
++            if (!SDL3.SDL_SetAudioStreamGain(streamA, sourceGainA) ||
++                !SDL3.SDL_SetAudioStreamGain(streamB, sourceGainB))
++                throw new InvalidOperationException($"Setting SDL audio source gains failed: {SDL3.SDL_GetError()}");
++            if (Math.Abs(SDL3.SDL_GetAudioStreamGain(streamA) - sourceGainA) > 0.001f ||
++                Math.Abs(SDL3.SDL_GetAudioStreamGain(streamB) - sourceGainB) > 0.001f)
++                throw new InvalidOperationException("SDL audio stream gain readback did not match the requested values.");
+             if (!SDL3.SDL_BindAudioStream(device, streamA))
+                 throw new InvalidOperationException($"Binding SDL audio source A failed: {SDL3.SDL_GetError()}");
+             boundA = true;
+@@ -297,15 +313,19 @@
+                 throw new InvalidOperationException($"Removing SDL audio postmix probe failed: {SDL3.SDL_GetError()}");
+             postmixRegistered = false;
+             GC.KeepAlive(postmixCallback);
+-            if (probe.Frames < outputRate / 4 || probe.Power440 < 10_000 || probe.Power660 < 10_000)
+-                throw new InvalidOperationException($"Mixed postmix readback did not contain both tones: " +
++            if (probe.Frames < outputRate / 4 || probe.Power440 < 10_000)
++                throw new InvalidOperationException($"Mixed postmix readback did not contain the active tone: " +
+                     $"frames={probe.Frames}, 440Hz power={probe.Power440:F0}, 660Hz power={probe.Power660:F0}.");
++            if (probe.Power440 < 10_000 || probe.Power660 > probe.Power440 * 0.001)
++                throw new InvalidOperationException($"Muted SDL stream remained audible or the active stream was lost: " +
++                    $"440Hz power={probe.Power440:F0}, 660Hz power={probe.Power660:F0}.");
+ 
+             Console.WriteLine($"SDL3 multi-stream mixer smoke passed: device={device}, " +
+-                              $"sourceA=440Hz/Float32/44100Hz/{bytesA}B/{chunksA} chunks, " +
+-                              $"sourceB=660Hz/Signed16/22050Hz/{bytesB}B/{chunksB} chunks, " +
++                              $"sourceA=440Hz/Float32/44100Hz/gain={sourceGainA:F2}/{bytesA}B/{chunksA} chunks, " +
++                              $"sourceB=660Hz/Signed16/22050Hz/gain={sourceGainB:F2}/{bytesB}B/{chunksB} chunks, " +
+                               $"output=Float32/2ch/{outputRate}Hz, postmixFrames={probe.Frames}, " +
+                               $"tonePower=({probe.Power440:F0},{probe.Power660:F0}), " +
++                              $"mutedTonePower={probe.Power660:F0}, " +
+                               $"drained=({remainingA},{remainingB}).");
+             return 0;
+         }
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -40,8 +40,10 @@
+    platforms, especially small-file and random-seek workloads.
+ 2. Prototype SDL3 audio behind the existing audio-manager boundary. Device,
+    incremental decode/feed, repeated-loop queueing and a two-source device mix
+-   are covered; next add category/source gain and compare loop, device-switch
+-   and latency behavior before spatial sound and device-loss recovery.
++   are covered; SDL stream gain/readback and source muting are now covered at
++   the SDL API level. Next map per-instance/category gains into AudioManager
++   and compare loop, device-switch and latency behavior before spatial sound
++   and device-loss recovery.
+ 3. Compare decoded samples, loop continuity, 3D attenuation, device changes and
+    output latency against the current OpenAL backend on each target OS.
+ 
+@@ -93,12 +95,17 @@
+ float buffer at both source frequencies. The 2026-11-01 dummy-driver run
+ captured 24,576 frames, with Goertzel powers 5,760,190 at 440 Hz and 3,239,895
+ at 660 Hz; both source queues drained to zero. This is direct software-mixer
+-evidence, not an acoustic or hardware-latency test. It does not check
+-AudioManager integration, category gain, spatialization, doppler, hotplug,
+-music transitions or perceptual loop quality. The postmix API is documented at
++evidence, not an acoustic or hardware-latency test. The follow-up smoke sets
++source A to gain 0.50 and source B to gain 0.00, checks both gain readbacks,
++and confirms from the postmix that the 440 Hz tone remains while the muted
++660 Hz tone falls to near zero (power 3,292,147 versus 34 across 24,576
++frames). This verifies SDL stream gain and mute behavior, but not AudioManager
++integration or category-gain combination. Spatialization, doppler, hotplug,
++music transitions, physical output and perceptual loop quality also remain
++unverified. The postmix API is documented at
+ [`SDL_SetAudioPostmixCallback`](https://wiki.libsdl.org/SDL3/SDL_SetAudioPostmixCallback).
+ 
+-The bindings are declared in a focused file instead of enabling the generated
+-`SDL3_FULL` audio header block, which also exposes unrelated APIs. No SDL3
+-IOStream provider was added: current VFS streams already feed the Freelancer
+-audio decoder and preserve ZIP/LRPK/NAP overlay semantics.
++The bindings are declared in focused files instead of enabling the generated
++`SDL3_FULL` audio header block, which also exposes unrelated APIs. Patch 2829
++adds SDL3 IOStream access for loose-directory VFS files; ZIP/LRPK/NAP providers
++retain their existing archive streams and overlay semantics.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1984,8 +1984,12 @@
+ measures both 440-Hz and 660-Hz components in SDL's postmix buffer; both queues
+ drain to zero. This confirms SDL's automatic multi-stream software mix under
+ the dummy driver, but not the production AudioManager path, physical output,
+-device recovery or OpenAL parity. The source audit is recorded in [SDL3
+-data/audio feasibility]
++device recovery or OpenAL parity. The follow-up mixer run sets SDL source A to
++gain 0.50 and source B to 0.00, reads the gains back, and confirms the active
++440-Hz tone remains while the muted 660-Hz tone drops to near zero in postmix
++(3,292,147 versus 34 power). This verifies stream-level gain/mute controls;
++AudioManager category gain and integration remain open. The source audit is
++recorded in [SDL3 data/audio feasibility]
+ (evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+ 
+ ### Linux SDL3 bundle build (2026-11-01)
+--- a/patches/series
++++ b/patches/series
+@@ -672,3 +672,4 @@
+ client 2827-smoke-sdl3-audio-decoder-looping.patch
+ client 2828-verify-sdl3-multistream-audio-mixing.patch
+ client 2829-use-sdl3-iostream-for-filesystem-reads.patch
++client 2830-verify-sdl3-audio-stream-gain-and-mute.patch

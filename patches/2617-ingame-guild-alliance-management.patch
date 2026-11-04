@@ -1,0 +1,928 @@
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,13 +1,15 @@
+ # Client patch groups
+ 
+-The active series contains 590 Client patches and two native patches. Each
+-file belongs to one functional bundle; the combined output preserves the
+-integration, upstream compatibility fixes, tests and project documentation.
++The active series contains 597 Client patches, one Protocol patch and two
++native patches. Each file belongs to one functional bundle; the combined output
++preserves the integration, upstream compatibility fixes, tests and project
++documentation.
+ 
+ `base-client-commit`, `base-lancerdecode-commit` and `base-blurgtext-commit`
+ pin the source trees used for reconstruction. Update a pin only while porting
+-the full corresponding overlay. Protocol contracts remain in the Protocol
+-repository and are not duplicated in these bundles.
++the full corresponding overlay. Protocol contract ownership remains in the
++Protocol repository; `protocol`-target patches mirror those additions into the
++Client's pinned Protocol submodule.
+ 
+ | Bundle | Responsibility |
+ |---|---|
+@@ -531,3 +533,5 @@
+ | 2613 | Apply soft-particle depth fade to projectile beams |
+ | 2614 | Record projectile-beam visual QA and depth-fade comparison limits |
+ | 2615 | Document Retail single-player zone-damage import boundary |
++| 2616 | Protocol contracts and compatibility coverage for durable guild/alliance management |
++| 2617 | In-game guild and alliance management backed by Gateway sessions and SQL membership |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -597,3 +597,5 @@
+ client 2613-soft-particle-projectile-beam-depth-fade.patch
+ client 2614-projectile-beam-visual-qa.patch
+ client 2615-document-retail-singleplayer-zone-damage-import-boundary.patch
++protocol 2616-guild-alliance-protocol-contracts.patch
++client 2617-ingame-guild-alliance-management.patch
+diff --git a/src/LibreLancer.Tests/NexusGatewayLoginTests.cs b/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
+--- a/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
++++ b/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
+@@ -27,11 +27,29 @@
+                 TestContext.Current.CancellationToken);
+ 
+             Assert.True(result.LoggedIn);
++            Assert.False(result.GuildAllianceManagementEnabled);
+             Assert.Equal(2, handler.Requests.Count);
+             Assert.Equal("/api/v1/client/version", handler.Requests[0].Path);
+             Assert.Equal("/api/v1/auth/login", handler.Requests[1].Path);
+             Assert.DoesNotContain("secret", handler.Requests[0].Body);
+             Assert.Contains("proof", handler.Requests[1].Body);
++        }
++        finally { Directory.Delete(folder, true); }
++    }
++
++    [Fact]
++    public async Task GuildAllianceManagementRequiresAnAdvertisedGatewayCapability()
++    {
++        var folder = CreateMetadata();
++        try
++        {
++            var handler = new FakeHandler(false, guildAllianceSupported: true);
++            using var client = new NexusGatewayLogin(new Uri("https://gateway.example.test"), folder, handler);
++            var result = await client.LoginAsync("pilot@example.net", "secret",
++                TestContext.Current.CancellationToken);
++
++            Assert.True(result.LoggedIn);
++            Assert.True(result.GuildAllianceManagementEnabled);
+         }
+         finally { Directory.Delete(folder, true); }
+     }
+@@ -348,7 +366,8 @@
+ 
+     private sealed class FakeHandler(bool updateRequired, bool mismatchedTransferTarget = false,
+         bool includeRosterCharacter = true, bool wrongCharacterPlacementSystem = false,
+-        bool unknownRosterSystem = false, bool recoveryFails = false) : HttpMessageHandler
++        bool unknownRosterSystem = false, bool recoveryFails = false,
++        bool guildAllianceSupported = false) : HttpMessageHandler
+     {
+         private bool recoveredSystem;
+         public List<(string Path, string Body)> Requests { get; } = [];
+@@ -360,7 +379,17 @@
+         protected override async Task<HttpResponseMessage> SendAsync(
+             HttpRequestMessage request, CancellationToken cancellationToken)
+         {
+-            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
++            if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/api/v1/capabilities")
++            {
++                var advertised = guildAllianceSupported
++                    ? new[] { "guild_alliance_management_v1" } : Array.Empty<string>();
++                return new HttpResponseMessage(HttpStatusCode.OK)
++                {
++                    Content = new StringContent(JsonSerializer.Serialize(new { capabilities = advertised }),
++                        Encoding.UTF8, "application/json")
++                };
++            }
++            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+             Requests.Add((request.RequestUri!.AbsolutePath, body));
+             var payload = request.RequestUri.AbsolutePath == "/api/v1/client/version"
+                 ? updateRequired
+diff --git a/src/LibreLancer/Client/CGameSession.cs b/src/LibreLancer/Client/CGameSession.cs
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -8,6 +8,7 @@
+ using System.IO;
+ using System.Linq;
+ using System.Numerics;
++using System.Threading;
+ using System.Threading.Tasks;
+ using LibreLancer.Data;
+ using LibreLancer.Data.GameData;
+@@ -22,6 +23,7 @@
+ using LibreLancer.Resources;
+ using LibreLancer.Server;
+ using LibreLancer.World;
++using LancerNexus.Protocol;
+ 
+ namespace LibreLancer.Client;
+ 
+@@ -43,6 +45,10 @@
+     public Dictionary<uint, ulong> BaselinePrices = new();
+     public ChatSource Chats = new();
+     private readonly IPacketConnection connection;
++    private SocialMembershipReadResultV1? socialMembership;
++    private string socialMessage = "";
++    private int socialOperationRunning;
++    private readonly object socialStateLock = new();
+     public long Credits;
+     public NetObjective CurrentObjective;
+     public int CurrentRank;
+@@ -210,6 +216,234 @@
+     public double WorldTime => WorldTick * (1 / 60.0f);
+ 
+     public bool Multiplayer => connection is GameNetClient;
++
++    public bool SocialIdentityAvailable => connection is GameNetClient client &&
++        client.ClusterSessionId != Guid.Empty &&
++        client.ClusterAccountId != Guid.Empty && client.ClusterCharacterId > 0 &&
++        !string.IsNullOrWhiteSpace(client.ClusterGatewayUrl) && !string.IsNullOrWhiteSpace(client.ClusterAccessToken);
++
++    public bool SocialAvailable => connection is GameNetClient client &&
++        client.ClusterGuildAllianceManagementEnabled && SocialIdentityAvailable;
++
++    public LuaCompatibleDictionary SocialView()
++    {
++        var membership = GetSocialMembership();
++        string message;
++        lock (socialStateLock) message = socialMessage;
++        var view = new LuaCompatibleDictionary();
++        var guild = membership?.Guild;
++        var alliance = membership?.Alliance;
++        view.Set("available", SocialAvailable);
++        view.Set("identityAvailable", SocialIdentityAvailable);
++        view.Set("busy", Volatile.Read(ref socialOperationRunning) != 0);
++        view.Set("message", message);
++        view.Set("guildId", guild?.GuildId.ToString("D") ?? "");
++        view.Set("guildName", guild?.Name ?? "");
++        view.Set("guildTag", guild?.Tag ?? "");
++        view.Set("guildRole", guild is null ? 0 : (int)guild.Role);
++        view.Set("guildRevision", guild?.Revision ?? 0);
++        view.Set("allianceId", alliance?.AllianceId.ToString("D") ?? "");
++        view.Set("allianceName", alliance?.Name ?? "");
++        view.Set("allianceRevision", alliance?.Revision ?? 0);
++        view.Set("members", (membership?.GuildMembers ?? []).Select(member =>
++        {
++            var row = new LuaCompatibleDictionary();
++            row.Set("characterId", member.CharacterId);
++            row.Set("name", member.Name);
++            row.Set("role", (int)member.Role);
++            return row;
++        }).ToArray());
++        view.Set("guildInvitations", (membership?.GuildInvitations ?? []).Select(invite =>
++        {
++            var row = new LuaCompatibleDictionary();
++            row.Set("invitationId", invite.InvitationId.ToString("D"));
++            row.Set("guildId", invite.GuildId.ToString("D"));
++            row.Set("guildName", invite.GuildName);
++            row.Set("otherId", invite.OtherCharacterId);
++            row.Set("otherName", invite.OtherCharacterName);
++            row.Set("expiresAtUtc", invite.ExpiresAtUtc.ToString("u"));
++            row.Set("incoming", invite.IsIncoming);
++            return row;
++        }).ToArray());
++        view.Set("allianceGuilds", (membership?.AllianceGuilds ?? []).Select(memberGuild =>
++        {
++            var row = new LuaCompatibleDictionary();
++            row.Set("guildId", memberGuild.GuildId.ToString("D"));
++            row.Set("name", memberGuild.Name);
++            row.Set("tag", memberGuild.Tag);
++            row.Set("memberCount", memberGuild.MemberCount);
++            row.Set("leader", memberGuild.IsLeader);
++            return row;
++        }).ToArray());
++        view.Set("allianceInvitations", (membership?.AllianceInvitations ?? []).Select(invite =>
++        {
++            var row = new LuaCompatibleDictionary();
++            row.Set("invitationId", invite.InvitationId.ToString("D"));
++            row.Set("allianceId", invite.AllianceId.ToString("D"));
++            row.Set("allianceName", invite.AllianceName);
++            row.Set("otherGuildId", invite.OtherGuildId.ToString("D"));
++            row.Set("otherGuildName", invite.OtherGuildName);
++            row.Set("expiresAtUtc", invite.ExpiresAtUtc.ToString("u"));
++            row.Set("incoming", invite.IsIncoming);
++            return row;
++        }).ToArray());
++        return view;
++    }
++
++    public void RefreshSocialMembership() => StartSocialOperation(async (gateway, client, cancellationToken) =>
++    {
++        var result = await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken, client.ClusterAccountId,
++            client.ClusterSessionId, client.ClusterCharacterId, cancellationToken);
++        SetSocialMembership(result);
++        SetSocialMessage("Social-Daten aktualisiert");
++    });
++
++    public void SocialCreateGuild(string name, string tag) => StartSocialOperation(async (gateway, client, cancellationToken) =>
++    {
++        var operationId = Guid.NewGuid();
++        var request = new GuildCreateRequestV1 { CorrelationId = Guid.NewGuid(), OperationId = operationId,
++            AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
++            FounderCharacterId = client.ClusterCharacterId, Name = name.Trim(), Tag = tag.Trim().ToUpperInvariant(),
++            IdempotencyKey = operationId.ToString("N") };
++        var result = await gateway.CreateGuildAsync(client.ClusterAccessToken, request, cancellationToken);
++        SetSocialMessage(result.Status == SocialMutationStatusV1.Applied ? "Gilde erstellt" : result.ReasonCode);
++        SetSocialMembership(await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken, client.ClusterAccountId,
++            client.ClusterSessionId, client.ClusterCharacterId, cancellationToken));
++    });
++
++    public void SocialCreateAlliance(string name) => StartSocialOperation(async (gateway, client, cancellationToken) =>
++    {
++        if (GetSocialMembership()?.Guild is not { Role: GuildRoleV1.Leader } guild)
++            throw new InvalidOperationException("Nur die Gildenleitung kann eine Allianz gründen.");
++        var operationId = Guid.NewGuid();
++        var request = new AllianceCreateRequestV1 { CorrelationId = Guid.NewGuid(), OperationId = operationId,
++            AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
++            ActorCharacterId = client.ClusterCharacterId, GuildId = guild.GuildId, Name = name.Trim(),
++            IdempotencyKey = operationId.ToString("N") };
++        var result = await gateway.CreateAllianceAsync(client.ClusterAccessToken, request, cancellationToken);
++        SetSocialMessage(result.Status == SocialMutationStatusV1.Applied ? "Allianz gegründet" : result.ReasonCode);
++        SetSocialMembership(await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken, client.ClusterAccountId,
++            client.ClusterSessionId, client.ClusterCharacterId, cancellationToken));
++    });
++
++    public void SocialGuildInvite(long targetCharacterId) => RunGuildMutation(GuildMutationKindV1.InviteCharacter,
++        targetCharacterId: targetCharacterId);
++    public void SocialGuildRespond(string invitationId, bool accept)
++    {
++        if (!Guid.TryParse(invitationId, out var parsed)) { SetSocialMessage("Ungültige Einladungs-ID"); return; }
++        RunGuildMutation(accept ? GuildMutationKindV1.AcceptInvitation : GuildMutationKindV1.DeclineInvitation,
++            invitationId: parsed);
++    }
++    public void SocialGuildLeave() => RunGuildMutation(GuildMutationKindV1.Leave);
++    public void SocialGuildRemove(long characterId) => RunGuildMutation(GuildMutationKindV1.RemoveMember,
++        targetCharacterId: characterId);
++    public void SocialGuildSetRole(long characterId, int role) => RunGuildMutation(GuildMutationKindV1.SetMemberRole,
++        targetCharacterId: characterId, targetRole: (GuildRoleV1)role);
++    public void SocialGuildTransfer(long characterId) => RunGuildMutation(GuildMutationKindV1.TransferLeadership,
++        targetCharacterId: characterId);
++    public void SocialGuildDisband() => RunGuildMutation(GuildMutationKindV1.Disband);
++
++    public void SocialAllianceInvite(string guildId)
++    {
++        if (!Guid.TryParse(guildId, out var parsed)) { SetSocialMessage("Ungültige Gilden-ID"); return; }
++        RunAllianceMutation(AllianceMutationKindV1.InviteGuild, targetGuildId: parsed);
++    }
++    public void SocialAllianceRespond(string invitationId, bool accept)
++    {
++        if (!Guid.TryParse(invitationId, out var parsed)) { SetSocialMessage("Ungültige Einladungs-ID"); return; }
++        RunAllianceMutation(accept ? AllianceMutationKindV1.AcceptInvitation : AllianceMutationKindV1.DeclineInvitation,
++            invitationId: parsed);
++    }
++    public void SocialAllianceLeave() => RunAllianceMutation(AllianceMutationKindV1.Leave);
++    public void SocialAllianceRemove(string guildId)
++    {
++        if (!Guid.TryParse(guildId, out var parsed)) { SetSocialMessage("Ungültige Gilden-ID"); return; }
++        RunAllianceMutation(AllianceMutationKindV1.RemoveGuild, targetGuildId: parsed);
++    }
++    public void SocialAllianceTransfer(string guildId)
++    {
++        if (!Guid.TryParse(guildId, out var parsed)) { SetSocialMessage("Ungültige Gilden-ID"); return; }
++        RunAllianceMutation(AllianceMutationKindV1.TransferLeadership, targetGuildId: parsed);
++    }
++    public void SocialAllianceDisband() => RunAllianceMutation(AllianceMutationKindV1.Disband);
++
++    private void RunGuildMutation(GuildMutationKindV1 mutation, long? targetCharacterId = null,
++        Guid? invitationId = null, GuildRoleV1? targetRole = null) => StartSocialOperation(async (gateway, client, cancellationToken) =>
++    {
++        var membership = GetSocialMembership();
++        var isInvitationResponse = mutation is GuildMutationKindV1.AcceptInvitation or GuildMutationKindV1.DeclineInvitation;
++        if (!isInvitationResponse && membership?.Guild is null)
++            throw new InvalidOperationException("Diese Figur ist in keiner Gilde.");
++        var operationId = Guid.NewGuid();
++        var request = new GuildMutationRequestV1 { CorrelationId = Guid.NewGuid(), OperationId = operationId,
++            AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
++            ActorCharacterId = client.ClusterCharacterId, GuildId = isInvitationResponse ? null : membership!.Guild!.GuildId,
++            Mutation = mutation, TargetCharacterId = targetCharacterId, InvitationId = invitationId,
++            TargetRole = targetRole, IdempotencyKey = operationId.ToString("N") };
++        var result = await gateway.MutateGuildAsync(client.ClusterAccessToken, request, cancellationToken);
++        SetSocialMessage(result.ReasonCode);
++        SetSocialMembership(await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken, client.ClusterAccountId,
++            client.ClusterSessionId, client.ClusterCharacterId, cancellationToken));
++    });
++
++    private void RunAllianceMutation(AllianceMutationKindV1 mutation, Guid? targetGuildId = null,
++        Guid? invitationId = null) => StartSocialOperation(async (gateway, client, cancellationToken) =>
++    {
++        var membership = GetSocialMembership();
++        if (membership?.Guild is not { } guild) throw new InvalidOperationException("Diese Figur ist in keiner Gilde.");
++        var operationId = Guid.NewGuid();
++        var request = new AllianceMutationRequestV1 { CorrelationId = Guid.NewGuid(), OperationId = operationId,
++            AccountId = client.ClusterAccountId, SessionId = client.ClusterSessionId,
++            ActorCharacterId = client.ClusterCharacterId, ActorGuildId = guild.GuildId,
++            AllianceId = mutation is AllianceMutationKindV1.AcceptInvitation or AllianceMutationKindV1.DeclineInvitation
++                ? null : membership.Alliance?.AllianceId,
++            Mutation = mutation, TargetGuildId = targetGuildId, InvitationId = invitationId,
++            IdempotencyKey = operationId.ToString("N") };
++        var result = await gateway.MutateAllianceAsync(client.ClusterAccessToken, request, cancellationToken);
++        SetSocialMessage(result.ReasonCode);
++        SetSocialMembership(await gateway.ReadSocialMembershipAsync(client.ClusterAccessToken, client.ClusterAccountId,
++            client.ClusterSessionId, client.ClusterCharacterId, cancellationToken));
++    });
++
++    private void StartSocialOperation(Func<NexusGatewayLogin, GameNetClient, System.Threading.CancellationToken, Task> operation)
++    {
++        if (!SocialAvailable || connection is not GameNetClient client ||
++            Interlocked.CompareExchange(ref socialOperationRunning, 1, 0) != 0) return;
++        _ = Task.Run(async () =>
++        {
++            string? failure = null;
++            try
++            {
++                await client.RefreshClusterSessionAsync();
++                using var gateway = new NexusGatewayLogin(new Uri(client.ClusterGatewayUrl, UriKind.Absolute));
++                await operation(gateway, client, System.Threading.CancellationToken.None);
++            }
++            catch (Exception error) { failure = error.Message; }
++            finally
++            {
++                Game.QueueUIThread(() =>
++                {
++                    if (failure is not null) SetSocialMessage(failure);
++                    Interlocked.Exchange(ref socialOperationRunning, 0);
++                });
++            }
++        });
++    }
++
++    private SocialMembershipReadResultV1? GetSocialMembership()
++    {
++        lock (socialStateLock) return socialMembership;
++    }
++
++    private void SetSocialMembership(SocialMembershipReadResultV1 value)
++    {
++        lock (socialStateLock) socialMembership = value;
++    }
++
++    private void SetSocialMessage(string value)
++    {
++        lock (socialStateLock) socialMessage = value;
++    }
+ 
+     public string? ClusterInstanceId => (connection as GameNetClient)?.ClusterInstanceId;
+     public string? ClusterSystemId => (connection as GameNetClient)?.ClusterSystemId;
+diff --git a/src/LibreLancer/GameStates/LuaMenu.cs b/src/LibreLancer/GameStates/LuaMenu.cs
+--- a/src/LibreLancer/GameStates/LuaMenu.cs
++++ b/src/LibreLancer/GameStates/LuaMenu.cs
+@@ -571,6 +571,9 @@
+                     client.ClusterAccessToken = result.AccessToken ?? "";
+                     client.ClusterRefreshToken = result.RefreshToken ?? "";
+                     client.ClusterSessionId = result.SessionId ?? Guid.Empty;
++                    client.ClusterAccountId = result.AccountId ?? Guid.Empty;
++                    client.ClusterCharacterId = result.CharacterId ?? 0;
++                    client.ClusterGuildAllianceManagementEnabled = result.GuildAllianceManagementEnabled;
+                     client.ClusterInstanceId = result.InstanceId ?? "";
+                     client.ClusterSystemId = result.SystemId ?? "";
+                     client.ClusterEndpoint = result.GameEndpoint ?? "";
+diff --git a/src/LibreLancer/Net/GameNetClient.cs b/src/LibreLancer/Net/GameNetClient.cs
+--- a/src/LibreLancer/Net/GameNetClient.cs
++++ b/src/LibreLancer/Net/GameNetClient.cs
+@@ -35,6 +35,9 @@
+         public string ClusterAccessToken { get; set; } = "";
+         public string ClusterRefreshToken { get; set; } = "";
+         public Guid ClusterSessionId { get; set; }
++        public Guid ClusterAccountId { get; set; }
++        public long ClusterCharacterId { get; set; }
++        public bool ClusterGuildAllianceManagementEnabled { get; set; }
+         private (IPEndPoint Endpoint, string Ticket)? pendingTransferReconnect;
+         private volatile bool transferReconnecting;
+         public bool IsTransferReconnecting => transferReconnecting;
+diff --git a/src/LibreLancer/Net/NexusGatewayLogin.cs b/src/LibreLancer/Net/NexusGatewayLogin.cs
+--- a/src/LibreLancer/Net/NexusGatewayLogin.cs
++++ b/src/LibreLancer/Net/NexusGatewayLogin.cs
+@@ -18,7 +18,8 @@
+ public sealed record NexusGatewayLoginResult(
+     ClientVersionDecision VersionDecision, string? AccessToken, string? RefreshToken,
+     Guid? SessionId, string? GameEndpoint = null, string? JoinTicket = null,
+-    string? InstanceId = null, string? SystemId = null, Guid? AccountId = null)
++    string? InstanceId = null, string? SystemId = null, Guid? AccountId = null,
++    long? CharacterId = null, bool GuildAllianceManagementEnabled = false)
+ {
+     public bool LoggedIn => AccessToken is not null && SessionId.HasValue;
+     public bool Assigned => GameEndpoint is not null && JoinTicket is not null;
+@@ -87,8 +88,29 @@
+         if (string.IsNullOrWhiteSpace(login.AccessToken) || login.AccountId == Guid.Empty ||
+             login.SessionId == Guid.Empty)
+             throw new InvalidDataException("Gateway login response is incomplete.");
++        var guildAllianceManagementEnabled = await SupportsGuildAllianceManagementAsync(cancellationToken);
+         return new NexusGatewayLoginResult(decision, login.AccessToken, login.RefreshToken, login.SessionId,
+-            AccountId: login.AccountId);
++            AccountId: login.AccountId, GuildAllianceManagementEnabled: guildAllianceManagementEnabled);
++    }
++
++    private async Task<bool> SupportsGuildAllianceManagementAsync(CancellationToken cancellationToken)
++    {
++        try
++        {
++            using var response = await http.GetAsync(new Uri(gateway, "/api/v1/capabilities"), cancellationToken);
++            if (!response.IsSuccessStatusCode) return false;
++            var capabilities = await response.Content.ReadFromJsonAsync<GatewayCapabilities>(
++                cancellationToken: cancellationToken);
++            return capabilities?.Capabilities?.Contains("guild_alliance_management_v1", StringComparer.Ordinal) == true;
++        }
++        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
++        {
++            return false;
++        }
++        catch (Exception error) when (error is HttpRequestException or IOException or JsonException)
++        {
++            return false;
++        }
+     }
+ 
+     public async Task<NexusGatewayLoginResult> LoginAndPlaceAsync(
+@@ -207,7 +229,8 @@
+             GameEndpoint = decision.Endpoint,
+             JoinTicket = decision.JoinTicket,
+             InstanceId = decision.InstanceId,
+-            SystemId = decision.SystemId
++            SystemId = decision.SystemId,
++            CharacterId = characterId
+         };
+     }
+ 
+@@ -234,6 +257,69 @@
+         if (!roster.IsValid() || roster.CorrelationId != request.CorrelationId || !roster.Accepted)
+             throw new InvalidDataException("Gateway character roster response is invalid or rejected.");
+         return roster.Characters;
++    }
++
++    public async Task<SocialMembershipReadResultV1> ReadSocialMembershipAsync(string accessToken, Guid accountId,
++        Guid sessionId, long characterId, CancellationToken cancellationToken = default)
++    {
++        if (string.IsNullOrWhiteSpace(accessToken) || accountId == Guid.Empty || sessionId == Guid.Empty || characterId <= 0)
++            throw new ArgumentException("Gateway social membership identity is incomplete.");
++        var request = new SocialMembershipReadRequestV1
++        {
++            CorrelationId = Guid.NewGuid(), AccountId = accountId, SessionId = sessionId, CharacterId = characterId
++        };
++        if (!request.IsValid()) throw new ArgumentException("Gateway social membership request is invalid.");
++        using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(gateway, "/api/v1/social/membership"));
++        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
++        message.Content = JsonContent.Create(request);
++        using var response = await http.SendAsync(message, cancellationToken);
++        if (response.StatusCode == HttpStatusCode.Unauthorized)
++            throw new UnauthorizedAccessException("Gateway social membership rejected the active session.");
++        if (!response.IsSuccessStatusCode)
++            throw new HttpRequestException($"Gateway social membership failed with HTTP {(int)response.StatusCode}.");
++        var result = await response.Content.ReadFromJsonAsync<SocialMembershipReadResultV1>(cancellationToken: cancellationToken)
++            ?? throw new InvalidDataException("Gateway social membership response is empty.");
++        if (!result.IsValidFor(request) || !result.Accepted)
++            throw new InvalidDataException("Gateway social membership response is invalid or rejected.");
++        return result;
++    }
++
++    public Task<GuildCreateResultV1> CreateGuildAsync(string accessToken, GuildCreateRequestV1 request,
++        CancellationToken cancellationToken = default) =>
++        PostSocialAsync<GuildCreateRequestV1, GuildCreateResultV1>("/api/v1/social/guilds/create", accessToken, request,
++            static (result, value) => result.IsValidFor(value), cancellationToken);
++
++    public Task<GuildMutationResultV1> MutateGuildAsync(string accessToken, GuildMutationRequestV1 request,
++        CancellationToken cancellationToken = default) =>
++        PostSocialAsync<GuildMutationRequestV1, GuildMutationResultV1>("/api/v1/social/guilds/mutate", accessToken, request,
++            static (result, value) => result.IsValidFor(value), cancellationToken);
++
++    public Task<AllianceCreateResultV1> CreateAllianceAsync(string accessToken, AllianceCreateRequestV1 request,
++        CancellationToken cancellationToken = default) =>
++        PostSocialAsync<AllianceCreateRequestV1, AllianceCreateResultV1>("/api/v1/social/alliances/create", accessToken, request,
++            static (result, value) => result.IsValidFor(value), cancellationToken);
++
++    public Task<AllianceMutationResultV1> MutateAllianceAsync(string accessToken, AllianceMutationRequestV1 request,
++        CancellationToken cancellationToken = default) =>
++        PostSocialAsync<AllianceMutationRequestV1, AllianceMutationResultV1>("/api/v1/social/alliances/mutate", accessToken, request,
++            static (result, value) => result.IsValidFor(value), cancellationToken);
++
++    private async Task<TResponse> PostSocialAsync<TRequest, TResponse>(string path, string accessToken,
++        TRequest request, Func<TResponse, TRequest, bool> validate, CancellationToken cancellationToken)
++    {
++        if (string.IsNullOrWhiteSpace(accessToken)) throw new ArgumentException("Gateway access token is required.", nameof(accessToken));
++        using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(gateway, path));
++        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
++        message.Content = JsonContent.Create(request);
++        using var response = await http.SendAsync(message, cancellationToken);
++        if (response.StatusCode == HttpStatusCode.Unauthorized)
++            throw new UnauthorizedAccessException("Gateway social mutation rejected the active session.");
++        var result = await response.Content.ReadFromJsonAsync<TResponse>(cancellationToken: cancellationToken);
++        if (result is null || !validate(result, request))
++            throw new InvalidDataException($"Gateway social response was empty or invalid (HTTP {(int)response.StatusCode}).");
++        if (!response.IsSuccessStatusCode && response.StatusCode is not (HttpStatusCode.Conflict or HttpStatusCode.NotFound or HttpStatusCode.Forbidden or HttpStatusCode.BadRequest))
++            throw new HttpRequestException($"Gateway social mutation failed with HTTP {(int)response.StatusCode}.");
++        return result;
+     }
+ 
+     private async Task<string> RecoverCharacterSystemMetadataAsync(string accessToken, Guid accountId,
+@@ -356,6 +442,7 @@
+     public void Dispose() => http.Dispose();
+ 
+     private sealed record GatewayCredentials(string Email, string Password, string HandshakeToken);
++    private sealed record GatewayCapabilities(string[] Capabilities);
+     private sealed record GatewayRefreshRequest(Guid SessionId, string RefreshToken);
+     private sealed record GatewayLoginResponse(
+         string AccessToken, string RefreshToken, Guid AccountId, Guid SessionId, DateTime ExpiresAtUtc);
+diff --git a/src/LibreLancer/GameStates/RoomGameplay.cs b/src/LibreLancer/GameStates/RoomGameplay.cs
+--- a/src/LibreLancer/GameStates/RoomGameplay.cs
++++ b/src/LibreLancer/GameStates/RoomGameplay.cs
+@@ -490,6 +490,25 @@
+             }
+             public void OpenBaseAction(string action) => g.ui.Event("OpenBaseAction", action);
+             public bool IsMultiplayer() => g.session.Multiplayer;
++            public bool IsSocialAvailable() => g.session.SocialAvailable;
++            public LuaCompatibleDictionary GetSocialView() => g.session.SocialView();
++            public void RefreshSocial() => g.session.RefreshSocialMembership();
++            public LuaCompatibleDictionary[] GetChatContacts() => g.session.ChatContacts();
++            public void CreateSocialGuild(string name, string tag) => g.session.SocialCreateGuild(name, tag);
++            public void CreateSocialAlliance(string name) => g.session.SocialCreateAlliance(name);
++            public void InviteSocialCharacter(long characterId) => g.session.SocialGuildInvite(characterId);
++            public void RespondSocialGuildInvite(string invitationId, bool accept) => g.session.SocialGuildRespond(invitationId, accept);
++            public void LeaveSocialGuild() => g.session.SocialGuildLeave();
++            public void RemoveSocialGuildMember(long characterId) => g.session.SocialGuildRemove(characterId);
++            public void SetSocialGuildRole(long characterId, int role) => g.session.SocialGuildSetRole(characterId, role);
++            public void TransferSocialGuildLeadership(long characterId) => g.session.SocialGuildTransfer(characterId);
++            public void DisbandSocialGuild() => g.session.SocialGuildDisband();
++            public void InviteSocialGuild(string guildId) => g.session.SocialAllianceInvite(guildId);
++            public void RespondSocialAllianceInvite(string invitationId, bool accept) => g.session.SocialAllianceRespond(invitationId, accept);
++            public void LeaveSocialAlliance() => g.session.SocialAllianceLeave();
++            public void RemoveSocialAllianceGuild(string guildId) => g.session.SocialAllianceRemove(guildId);
++            public void TransferSocialAllianceLeadership(string guildId) => g.session.SocialAllianceTransfer(guildId);
++            public void DisbandSocialAlliance() => g.session.SocialAllianceDisband();
+             public void HotspotPressed(string item) => g.Hud_OnManeuverSelected(item);
+             public string ActiveNavbarButton() => g.active ?? "";
+ 
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs b/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.Hud.cs
+@@ -499,4 +499,24 @@
+ 
+         public bool IsMultiplayer() => g.session.Multiplayer;
+ 
++        public bool IsSocialAvailable() => g.session.SocialAvailable;
++        public LuaCompatibleDictionary GetSocialView() => g.session.SocialView();
++        public void RefreshSocial() => g.session.RefreshSocialMembership();
++        public LuaCompatibleDictionary[] GetChatContacts() => g.session.ChatContacts();
++        public void CreateSocialGuild(string name, string tag) => g.session.SocialCreateGuild(name, tag);
++        public void CreateSocialAlliance(string name) => g.session.SocialCreateAlliance(name);
++        public void InviteSocialCharacter(long characterId) => g.session.SocialGuildInvite(characterId);
++        public void RespondSocialGuildInvite(string invitationId, bool accept) => g.session.SocialGuildRespond(invitationId, accept);
++        public void LeaveSocialGuild() => g.session.SocialGuildLeave();
++        public void RemoveSocialGuildMember(long characterId) => g.session.SocialGuildRemove(characterId);
++        public void SetSocialGuildRole(long characterId, int role) => g.session.SocialGuildSetRole(characterId, role);
++        public void TransferSocialGuildLeadership(long characterId) => g.session.SocialGuildTransfer(characterId);
++        public void DisbandSocialGuild() => g.session.SocialGuildDisband();
++        public void InviteSocialGuild(string guildId) => g.session.SocialAllianceInvite(guildId);
++        public void RespondSocialAllianceInvite(string invitationId, bool accept) => g.session.SocialAllianceRespond(invitationId, accept);
++        public void LeaveSocialAlliance() => g.session.SocialAllianceLeave();
++        public void RemoveSocialAllianceGuild(string guildId) => g.session.SocialAllianceRemove(guildId);
++        public void TransferSocialAllianceLeadership(string guildId) => g.session.SocialAllianceTransfer(guildId);
++        public void DisbandSocialAlliance() => g.session.SocialAllianceDisband();
++
+         public SaveGameFolder SaveGames() => g.Game.Saves;
+diff --git a/uixml/hud.lua b/uixml/hud.lua
+--- a/uixml/hud.lua
++++ b/uixml/hud.lua
+@@ -1,6 +1,7 @@
+ require 'ids.lua'
+ 
+ local navbox = require 'navbox'
++require 'socialmanager.lua'
+ 
+ local function ModelRenderable(model, tint)
+ {
+@@ -189,6 +190,7 @@
+ 			all = e.filter_all
+ 		};
+ 
++		e.nn_guild.Visible = Game.IsSocialAvailable();
+ 		if(Game.IsMultiplayer()) {
+ 			this.Elements.nn_chat.Visible = true;
+ 			this.Elements.nn_request.Visible = true;
+@@ -234,6 +236,7 @@
+ 		this.PlayerStatus = new playerstatus()
+ 		this.ChatHistory = new chathistory()
+ 		this.ScanCargo = new scancargo()
++		this.SocialManager = new socialmanager()
+ 	    this.Map.InitMap()
+ 		
+ 		var windows = {
+@@ -242,6 +245,7 @@
+ 			{ this.Elements.nn_playerstatus, this.PlayerStatus },
+ 			{ this.Elements.nn_inventory, this.ScanCargo },
+ 			{ this.Elements.nn_chat, this.ChatHistory },
++			{ e.nn_guild, this.SocialManager },
+ 			{ this.Elements.scanship, this.ScanCargo }
+ 		};
+ 		this.WindowManager = new childwindowmanager(this.Widget, windows)
+diff --git a/uixml/hud.xml b/uixml/hud.xml
+--- a/uixml/hud.xml
++++ b/uixml/hud.xml
+@@ -152,7 +152,7 @@
+             <DisplayModel model="hud_nnbox5" />
+         </Panel.Background>
+     </Panel>
+-    <Panel Anchor="TopRight" ID="nnbox7" Height="34" Width="174" Y="-7">
++    <Panel Anchor="TopRight" ID="nnbox7" Height="34" Width="202" Y="-7">
+         <Panel.Background>
+             <DisplayModel model="hud_nnbox7"/>
+         </Panel.Background>
+@@ -164,6 +164,7 @@
+     <Button Anchor="TopRight" Style="nn_storystar" ID="nn_storystar" X="100" Y="1"/>
+     <Button Anchor="TopRight" Style="nn_chat" ID="nn_chat" X="121" Y="2"/>
+     <Button Anchor="TopRight" Style="nn_request" ID="nn_request" X="147" Y="1"/>
++    <Button Anchor="TopRight" Style="wirebutton" ID="nn_guild" X="176" Y="4" Width="22" Height="22" Text="G" TextSize="10"/>
+     </Scene>
+     <!-- neuralnet here-->
+     <ChatBox Anchor="BottomCenter" Y="50" Width="250" Height="60" ID="chatbox">
+diff --git a/uixml/socialmanager.lua b/uixml/socialmanager.lua
+new file mode 100644
+--- /dev/null
++++ b/uixml/socialmanager.lua
+@@ -0,0 +1,215 @@
++require 'childwindow.lua'
++
++local function social_list_item(text)
++{
++    local item = NewObject("ListItem");
++    item.Border = NewObject("UiRenderable");
++    local border = NewObject("DisplayWireBorder");
++    border.Color = GetColor("text");
++    item.Border.AddElement(border);
++    item.HoverBorder = NewObject("UiRenderable");
++    border = NewObject("DisplayWireBorder");
++    border.Color = GetColor("slow_blue_yellow");
++    item.HoverBorder.AddElement(border);
++    item.SelectedBorder = NewObject("UiRenderable");
++    border = NewObject("DisplayWireBorder");
++    border.Color = GetColor("yellow");
++    item.SelectedBorder.AddElement(border);
++    item.ItemA = NewObject("Panel");
++    local label = NewObject("TextBlock");
++    label.Text = text;
++    label.TextColor = GetColor("text");
++    label.TextShadow = GetColor("black");
++    label.TextSize = 8;
++    label.HorizontalAlignment = HorizontalAlignment.Left;
++    label.VerticalAlignment = VerticalAlignment.Center;
++    label.X = 4;
++    label.Width = 480;
++    label.Height = 20;
++    item.ItemA.Children.Add(label);
++    return item;
++}
++
++class socialmanager : socialmanager_Designer with ChildWindow
++{
++    socialmanager()
++    {
++        base();
++        this.ChildWindowInit();
++        local e = this.Elements;
++        e.close.OnClick(() => this.Close());
++        e.refresh.OnClick(() => Game.RefreshSocial());
++        e.social_list.OnSelectedIndexChanged(() => {
++            local selection = this.SocialSelections[e.social_list.SelectedIndex + 1];
++            if (selection == nil) return;
++            if (selection.kind == "guild_invitation" || selection.kind == "alliance_invitation")
++                e.invitation_id.CurrentText = selection.id;
++            else if (selection.kind == "character")
++                e.character_id.CurrentText = tostring(selection.id);
++            else if (selection.kind == "guild")
++                e.guild_id.CurrentText = selection.id;
++        });
++        e.guild_create.OnClick(() => Game.CreateSocialGuild(e.guild_name.CurrentText, e.guild_tag.CurrentText));
++        e.guild_invite.OnClick(() => {
++            local id = tonumber(e.character_id.CurrentText);
++            if (id != nil && id > 0) Game.InviteSocialCharacter(id);
++        });
++        e.guild_remove.OnClick(() => this.WithCharacterId((id) => Game.RemoveSocialGuildMember(id)));
++        e.guild_member.OnClick(() => this.WithCharacterId((id) => Game.SetSocialGuildRole(id, 1)));
++        e.guild_officer.OnClick(() => this.WithCharacterId((id) => Game.SetSocialGuildRole(id, 2)));
++        e.guild_transfer.OnClick(() => this.WithCharacterId((id) => Game.TransferSocialGuildLeadership(id)));
++        e.guild_leave.OnClick(() => Game.LeaveSocialGuild());
++        e.guild_disband.OnClick(() => Game.DisbandSocialGuild());
++        e.alliance_create.OnClick(() => Game.CreateSocialAlliance(e.alliance_name.CurrentText));
++        e.alliance_invite.OnClick(() => {
++            if (e.guild_id.CurrentText != "") Game.InviteSocialGuild(e.guild_id.CurrentText);
++        });
++        e.alliance_transfer.OnClick(() => {
++            if (e.guild_id.CurrentText != "") Game.TransferSocialAllianceLeadership(e.guild_id.CurrentText);
++        });
++        e.alliance_remove.OnClick(() => {
++            if (e.guild_id.CurrentText != "") Game.RemoveSocialAllianceGuild(e.guild_id.CurrentText);
++        });
++        e.alliance_leave.OnClick(() => Game.LeaveSocialAlliance());
++        e.alliance_disband.OnClick(() => Game.DisbandSocialAlliance());
++        e.guild_accept.OnClick(() => {
++            if (e.invitation_id.CurrentText != "") Game.RespondSocialGuildInvite(e.invitation_id.CurrentText, true);
++        });
++        e.guild_decline.OnClick(() => {
++            if (e.invitation_id.CurrentText != "") Game.RespondSocialGuildInvite(e.invitation_id.CurrentText, false);
++        });
++        e.alliance_accept.OnClick(() => {
++            if (e.invitation_id.CurrentText != "") Game.RespondSocialAllianceInvite(e.invitation_id.CurrentText, true);
++        });
++        e.alliance_decline.OnClick(() => {
++            if (e.invitation_id.CurrentText != "") Game.RespondSocialAllianceInvite(e.invitation_id.CurrentText, false);
++        });
++        this.PollTimer = 0;
++        this.LastSocialListKey = nil;
++        this.SocialSelections = {};
++        this.Widget.OnUpdate((delta) => this.UpdateSocial(delta));
++    }
++
++    WithCharacterId(action)
++    {
++        local id = tonumber(this.Elements.character_id.CurrentText);
++        if (id != nil && id > 0) action(id);
++    }
++
++    GuildRoleName(role)
++    {
++        if (role == 3) return "Leitung";
++        if (role == 2) return "Offizier";
++        if (role == 1) return "Mitglied";
++        return "Unbekannt";
++    }
++
++    OnChildOpen()
++    {
++        Game.RefreshSocial();
++        this.UpdateView();
++    }
++
++    UpdateSocial(delta)
++    {
++        this.PollTimer += delta;
++        if (this.PollTimer >= 0.2) {
++            this.PollTimer = 0;
++            this.UpdateView();
++        }
++    }
++
++    UpdateView()
++    {
++        local e = this.Elements;
++        local state = Game.GetSocialView();
++        if (!state.Get("available")) {
++            e.status.Text = state.Get("identityAvailable")
++                ? "Dieses Gateway hat die Gilden-/Allianzfunktion noch nicht freigeschaltet."
++                : "Gildenverwaltung benötigt eine Gateway-Figur im Nexus-Verbund.";
++            e.guild_create_panel.Visible = false;
++            e.guild_manage_panel.Visible = false;
++            e.alliance_panel.Visible = false;
++            e.social_list.Children.Clear();
++            this.LastSocialListKey = nil;
++            return;
++        }
++        local guildId = state.Get("guildId");
++        local allianceId = state.Get("allianceId");
++        local role = state.Get("guildRole");
++        e.guild_create_panel.Visible = guildId == "";
++        e.guild_manage_panel.Visible = guildId != "";
++        e.alliance_panel.Visible = guildId != "";
++        e.alliance_create.Visible = guildId != "" && allianceId == "" && role == 3;
++        e.alliance_name.Visible = guildId != "" && allianceId == "" && role == 3;
++        e.alliance_invite.Visible = allianceId != "" && role == 3;
++        e.alliance_transfer.Visible = allianceId != "" && role == 3;
++        e.alliance_remove.Visible = allianceId != "" && role == 3;
++        e.alliance_leave.Visible = allianceId != "" && role != 3;
++        e.alliance_disband.Visible = allianceId != "" && role == 3;
++        e.guild_leave.Visible = guildId != "" && role != 3;
++        e.guild_disband.Visible = guildId != "" && role == 3;
++        e.guild_invite.Visible = guildId != "" && role >= 2;
++        e.guild_remove.Visible = guildId != "" && role >= 2;
++        e.guild_member.Visible = guildId != "" && role == 3;
++        e.guild_officer.Visible = guildId != "" && role == 3;
++        e.guild_transfer.Visible = guildId != "" && role == 3;
++
++        local members = state.Get("members");
++        local guildInvitations = state.Get("guildInvitations");
++        local allianceGuilds = state.Get("allianceGuilds");
++        local allianceInvitations = state.Get("allianceInvitations");
++        local listKey = guildId .. ":" .. tostring(state.Get("guildRevision")) .. ":" ..
++            allianceId .. ":" .. tostring(state.Get("allianceRevision"));
++        for (index, invite in ipairs(guildInvitations)) {
++            listKey = listKey .. ":gi:" .. invite.Get("invitationId");
++        }
++        for (index, invite in ipairs(allianceInvitations)) {
++            listKey = listKey .. ":ai:" .. invite.Get("invitationId");
++        }
++        for (index, memberGuild in ipairs(allianceGuilds)) {
++            listKey = listKey .. ":ag:" .. memberGuild.Get("guildId") .. ":" .. tostring(memberGuild.Get("memberCount"));
++        }
++        if (listKey != this.LastSocialListKey) {
++            this.LastSocialListKey = listKey;
++            this.SocialSelections = {};
++            e.social_list.Children.Clear();
++            local addRow = (text, kind, id) => {
++                e.social_list.Children.Add(social_list_item(text));
++                table.insert(this.SocialSelections, { kind = kind, id = id });
++            };
++            if (guildId == "") {
++                addRow("Du gehörst noch keiner Gilde an.", "info", "");
++            } else {
++                addRow("Gilde: [" .. state.Get("guildTag") .. "] " .. state.Get("guildName") .. " — " .. this.GuildRoleName(role), "info", "");
++                for (index, member in ipairs(members)) {
++                    addRow(this.GuildRoleName(member.Get("role")) .. ": " .. member.Get("name") .. " (ID " ..
++                        tostring(member.Get("characterId")) .. ")", "character", member.Get("characterId"));
++                }
++            }
++            for (index, invite in ipairs(guildInvitations)) {
++                local direction = invite.Get("incoming") ? "Einladung von " : "Einladung an ";
++                addRow(direction .. invite.Get("otherName") .. " — " .. invite.Get("invitationId"),
++                    "guild_invitation", invite.Get("invitationId"));
++            }
++            if (allianceId == "") {
++                addRow("Keine Allianz.", "info", "");
++            } else {
++                addRow("Allianz: " .. state.Get("allianceName"), "info", "");
++                for (index, memberGuild in ipairs(allianceGuilds)) {
++                    addRow("[" .. memberGuild.Get("tag") .. "] " .. memberGuild.Get("name") .. " — " ..
++                        tostring(memberGuild.Get("memberCount")) .. " Mitglieder" ..
++                        (memberGuild.Get("leader") ? " (Leitung)" : "") .. " — " .. memberGuild.Get("guildId"),
++                        "guild", memberGuild.Get("guildId"));
++                }
++            }
++            for (index, invite in ipairs(allianceInvitations)) {
++                local direction = invite.Get("incoming") ? "Allianzeinladung von " : "Allianzeinladung an ";
++                addRow(direction .. invite.Get("otherGuildName") .. " — " .. invite.Get("invitationId"),
++                    "alliance_invitation", invite.Get("invitationId"));
++            }
++            e.social_list.SelectedIndex = -1;
++        }
++        e.status.Text = state.Get("busy") ? "Aktion läuft …" : state.Get("message");
++    }
++}
+diff --git a/uixml/socialmanager.xml b/uixml/socialmanager.xml
+new file mode 100644
+--- /dev/null
++++ b/uixml/socialmanager.xml
+@@ -0,0 +1,67 @@
++<Scene ScriptFile="socialmanager.lua">
++    <Panel Width="640" Height="480" Anchor="Center">
++        <Panel ID="background" Width="560" Height="440" Anchor="Center">
++            <Panel.Background><DisplayModel model="news_background"/></Panel.Background>
++            <Panel ID="contents" Width="560" Height="440">
++                <Button ID="close" Style="xbutton" Anchor="TopRight" X="18" Y="18"/>
++                <Button ID="refresh" Anchor="TopRight" X="43" Y="15" Width="62" Height="22" Style="wirebutton" Text="AKTUALISIEREN" TextSize="7"/>
++                <TextBlock Anchor="TopCenter" Y="8" Width="500" Height="28" Text="GILDEN UND ALLIANZEN" TextColor="text" TextShadow="black" TextSize="15"/>
++                <TextBlock ID="status" X="28" Y="40" Width="500" Height="24" Text="Lade soziale Daten …" TextColor="color_friendly" TextShadow="black" TextSize="9"/>
++                <ListBox ID="social_list" X="28" Y="67" Width="504" Height="146" ItemHeight="22" AlwaysShowScrollbar="true">
++                    <ListBox.Scrollbar Width="8" InsetY="2"/>
++                </ListBox>
++                <Panel ID="guild_create_panel" X="28" Y="222" Width="242" Height="102">
++                    <TextBlock X="0" Y="0" Width="240" Height="18" Text="Gilde gründen" TextColor="text" TextSize="10"/>
++                    <TextBlock X="0" Y="17" Width="150" Height="13" Text="Gildenname" TextColor="text" TextSize="7"/>
++                    <TextBlock X="162" Y="17" Width="70" Height="13" Text="Kürzel" TextColor="text" TextSize="7"/>
++                    <TextEntry ID="guild_name" X="0" Y="29" Width="155" Height="24" MaxChars="48" Font="$Normal" TextColor="text">
++                        <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                    </TextEntry>
++                    <TextEntry ID="guild_tag" X="162" Y="29" Width="70" Height="24" MaxChars="5" Font="$Normal" TextColor="text">
++                        <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                    </TextEntry>
++                    <Button ID="guild_create" X="0" Y="60" Width="125" Height="28" Style="wirebutton" Text="GILDE GRÜNDEN" TextSize="8"/>
++                </Panel>
++                <Panel ID="guild_manage_panel" X="28" Y="222" Width="242" Height="142" Visible="false">
++                    <TextBlock X="0" Y="0" Width="240" Height="18" Text="Gildenverwaltung" TextColor="text" TextSize="10"/>
++                    <TextBlock X="0" Y="18" Width="118" Height="12" Text="Charakter-ID" TextColor="text" TextSize="7"/>
++                    <TextEntry ID="character_id" X="0" Y="30" Width="118" Height="24" MaxChars="20" Font="$Normal" TextColor="text">
++                        <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                    </TextEntry>
++                    <Button ID="guild_invite" X="125" Y="30" Width="108" Height="24" Style="wirebutton" Text="EINLADEN" TextSize="8"/>
++                    <Button ID="guild_remove" X="0" Y="60" Width="72" Height="24" Style="wirebutton" Text="ENTFERNEN" TextSize="7"/>
++                    <Button ID="guild_member" X="79" Y="60" Width="72" Height="24" Style="wirebutton" Text="MITGLIED" TextSize="7"/>
++                    <Button ID="guild_officer" X="158" Y="60" Width="75" Height="24" Style="wirebutton" Text="OFFIZIER" TextSize="7"/>
++                    <Button ID="guild_transfer" X="0" Y="90" Width="112" Height="24" Style="wirebutton" Text="LEITUNG ÜBERTRAGEN" TextSize="7"/>
++                    <Button ID="guild_leave" X="119" Y="90" Width="63" Height="24" Style="wirebutton" Text="AUSTRITT" TextSize="7"/>
++                    <Button ID="guild_disband" X="189" Y="90" Width="44" Height="24" Style="wirebutton" Text="AUFL." TextSize="7"/>
++                </Panel>
++                <Panel ID="alliance_panel" X="288" Y="222" Width="244" Height="142">
++                    <TextBlock X="0" Y="0" Width="240" Height="18" Text="Allianzverwaltung" TextColor="text" TextSize="10"/>
++                    <TextBlock X="0" Y="18" Width="150" Height="12" Text="Allianzname" TextColor="text" TextSize="7"/>
++                    <TextEntry ID="alliance_name" X="0" Y="30" Width="150" Height="24" MaxChars="64" Font="$Normal" TextColor="text">
++                        <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                    </TextEntry>
++                    <Button ID="alliance_create" X="157" Y="30" Width="84" Height="24" Style="wirebutton" Text="GRÜNDEN" TextSize="8"/>
++                    <TextBlock X="0" Y="56" Width="150" Height="12" Text="Gilden-ID" TextColor="text" TextSize="7"/>
++                    <TextEntry ID="guild_id" X="0" Y="68" Width="150" Height="24" MaxChars="36" Font="$Normal" TextColor="text">
++                        <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                    </TextEntry>
++                    <Button ID="alliance_invite" X="157" Y="68" Width="84" Height="24" Style="wirebutton" Text="GILDE EINL." TextSize="7"/>
++                    <Button ID="alliance_transfer" X="0" Y="98" Width="77" Height="24" Style="wirebutton" Text="LEITUNG" TextSize="7"/>
++                    <Button ID="alliance_remove" X="84" Y="98" Width="75" Height="24" Style="wirebutton" Text="ENTFERNEN" TextSize="7"/>
++                    <Button ID="alliance_leave" X="166" Y="98" Width="75" Height="24" Style="wirebutton" Text="AUSTRITT" TextSize="7"/>
++                    <Button ID="alliance_disband" X="0" Y="126" Width="90" Height="16" Style="wirebutton" Text="AUFLÖSEN" TextSize="7"/>
++                </Panel>
++                <TextEntry ID="invitation_id" X="28" Y="386" Width="245" Height="24" MaxChars="36" Font="$Normal" TextColor="text">
++                    <TextEntry.Border><DisplayRectangle color="text"/></TextEntry.Border>
++                </TextEntry>
++                <TextBlock ID="invitation_label" X="28" Y="370" Width="245" Height="14" Text="Einladungs-ID zum Annehmen/Ablehnen" TextColor="text" TextSize="7"/>
++                <Button ID="guild_accept" X="282" Y="386" Width="92" Height="24" Style="wirebutton" Text="GILDENINV. OK" TextSize="7"/>
++                <Button ID="guild_decline" X="379" Y="386" Width="92" Height="24" Style="wirebutton" Text="ABLEHNEN" TextSize="7"/>
++                <Button ID="alliance_accept" X="28" Y="416" Width="116" Height="18" Style="wirebutton" Text="ALLIANZINV. OK" TextSize="7"/>
++                <Button ID="alliance_decline" X="151" Y="416" Width="90" Height="18" Style="wirebutton" Text="ABLEHNEN" TextSize="7"/>
++            </Panel>
++        </Panel>
++    </Panel>
++</Scene>
