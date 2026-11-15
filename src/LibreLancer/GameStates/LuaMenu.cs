@@ -343,8 +343,14 @@ namespace LibreLancer
 
             private void ResolveNicknames(SelectableCharacter c)
             {
-                c.Ship = state.Game.GameData.GetString(state.Game.GameData.Items.Ships.Get(c.Ship)!.IdsName);
-                c.Location = state.Game.GameData.GetString(state.Game.GameData.Items.Systems.Get(c.Location)!.IdsName);
+                var ship = state.Game.GameData.Items.Ships.Get(c.Ship);
+                c.Ship = ship == null
+                    ? c.Ship ?? ""
+                    : state.Game.GameData.GetString(ship.IdsName);
+                var system = state.Game.GameData.Items.Systems.Get(c.Location);
+                c.Location = system == null
+                    ? c.Location ?? ""
+                    : state.Game.GameData.GetString(system.IdsName);
             }
 
             internal void _Update()
@@ -375,12 +381,35 @@ namespace LibreLancer
 
                             for (int i = 0; i < ncdb.Factions.Count; i++)
                             {
-                                var package = ncdb.Packages.First(x =>
+                                var package = ncdb.Packages.FirstOrDefault(x =>
                                     x.Nickname.Equals(ncdb.Factions[i].Package, StringComparison.OrdinalIgnoreCase));
-                                var ship = state.Game.GameData.Items.Ships.Get(package.Ship)!;
-                                ship.ModelFile!.LoadFile(state.Game.ResourceManager);
-                                var loc = state.Game.GameData.GetString(
-                                    state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base)!.IdsName);
+                                var ship = package == null ? null : state.Game.GameData.Items.Ships.Get(package.Ship);
+                                if (package == null || ship == null || ship.ModelFile == null)
+                                {
+                                    FLLog.Warning("Menu",
+                                        $"New character faction '{ncdb.Factions[i].Nickname}' has no resolvable package/ship; using fallback entry");
+                                    newCharacters[i] = new UiNewCharacter()
+                                    {
+                                        Money = 0,
+                                        StridDesc = 0,
+                                        StridName = 0,
+                                        ShipName = "",
+                                        ShipModel = "",
+                                        Location = ""
+                                    };
+                                    continue;
+                                }
+
+                                ship.ModelFile.LoadFile(state.Game.ResourceManager);
+                                var factionBase = state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base);
+                                if (factionBase == null)
+                                {
+                                    FLLog.Warning("Menu",
+                                        $"New character faction '{ncdb.Factions[i].Nickname}' references unknown base '{ncdb.Factions[i].Base}'");
+                                }
+                                var loc = factionBase == null
+                                    ? ""
+                                    : state.Game.GameData.GetString(factionBase.IdsName);
                                 newCharacters[i] = new UiNewCharacter()
                                 {
                                     Money = package.Money,

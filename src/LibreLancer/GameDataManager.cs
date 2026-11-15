@@ -38,8 +38,20 @@ public class GameDataManager
             Resources.SurfaceMaps = Items.Ini.SurfaceMaps;
             if (glResource != null && ui != null)
             {
+                var preloadFiles = Items.Ini.EffectShapes.Files.AsEnumerable();
+                if (Items.Ini.Stars != null)
+                {
+                    // stararch.ini [Texture] sections declare the sun texture library
+                    // (fx\sun.txm: stripe_narrow, sunglow, lensglow1 ...). It is never
+                    // referenced by a .mat, so without an explicit preload the sun
+                    // glow/spines bind an untextured white quad and render as hard
+                    // rectangles.
+                    preloadFiles = preloadFiles.Concat(
+                        Items.Ini.Stars.TextureFiles.SelectMany(texture => texture.Files));
+                }
+
                 glResource.AddPreload(
-                    Items.Ini.EffectShapes.Files.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
+                    preloadFiles.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
                         .OfType<string>()
                 );
 
