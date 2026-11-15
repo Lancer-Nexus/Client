@@ -1,0 +1,49 @@
+# Discovery-Datenbasis im Client (2026-11-15)
+
+Beleg, dass der frisch gebaute LibreLancer-Client die importierte
+FL-Discovery-4.85.3-Basis lädt, ein System betritt und rendert.
+
+## Aufnahme
+
+`hi02-discovery-client.png` — Ausschnitt des LibreLancer-Fensters aus einem
+`--new-game --invulnerable=on`-Lauf. Sichtbar: Hi02-Nebel, Sonne, Planet,
+Spielerschiff, HUD/Targets, Kampf-Laser und das Debug-Overlay (FPS ~180).
+
+## Details
+
+- **Client**: frischer Release-Build des Branch `renderer/sdl-gpu-hud-depth-fix`
+  (Commit `1b167b6c9` + Vorgänger), Apphost
+  `Client/src/lancer/bin/Release/net10.0/lancer`.
+- **Datenbasis**: `Data/SDK` (Discovery 4.85.3, 132 Systeme) plus Assets aus
+  `Data/NAP` (Material, Models, Surface, Script, Effects, Equipment, Mission,
+  Sounds, System, UI, Video, World), case-gefaltet in ein Client-`data`-Staging
+  hart verlinkt. Keine Quellen außerhalb `Data/`.
+- **Display**: X `:0` mit `SDL_VIDEODRIVER=x11`, `GDK_BACKEND=x11`,
+  `GTK_USE_PORTAL=0`, `WAYLAND_DISPLAY` entfernt.
+- **Renderer**: OpenGL 4.6 (Core Profile) Mesa 25.2.8, Intel Iris Xe (RPL-P).
+- **System**: Hi02 (Omicron Gamma, Discovery). Debug-Overlay zeigt
+  FPS ≈ 179–180.
+- **Log**: `client-run.log` (`UI: Interface loaded`, `Game: Entering system Hi02`).
+
+## Befunde
+
+- Der Client lädt die neue Basis vollständig und betritt ein Discovery-System.
+- Ohne `--invulnerable=on` stirbt der Spieler in Hi02 („You are dead") — erwartbar.
+- Warnung `Sph: data/solar/suns/sun.sph does not contain all 6 sides`
+  (Starsphere-Asset, nicht konfigurationsbedingt).
+- **Robustheitsfix** (Commit `1b167b6c9`): nicht auflösbare Mission-NPCs
+  (unbekanntes `ShipArch` oder Loadout aus Discovery-Daten) werden mit Warnung
+  übersprungen statt mit `NullReferenceException` in `NPCManager.DoSpawn` zu
+  crashen.
+
+## Reproduktion
+
+Staging aus `Data/SDK` + `Data/NAP` in ein Client-`data` (case-gefaltet,
+hart verlinkt), dann mit obiger Umgebung:
+
+```
+SDL_VIDEODRIVER=x11 GDK_BACKEND=x11 GTK_USE_PORTAL=0 DISPLAY=:0 \
+  ./lancer <config mit freelancer_path=<staging>> --new-game --invulnerable=on
+```
+
+Aufnahme mit `import -window root <png>`.
