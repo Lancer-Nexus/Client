@@ -42,6 +42,21 @@ Spielerschiff, HUD/Targets, Kampf-Laser und das Debug-Overlay (FPS ~180).
   übersprungen statt mit `NullReferenceException` in `NPCManager.DoSpawn` zu
   crashen.
 
+## Clean-Staging-Beleg (nur `Data/SDK` + `Data/NAP`)
+
+`hi02-discovery-clean-stage.png` / `client-clean-run.log` stammen aus einem
+Staging **ohne** die alte `output/dev/client/data`-Kopie — nur SDK + NAP.
+Ergebnis: `Finished loading game data`, `Entering system Hi02`,
+**0 Errors, 0 Crashes, 5 benigne Warnungen** (2 Datenduplikate, 3 Perf).
+
+Dafür nötig (Commit `afff3a4a7`):
+
+- `FreelancerIni` löst die in `librelancer.ini` gelisteten Retail-Pfade mit
+  Unterstrich auf die Discovery-Namen ohne Unterstrich auf
+  (`light_equip.ini` → `LightEquip.ini`, Verzeichnis-Unterstriche bleiben).
+- Audio-Einträge mit `.wav` fallen auf das von Discovery gelieferte `.ogg` zurück.
+- `AttachedSound.Play` stürzt bei fehlender Audiodatei nicht mehr ab.
+
 ## Reproduktion
 
 Staging aus `Data/SDK` + `Data/NAP` in ein Client-`data` (case-gefaltet,
