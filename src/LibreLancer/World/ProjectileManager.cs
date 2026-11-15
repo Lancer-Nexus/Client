@@ -97,7 +97,7 @@ namespace LibreLancer.World
 
             foreach (var kv in _instances)
             {
-                if (!kv.Value.Playing)
+                if (kv.Value is not { Playing: true })
                 {
                     toRemove.Add(kv.Key);
                 }
@@ -283,7 +283,12 @@ namespace LibreLancer.World
             if (!_instances.TryGetValue(soundId, out SoundInstance? inst))
             {
                 inst = snd.GetInstance(soundName, 0, -1, -1, position);
-                _instances[soundId] = inst!;
+                // A missing sound asset yields a null instance; storing it would
+                // crash the update loop on kv.Value.Playing.
+                if (inst != null)
+                {
+                    _instances[soundId] = inst;
+                }
             }
 
             if (inst != null)
