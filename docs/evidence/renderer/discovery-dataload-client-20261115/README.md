@@ -12,7 +12,7 @@ Spielerschiff, HUD/Targets, Kampf-Laser und das Debug-Overlay (FPS ~180).
 ## Details
 
 - **Client**: frischer Release-Build des Branch `renderer/sdl-gpu-hud-depth-fix`
-  (Commit `1b167b6c9` + Vorgänger), Apphost
+  (Commit `4fc9887eb` + Vorgänger), Apphost
   `Client/src/lancer/bin/Release/net10.0/lancer`.
 - **Datenbasis**: `Data/SDK` (Discovery 4.85.3, 132 Systeme) plus Assets aus
   `Data/NAP` (Material, Models, Surface, Script, Effects, Equipment, Mission,
@@ -28,6 +28,9 @@ Spielerschiff, HUD/Targets, Kampf-Laser und das Debug-Overlay (FPS ~180).
 ## Befunde
 
 - Der Client lädt die neue Basis vollständig und betritt ein Discovery-System.
+- Nach den additiven Schema-Feldern (Commit `4fc9887eb`) sinken die
+  Ini-Warnungen im Client von 143 auf 9 (nur Perf-Hinweise, Sonnen-Sphäre,
+  Datenduplikate und ein Pilot-GunBlock), 0 Exceptions.
 - Ohne `--invulnerable=on` stirbt der Spieler in Hi02 („You are dead") — erwartbar.
 - Warnung `Sph: data/solar/suns/sun.sph does not contain all 6 sides`
   (Starsphere-Asset, nicht konfigurationsbedingt).
