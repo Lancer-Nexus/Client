@@ -112,7 +112,8 @@ Auflösungsfehler:
 1. **Text-IDs:** Die LI09-Namen liegen in `Discovery.dll`, nicht in den
    Retail-DLLs. `[Resources]` in `librelancer.ini` listet die DLL jetzt mit;
    `Strings: Not Found` fällt von 34 auf 0, HUD/Ziel/Kontaktliste zeigen
-   „Battleship Gettysburg", System LI09, Entfernungen.
+   „Battleship Gettysburg", System LI09, Entfernungen. Reproduzierbar über
+   `Data/tools/make_librelancer_config.py --extra-resource Discovery.dll`.
 2. **Materialien/Texturen:** Das Paket legt
    `solar/planets/<planet>/<planet>.mat` und
    `solar/planets/detailmaps/*.txm` flach unter `solar/planets/` ab. Der
