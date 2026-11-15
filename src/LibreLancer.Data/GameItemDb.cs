@@ -138,8 +138,44 @@ public class GameItemDb
             return path;
         }
 
+        // Some imported asset packages flatten a per-item directory into its parent
+        // (e.g. solar/planets/planet_desert/planet_desert.mat -> solar/planets/planet_desert.mat,
+        // or solar/planets/detailmaps/detailmap_ocean.txm -> solar/planets/detailmap_ocean.txm).
+        // Fall back to that layout instead of dropping the material.
+        var flattened = FlattenedAssetPath(path);
+        if (flattened != null && VFS.FileExists(flattened))
+        {
+            return flattened;
+        }
+
         FLLog.Error("GameData", $"File {flData.Freelancer.DataPath}{input} not found");
         return null;
+    }
+
+    // Returns the same path with one directory level removed, but only for the two
+    // shapes a flattened package produces: a directory named after the file, or the
+    // planets 'detailmaps' directory.
+    private static string? FlattenedAssetPath(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 3)
+        {
+            return null;
+        }
+
+        var directoryIndex = parts.Length - 2;
+        var directoryName = parts[directoryIndex];
+        var fileName = parts[^1];
+        var stem = fileName.Contains('.') ? fileName[..fileName.LastIndexOf('.')] : fileName;
+        if (!string.Equals(directoryName, stem, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(directoryName, "detailmaps", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var flattened = string.Join('/', parts[..directoryIndex].Concat(parts[(directoryIndex + 1)..]));
+        return path.Contains('\\') ? flattened.Replace('/', '\\') : flattened;
     }
 
     // Like DataPath but never logs: used to probe alternate extensions before
