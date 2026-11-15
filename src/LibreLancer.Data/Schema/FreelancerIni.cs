@@ -351,8 +351,49 @@ public class FreelancerIni
             }
         }
 
+        ResolveDiscoveryPaths(vfs);
+
         if (string.IsNullOrEmpty(MousePath)) MousePath = DataPath + "mouse.ini";
         if (string.IsNullOrEmpty(CamerasPath)) CamerasPath = DataPath + "cameras.ini";
         if (string.IsNullOrEmpty(ConstantsPath)) ConstantsPath = DataPath + "constants.ini";
+    }
+
+    // Discovery renamed most retail snake_case data files to CamelCase without
+    // underscores (light_equip.ini -> LightEquip.ini, voices_mission01.ini ->
+    // VoicesMission01.ini). The VFS is case-insensitive but not
+    // underscore-insensitive, so retry each listed path with underscores removed
+    // instead of silently falling back to a stale retail copy.
+    private void ResolveDiscoveryPaths(FileSystem vfs)
+    {
+        foreach (var list in new List<string>?[]
+                 {
+                     StartupMovies, SurfaceMapPaths, SolarPaths, EquipmentPaths, LoadoutPaths,
+                     ShiparchPaths, GoodsPaths, MarketsPaths, SoundPaths, GraphPaths, EffectPaths,
+                     ExplosionPaths, AsteroidPaths, RichFontPaths, FontPaths, PetalDbPaths,
+                     FusePaths, NewCharDBPaths, VoicePaths, MBasesPaths
+                 })
+        {
+            if (list == null)
+                continue;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var path = list[i];
+                if (vfs.FileExists(path))
+                    continue;
+                // Only the file name is renamed in Discovery; directories keep their
+                // underscores (fx\hull_hits\hull_hits_ale.ini -> fx\hull_hits\HullHitsAle.ini).
+                var dir = vfs.RemovePathComponent(path);
+                var name = path.Substring(dir.Length);
+                var strippedName = name.Replace("_", "");
+                if (strippedName != name && vfs.FileExists(dir + strippedName))
+                {
+                    list[i] = dir + strippedName;
+                    continue;
+                }
+                var strippedPath = path.Replace("_", "");
+                if (strippedPath != path && vfs.FileExists(strippedPath))
+                    list[i] = strippedPath;
+            }
+        }
     }
 }

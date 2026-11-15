@@ -71,7 +71,13 @@ namespace LibreLancer.Sounds
                 return;
             }
 
-            Instance = manager.GetInstance(Sound)!;
+            Instance = manager.GetInstance(Sound);
+            if (Instance == null)
+            {
+                // Asset missing (e.g. a stray .wav reference) - do not crash the game.
+                return;
+            }
+
             Instance.Set3D();
             UpdateProperties();
             Instance.Play(loop);

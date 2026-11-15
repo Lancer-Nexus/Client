@@ -269,9 +269,23 @@ public class GameDataManager
 
         if (audio != null)
         {
-            return Items.VFS.FileExists(Items.DataPath(audio.File))
-                ? Items.VFS.Open(Items.DataPath(audio.File)!)
-                : null;
+            var path = Items.DataPathRaw(audio.File);
+            if (Items.VFS.FileExists(path))
+            {
+                return Items.VFS.Open(path);
+            }
+            // Discovery ships most retail .wav assets converted to .ogg.
+            if (path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                var ogg = path[..^4] + ".ogg";
+                if (Items.VFS.FileExists(ogg))
+                {
+                    return Items.VFS.Open(ogg);
+                }
+            }
+
+            FLLog.Error("GameData", $"Audio file {path} not found");
+            return null;
         }
 
         FLLog.Warning("Audio", $"Audio entry '{id}' not found");

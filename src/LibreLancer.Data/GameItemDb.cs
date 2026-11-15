@@ -142,6 +142,10 @@ public class GameItemDb
         return null;
     }
 
+    // Like DataPath but never logs: used to probe alternate extensions before
+    // deciding a file is genuinely missing.
+    public string DataPathRaw(string input) => flData.Freelancer.DataPath + input;
+
     private bool TryResolveThn(string path, out ResolvedThn? r)
     {
         r = null;
