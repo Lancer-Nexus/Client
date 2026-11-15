@@ -29,6 +29,8 @@ public partial class Effect
     public string? LgtEffect;
     [Entry("lgt_range_scale")]
     public float LgtRangeScale;
+    [Entry("lgt_time_scale")]
+    public float LgtTimeScale = 1f;
     [Entry("lgt_radius")]
     public float LgtRadius;
 }

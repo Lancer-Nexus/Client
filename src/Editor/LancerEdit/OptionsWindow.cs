@@ -9,6 +9,7 @@ using LibreLancer;
 using LibreLancer.ImUI;
 using ImGuiNET;
 using LibreLancer.ContentEdit;
+using LibreLancer.Data.Schema;
 using LibreLancer.Dialogs;
 using LibreLancer.Graphics;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -139,6 +140,11 @@ namespace LancerEdit
             ImGui.Text("Default View");
             var pastC = cFilter;
             ImGui.Checkbox("Per-Pixel Lighting", ref config.PerPixelLighting);
+            var surfaceProfile = (int)config.SurfaceProfile;
+            string[] surfaceProfiles = ["Original", "Minimal", "Standard", "Full"];
+            if (ImGui.Combo("Surface Map Profile", ref surfaceProfile, surfaceProfiles, surfaceProfiles.Length))
+                config.SurfaceProfile = (SurfaceMapProfile)surfaceProfile;
+            ImGui.TextDisabled("The selected profile applies when game data is loaded or reloaded.");
             ImGui.Combo("Texture Filter", ref cFilter, filters, filters.Length);
             if (cFilter != pastC)
             {

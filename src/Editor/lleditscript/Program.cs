@@ -175,7 +175,7 @@ internal class Program
 
     private static string ReadScript(string filePath)
     {
-        var scriptText = File.ReadAllText(filePath);
+        var scriptText = SDLIOStream.ReadAllText(filePath);
         if (scriptText.StartsWith("#!"))
         {
             scriptText = "#line 1\n" + scriptText.Substring(scriptText.IndexOf('\n'));
@@ -271,7 +271,7 @@ internal class Program
                 Console.Error.WriteLine($"Cannot compile binary file '{filePath}'");
                 return 2;
             }
-            var scriptAssembly = Assembly.Load(File.ReadAllBytes(filePath));
+            var scriptAssembly = Assembly.Load(SDLIOStream.ReadAllBytes(filePath));
             return RunAssembly(scriptAssembly, new Globals(scriptArguments,
                 modulePath ? $"-m {args[argStart]}" : args[argStart]));
         }
@@ -315,7 +315,7 @@ internal class Program
                 }
 
                 var compilation = result.GetCompilation();
-                using var output = File.Create(args[argStart + 1]!);
+                using var output = SDLIOStream.OpenWrite(args[argStart + 1]!);
                 var emitResult = compilation.Emit(output);
                 if (!emitResult.Success)
                 {
@@ -388,7 +388,7 @@ internal class Program
 
     private static bool IsPEFile(string path)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = SDLIOStream.OpenRead(path);
         Span<byte> mz = stackalloc byte[2];
         if (stream.Read(mz) < 2)
             return false;

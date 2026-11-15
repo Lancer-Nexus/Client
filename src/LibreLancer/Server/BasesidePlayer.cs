@@ -9,7 +9,6 @@ using LibreLancer.Data.GameData.Market;
 using LibreLancer.Data.GameData.RandomMissions;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Data.Schema.Equipment;
-using LibreLancer.Entities.Character;
 using LibreLancer.Net.Protocol;
 using LibreLancer.Server.RandomMissions;
 using LibreLancer.World;
@@ -214,24 +213,85 @@ public class BasesidePlayer : IBasesidePlayer
         return false;
     }
 
-    private static Equipment? GetBundledAmmo(Equipment equipment)
+    public async Task<NetMarketQuoteV1?> ReadDynamicMarketQuoteV1(
+        string item, int count, bool sell, int slotId)
     {
-        if (equipment is MissileLauncherEquipment launcher && launcher.Munition.Def.RequiresAmmo)
-            return launcher.Munition;
+        if (!Player.Game.DynamicMarketV1Enabled || BaseData is null || string.IsNullOrWhiteSpace(item) ||
+            count <= 0 || Player.Character is not { } character || Player.GatewayCharacterId <= 0 ||
+            string.IsNullOrWhiteSpace(Player.GatewayLeaseToken) || Player.GatewayLeaseVersion <= 0)
+            return null;
 
-        if (equipment is MineDropperEquipment mine && mine.Mine?.Def.RequiresAmmo == true)
-            return mine.Mine!;
+        Equipment? equipment;
+        if (sell)
+        {
+            var slot = character.Items.FirstOrDefault(x => x.ID == slotId);
+            equipment = slot?.Equipment;
+            if (slot is null || equipment is null || slot.Count < count ||
+                !equipment.Nickname.Equals(item, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+        else
+        {
+            var marketGood = BaseData.SoldGoods.FirstOrDefault(x => x.ForSale &&
+                x.Good.Equipment.Nickname.Equals(item, StringComparison.OrdinalIgnoreCase));
+            equipment = marketGood.Good?.Equipment;
+            if (equipment is null)
+                return null;
+        }
 
-        if (equipment is CountermeasureEquipment countermeasure &&
-            countermeasure.Munition?.Def.RequiresAmmo == true)
-            return countermeasure.Munition;
+        var systemId = BaseData.System?.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(systemId))
+            return null;
+        var request = new LancerNexus.Protocol.MarketTradeQuoteReadRequestV1
+        {
+            CorrelationId = Guid.NewGuid(), CharacterId = Player.GatewayCharacterId,
+            LeaseToken = Player.GatewayLeaseToken, LeaseVersion = Player.GatewayLeaseVersion,
+            SystemId = systemId, MarketId = BaseData.Nickname.ToLowerInvariant(),
+            GoodId = equipment.Nickname.ToLowerInvariant(),
+            Side = sell ? LancerNexus.Protocol.MarketTradeSideV1.Sell :
+                LancerNexus.Protocol.MarketTradeSideV1.Buy,
+            Quantity = count
+        };
 
-        return null;
+        try
+        {
+            var response = await Player.Game.ReadMarketTradeQuoteAsync(request).ConfigureAwait(false);
+            if (!response.IsValidFor(request) ||
+                response.Quote?.Status != LancerNexus.Protocol.MarketQuoteStatusV1.Quoted ||
+                response.Quote.ExpiresUtc <= DateTimeOffset.UtcNow)
+                return null;
+            var quote = response.Quote;
+            return new NetMarketQuoteV1
+            {
+                SystemId = quote.SystemId, MarketId = quote.MarketId, GoodId = quote.GoodId,
+                Side = (byte)quote.Side, Quantity = checked((int)quote.Quantity),
+                MarketRevision = quote.MarketRevision, ReputationRevision = quote.ReputationRevision,
+                QuoteUnitPrice = quote.QuoteUnitPrice, TotalPrice = quote.TotalPrice,
+                ExpiresUtcTicks = quote.ExpiresUtc.UtcDateTime.Ticks,
+                PricingPolicyVersion = quote.PricingPolicyVersion
+            };
+        }
+        catch (Exception error)
+        {
+            FLLog.Warning("Gateway", $"Market quote preview failed ({error.GetType().Name}).");
+            return null;
+        }
     }
 
-    public Task<bool> PurchaseGood(string item, int count)
+    public Task<bool> PurchaseGood(string item, int count) => PurchaseGoodInternal(item, count, null);
+
+    public Task<bool> PurchaseGoodV1(string item, int count, NetMarketQuoteV1 quote)
     {
-        if (count <= 0)
+        if (!Player.Game.DynamicMarketV1Enabled || quote is null)
+            return Task.FromResult(false);
+        return PurchaseGoodInternal(item, count, quote);
+    }
+
+    private Task<bool> PurchaseGoodInternal(string item, int count, NetMarketQuoteV1? expectedQuote)
+    {
+        if (Player.GatewayMarketTradeInProgress)
+            return Task.FromResult(false);
+        if (count <= 0 || Player.Game.DynamicMarketV1Enabled != (expectedQuote is not null))
             return Task.FromResult(false);
 
         if (BaseData == null)
@@ -240,7 +300,8 @@ public class BasesidePlayer : IBasesidePlayer
         }
 
         var g = BaseData.SoldGoods.FirstOrDefault(x =>
-            x.Good.Equipment.Nickname.Equals(item, StringComparison.OrdinalIgnoreCase));
+            (!Player.Game.DynamicMarketV1Enabled || x.ForSale) &&
+            x.Good?.Equipment?.Nickname.Equals(item, StringComparison.OrdinalIgnoreCase) == true);
 
         if (g.Good == null)
         {
@@ -248,16 +309,10 @@ public class BasesidePlayer : IBasesidePlayer
         }
 
         var equipment = g.Good.Equipment;
-        var bundledAmmo = GetBundledAmmo(equipment);
-        const int bundledAmmoPerLauncher = 10;
+        var bundledAmmo = CargoUtilities.GetBundledAmmo(equipment);
         var bundledAmmoCount = 0;
 
         var cost = (long) (g.Price * (ulong) count);
-
-        if (Player.Character!.Credits < cost)
-        {
-            return Task.FromResult(false);
-        }
 
         var hp = count == 1
             ? FirstAvailableHardpoint(equipment.HpType)
@@ -272,27 +327,25 @@ public class BasesidePlayer : IBasesidePlayer
 
         if (bundledAmmo != null)
         {
-            var ammoCount = (long) bundledAmmoPerLauncher * count;
+            var ammoCount = (long) CargoUtilities.BundledAmmoPerLauncher * count;
             if (ammoCount > int.MaxValue)
                 return Task.FromResult(false);
-
-            var itemsAfterLauncher = Player.Character.Items;
-            if (hp == null)
-            {
-                itemsAfterLauncher = new List<NetCargo>(Player.Character.Items)
-                {
-                    new NetCargo { Equipment = equipment, Count = count }
-                };
-            }
-
             bundledAmmoCount = (int) ammoCount;
-            if (bundledAmmoCount > CargoUtilities.GetItemLimit(
-                    itemsAfterLauncher, Player.Character.Ship!, bundledAmmo))
+            if (CargoUtilities.GetBundledAmmoPurchaseLimit(
+                    Player.Character.Items, Player.Character.Ship!, equipment, bundledAmmo,
+                    count, canAutoMountSingle: hp != null) < count)
             {
                 FLLog.Error("Player", $"{Player.Name} tried to overfill cargo hold with bundled ammunition");
                 return Task.FromResult(false);
             }
         }
+
+        if (Player.Game.DynamicMarketV1Enabled)
+            return PurchaseGoodWithDynamicMarketAsync(item, count, equipment, hp, bundledAmmo, bundledAmmoCount,
+                expectedQuote!);
+
+        if (Player.Character!.Credits < cost)
+            return Task.FromResult(false);
 
         using (var c = Player.Character.BeginTransaction())
         {
@@ -317,8 +370,21 @@ public class BasesidePlayer : IBasesidePlayer
 
     }
 
-    public Task<bool> SellGood(int id, int count)
+    public Task<bool> SellGood(int id, int count) => SellGoodInternal(id, count, null);
+
+    public Task<bool> SellGoodV1(int id, int count, NetMarketQuoteV1 quote)
     {
+        if (!Player.Game.DynamicMarketV1Enabled || quote is null)
+            return Task.FromResult(false);
+        return SellGoodInternal(id, count, quote);
+    }
+
+    private Task<bool> SellGoodInternal(int id, int count, NetMarketQuoteV1? expectedQuote)
+    {
+        if (Player.GatewayMarketTradeInProgress)
+            return Task.FromResult(false);
+        if (Player.Game.DynamicMarketV1Enabled != (expectedQuote is not null))
+            return Task.FromResult(false);
         if (BaseData == null)
         {
             FLLog.Error("Player", $"{Player.Name} tried to sell good while in space");
@@ -339,6 +405,15 @@ public class BasesidePlayer : IBasesidePlayer
             return Task.FromResult(false);
         }
 
+        if (count <= 0)
+        {
+            FLLog.Error("Player", $"{Player.Name} tried to sell a non-positive quantity");
+            return Task.FromResult(false);
+        }
+
+        if (Player.Game.DynamicMarketV1Enabled)
+            return SellGoodWithDynamicMarketAsync(slot, count, expectedQuote!);
+
         var unitPrice = BaseData.GetUnitPrice(slot.Equipment!);
 
         if (slot.Equipment is not CommodityEquipment)
@@ -355,6 +430,108 @@ public class BasesidePlayer : IBasesidePlayer
         Player.UpdateCurrentInventory();
         return Task.FromResult(true);
     }
+
+    private Task<bool> PurchaseGoodWithDynamicMarketAsync(string item, int count, Equipment equipment,
+        string? hardpoint, Equipment? bundledAmmo, int bundledAmmoCount, NetMarketQuoteV1 expectedQuote)
+    {
+        var character = Player.Character!;
+        var systemId = BaseData!.System?.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(systemId) || Player.GatewayCharacterId <= 0 ||
+            Player.GatewayLeaseToken is null || Player.GatewayLeaseVersion <= 0)
+            return Task.FromResult(false);
+
+        var quantity = (long)count;
+        var tradeId = Guid.NewGuid();
+        long committedPrice = 0;
+        var quoteRequest = new LancerNexus.Protocol.MarketTradeQuoteReadRequestV1
+        {
+            CorrelationId = Guid.NewGuid(), CharacterId = Player.GatewayCharacterId,
+            LeaseToken = Player.GatewayLeaseToken, LeaseVersion = Player.GatewayLeaseVersion,
+            SystemId = systemId, MarketId = BaseData.Nickname.ToLowerInvariant(),
+            GoodId = item.ToLowerInvariant(), Side = LancerNexus.Protocol.MarketTradeSideV1.Buy,
+            Quantity = quantity
+        };
+
+        return Player.CommitGatewayMarketTradeAsync(quoteRequest, (save, quote, _) =>
+        {
+            committedPrice = quote.TotalPrice;
+            if (!MatchesExpectedQuote(quote, _, expectedQuote))
+                return new LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1();
+            if (!MarketTradeSaveProjection.TryPurchase(save, equipment.Nickname, count, hardpoint,
+                    bundledAmmo?.Nickname, bundledAmmoCount, committedPrice))
+                return new LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1();
+            return CreateMarketReservation(quoteRequest, quote, tradeId);
+        }, () =>
+        {
+            if (!ReferenceEquals(Player.Character, character))
+                throw new InvalidOperationException("Player character changed while market trade was pending.");
+            using var transaction = character.BeginTransaction();
+            if (!string.IsNullOrWhiteSpace(hardpoint))
+                transaction.AddCargo(equipment, hardpoint, 1);
+            else
+                transaction.AddCargo(equipment, null, count);
+            if (bundledAmmo is not null && bundledAmmoCount > 0)
+                transaction.AddCargo(bundledAmmo, null, bundledAmmoCount);
+            transaction.UpdateCredits(character.Credits - committedPrice);
+        });
+    }
+
+    private Task<bool> SellGoodWithDynamicMarketAsync(NetCargo slot, int count, NetMarketQuoteV1 expectedQuote)
+    {
+        var character = Player.Character!;
+        var equipment = slot.Equipment!;
+        var systemId = BaseData!.System?.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(systemId) || Player.GatewayCharacterId <= 0 ||
+            Player.GatewayLeaseToken is null || Player.GatewayLeaseVersion <= 0 ||
+            count > slot.Count)
+            return Task.FromResult(false);
+
+        var quantity = (long)count;
+        var tradeId = Guid.NewGuid();
+        var quoteRequest = new LancerNexus.Protocol.MarketTradeQuoteReadRequestV1
+        {
+            CorrelationId = Guid.NewGuid(), CharacterId = Player.GatewayCharacterId,
+            LeaseToken = Player.GatewayLeaseToken, LeaseVersion = Player.GatewayLeaseVersion,
+            SystemId = systemId, MarketId = BaseData.Nickname.ToLowerInvariant(),
+            GoodId = equipment.Nickname.ToLowerInvariant(), Side = LancerNexus.Protocol.MarketTradeSideV1.Sell,
+            Quantity = quantity
+        };
+        long committedPrice = 0;
+
+        return Player.CommitGatewayMarketTradeAsync(quoteRequest, (save, quote, _) =>
+        {
+            committedPrice = quote.TotalPrice;
+            if (!MatchesExpectedQuote(quote, _, expectedQuote))
+                return new LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1();
+            if (!MarketTradeSaveProjection.TrySell(save, equipment.Nickname, slot.Hardpoint,
+                    slot.IsMissionItem, count, committedPrice))
+                return new LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1();
+            return CreateMarketReservation(quoteRequest, quote, tradeId);
+        }, () =>
+        {
+            if (!ReferenceEquals(Player.Character, character) || !character.Items.Contains(slot) || slot.Count < count)
+                throw new InvalidOperationException("Player inventory changed while market trade was pending.");
+            using var transaction = character.BeginTransaction();
+            transaction.RemoveCargo(slot, count);
+            transaction.UpdateCredits(checked(character.Credits + committedPrice));
+        });
+    }
+
+    private static bool MatchesExpectedQuote(LancerNexus.Protocol.MarketQuoteResponseV1 quote,
+        long expectedReputationRevision, NetMarketQuoteV1 expected) =>
+        expected.MatchesQuote(quote, expectedReputationRevision);
+
+    private LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1 CreateMarketReservation(
+        LancerNexus.Protocol.MarketTradeQuoteReadRequestV1 request,
+        LancerNexus.Protocol.MarketQuoteResponseV1 quote, Guid tradeId) => new()
+    {
+        CorrelationId = Guid.NewGuid(), TradeId = tradeId, MarketId = request.MarketId,
+        SystemId = request.SystemId, GoodId = request.GoodId, Side = request.Side, Quantity = request.Quantity,
+        ExpectedMarketRevision = quote.MarketRevision, ExpectedReputationRevision = quote.ReputationRevision,
+        ReputationPriceFactorPartsPerMillion = quote.ReputationFactorPartsPerMillion,
+        ExpectedQuoteUnitPrice = quote.QuoteUnitPrice, ExpectedTotalPrice = quote.TotalPrice,
+        CharacterId = request.CharacterId, MarketFactionId = quote.MarketFactionId ?? ""
+    };
 
     public Task<ShipPackageInfo?> GetShipPackage(int package)
     {
@@ -391,6 +568,13 @@ public class BasesidePlayer : IBasesidePlayer
         SellCount[] sellPlayer,
         SellCount[] sellPackage)
     {
+        // Ship packages still use the legacy local transaction path. Do not let
+        // that path bypass quote-bound Gateway/Coordinator commits while the
+        // dynamic goods market is enabled.
+        if (Player.Game.DynamicMarketV1Enabled)
+            return Task.FromResult(ShipPurchaseStatus.Fail);
+        if (Player.GatewayMarketTradeInProgress)
+            return Task.FromResult(ShipPurchaseStatus.Fail);
         var resolved = Player.Game.GameData.Items.GetShipPackage((uint) package);
 
         if (resolved == null)
@@ -691,6 +875,8 @@ public class BasesidePlayer : IBasesidePlayer
 
     public Task<bool> Unmount(string hardpoint)
     {
+        if (Player.GatewayMarketTradeInProgress)
+            return Task.FromResult(false);
         if (BaseData == null)
         {
             FLLog.Error("Player", $"{Player.Name} tried to unmount good while in space");
@@ -713,6 +899,8 @@ public class BasesidePlayer : IBasesidePlayer
 
     public Task<bool> Mount(int id)
     {
+        if (Player.GatewayMarketTradeInProgress)
+            return Task.FromResult(false);
         if (BaseData == null)
         {
             FLLog.Error("Player", $"{Player.Name} tried to mount good while in space");

@@ -32,6 +32,7 @@ struct Output
 {
     float2 texCoord : TEXCOORD0;
     float4 color : TEXCOORD1;
+    float viewDepth : TEXCOORD2;
     float4 position : SV_Position;
 };
 
@@ -82,18 +83,43 @@ Output main(int vertexID: SV_VertexID)
             //For motion blur the particle is aligned to the velocity vector (here passed via particle.normal) and stretched accordingly, while still being parallel to the screen.
 
             toCamera = normalize(CameraPosition - p);
-            up=particle.normal;
-            right=cross(up,toCamera);
-
-            //TODO: There is probably a simpler and thus better solution instead of using the angle (e.g. projected vector onto screen plane / vector parallel to it)
-            float angle = atan2(length(right),dot(up,toCamera));
             float velocity = length(particle.normal);
-            stretchVel=velocity*0.03*abs(sin(angle)); //0.03: Chosen by visual inspection of the result
+            if (velocity > 0.0001)
+            {
+                float3 velocityDirection = particle.normal / velocity;
+                right = cross(velocityDirection, toCamera);
+                // The cross-product length is |sin(angle)| for unit vectors.
+                // It avoids the atan2/sin pair and stays finite when velocity
+                // points directly toward or away from the camera.
+                float stretchFactor = length(right);
+                stretchVel = velocity * 0.03 * stretchFactor;
 
-            //Build base vectors using Gram-Schmidt
-            right=normalize(right);
-            up = normalize(cross(toCamera,right));
-            toCamera = normalize(cross(right, up));
+                float rightLengthSquared = dot(right, right);
+                if (rightLengthSquared <= 1e-8)
+                {
+                    float3 cameraRight = float3(View[0][0], View[1][0], View[2][0]);
+                    right = cameraRight - toCamera * dot(cameraRight, toCamera);
+                    rightLengthSquared = dot(right, right);
+                    if (rightLengthSquared <= 1e-8)
+                    {
+                        float3 cameraUp = float3(View[0][1], View[1][1], View[2][1]);
+                        right = cameraUp - toCamera * dot(cameraUp, toCamera);
+                        rightLengthSquared = dot(right, right);
+                    }
+                }
+
+                // Build a finite orthonormal basis even for zero/near-zero cross products.
+                right *= rsqrt(max(rightLengthSquared, 1e-8));
+                up = normalize(cross(toCamera, right));
+                toCamera = normalize(cross(right, up));
+            }
+            else
+            {
+                // A zero-velocity particle has no motion direction to align to.
+                right = float3(View[0][0], View[1][0], View[2][0]);
+                up = float3(View[0][1], View[1][1], View[2][1]);
+                stretchVel = 0.0;
+            }
         }
     }
     else if (Type == 1)
@@ -102,62 +128,69 @@ Output main(int vertexID: SV_VertexID)
         right = normalize(particle.normal);
         float3 toCamera = normalize(CameraPosition - p);
         up = cross(toCamera, right);
+        float upLength = length(up);
+        if (upLength <= 0.0001)
+        {
+            float3 cameraRight = float3(View[0][0], View[1][0], View[2][0]);
+            up = cameraRight - right * dot(cameraRight, right);
+            upLength = length(up);
+        }
+        up /= max(upLength, 0.0001);
     }
     else if (Type == 2)
     {
-        // Perp
-        right = cross(particle.normal, float3(0.0, 1.0, 0.0));
-        up = cross(right, particle.normal);
+        // Perp billboards face along the particle direction and stay upright.
+        // A vertical or zero direction needs a fallback axis to keep the basis valid.
+        float3 perpNormal = particle.normal;
+        float normalLengthSquared = dot(perpNormal, perpNormal);
+        if (normalLengthSquared <= 1e-8)
+        {
+            perpNormal = float3(0.0, 0.0, 1.0);
+        }
+        else
+        {
+            perpNormal *= rsqrt(normalLengthSquared);
+        }
+        float3 referenceAxis = abs(perpNormal.y) < 0.999
+            ? float3(0.0, 1.0, 0.0)
+            : float3(1.0, 0.0, 0.0);
+        right = normalize(cross(perpNormal, referenceAxis));
+        up = normalize(cross(right, perpNormal));
     }
 
-    float3 positions[4];
-    float3 vUp;
-    float3 vRight;
+    float3 position;
+    float sideX = (vertex & 1) != 0 ? 1.0 : -1.0;
+    float sideY = (vertex & 2) != 0 ? 1.0 : -1.0;
 
     if (particle.motionBlurEnabled && (Type == 0))
     {
-        //TODO: Optimize rendering. The way particles are rendered now makes this much more expensive (3 times the cost, since 3 results are not used).
-
         //Create rotation matrix for particle alignment to the velocity vector
         float3x3 rotmat=float3x3(right, up, toCamera);
-
-        //For motion blur the start of the particle is being stretched to an earlier position depending on the velocity
-        float3 quadPositions[4]={
-            float3(-1.0 * particle.halfSize.x, -1.0 * particle.halfSize.y - stretchVel, 0.0),
-            float3( 1.0 * particle.halfSize.x, -1.0 * particle.halfSize.y - stretchVel, 0.0),
-            float3(-1.0 * particle.halfSize.x,  1.0 * particle.halfSize.y, 0.0),
-            float3( 1.0 * particle.halfSize.x,  1.0 * particle.halfSize.y, 0.0),
-        };
-
-        //Apply rotation matrix
-        positions[0] = p + mul(quadPositions[0], rotmat);
-        positions[1] = p + mul(quadPositions[1], rotmat);
-        positions[2] = p + mul(quadPositions[2], rotmat);
-        positions[3] = p + mul(quadPositions[3], rotmat);
+        // Each invocation computes only its own corner instead of rebuilding
+        // all four corners for each of the six triangle-list vertices.
+        float localY = sideY * particle.halfSize.y;
+        if (sideY < 0.0)
+            localY -= stretchVel;
+        float3 quadPosition = float3(sideX * particle.halfSize.x, localY, 0.0);
+        position = p + mul(quadPosition, rotmat);
     }
     else
     {
         float s, c;
         sincos(particle.rotate, s, c);
-        vUp = (c * right - s * up) * particle.halfSize.x;
-        vRight = (s * right + c * up) * particle.halfSize.y;
-
-        positions[0] = p - vRight - vUp;
-        positions[1] = p + vRight - vUp,
-        positions[2] = p - vRight + vUp,
-        positions[3] = p + vRight + vUp;
+        float3 vUp = (c * right - s * up) * particle.halfSize.x;
+        float3 vRight = (s * right + c * up) * particle.halfSize.y;
+        position = p + (sideX * vRight) + (sideY * vUp);
     }
 
-    float2 uvs[4] = {
-        particle.texCoords.xw,
-        particle.texCoords.zw,
-        particle.texCoords.xy,
-        particle.texCoords.zy
-    };
+    float2 uv = float2(
+        (vertex & 1) != 0 ? particle.texCoords.z : particle.texCoords.x,
+        (vertex & 2) != 0 ? particle.texCoords.y : particle.texCoords.w);
 
     Output output;
-    output.position = mul(float4(positions[vertex], 1.0), ViewProjection);
-    output.texCoord = uvs[vertex];
+    output.position = mul(float4(position, 1.0), ViewProjection);
+    output.viewDepth = abs(mul(float4(position, 1.0), View).z);
+    output.texCoord = uv;
     output.color = color;
     return output;
 }

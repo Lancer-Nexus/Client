@@ -57,6 +57,15 @@ namespace LibreLancer.Fx
             Scale = new(1);
         }
 
+        internal static Vector3 GetNormal(Vector3 velocity, Vector3 fallbackNormal)
+        {
+            if (velocity.LengthSquared() > float.Epsilon)
+                return Vector3.Normalize(velocity);
+            if (fallbackNormal.LengthSquared() > float.Epsilon)
+                return Vector3.Normalize(fallbackNormal);
+            return Vector3.UnitY;
+        }
+
         private Vector3 Project(Billboards billboards, Vector3 pt)
 		{
 			var mvp = billboards.Camera.ViewProjection;
@@ -66,16 +75,19 @@ namespace LibreLancer.Fx
         public override void Draw(ParticleEffectInstance instance, AppearanceReference node, int nodeIdx,
             Matrix4x4 transform, float sparam)
         {
-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
+            var node_tr = instance.NodeTransforms[node.NodeIdx];
             var count = instance.Buffer.GetCount(nodeIdx);
             TextureHandler.Update(Texture, instance.Resources!);
 
             for (int i = 0; i < count; i++)
             {
                 ref var particle = ref instance.Buffer[nodeIdx, i];
-                particle.Normal = particle.Velocity.Normalized();
+                particle.Normal = GetNormal(particle.Velocity, particle.Normal);
 
                 var time = particle.TimeAlive / particle.LifeSpan;
+                var a = Alpha!.GetValue(sparam, time);
+                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
+                    continue;
                 var src_pos = particle.Position;
                 var l = Length!.GetValue(sparam, time);
                 var w = Width!.GetValue(sparam, time);
@@ -88,9 +100,14 @@ namespace LibreLancer.Fx
                 }
 
                 var p = Vector3.Transform(src_pos, node_tr);
+                if (!PassesVisibilityFields(node, instance, p, sparam))
+                    continue;
                 var c = Color!.GetValue(sparam, time);
-                var a = Alpha!.GetValue(sparam, time);
                 var n = Vector3.TransformNormal(particle.Normal, node_tr);
+                if (ViewingAngleFade)
+                {
+                    a *= GetViewingAngleFade(n, instance.Pool.Camera.Position - p);
+                }
 
                 instance.Pool.AddParticle(
                     TextureHandler,
@@ -119,4 +136,3 @@ namespace LibreLancer.Fx
         }
 	}
 }
-

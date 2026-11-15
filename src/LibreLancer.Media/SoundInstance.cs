@@ -39,6 +39,9 @@ public class SoundInstance
     internal SourceProperties SetProperties;
     internal bool Active;
     internal bool Looping;
+    internal volatile bool PlayingOnSDL3;
+    internal volatile int SDL3QueuedBytes;
+    internal double SDL3RemainingDuration;
     internal double StartTime;
     internal int Source = -1;
     internal uint Buffer;

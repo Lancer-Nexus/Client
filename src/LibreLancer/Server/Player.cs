@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Dataflow;
+using MessagePack;
 using LibreLancer.Client;
 using LibreLancer.Data;
 using LibreLancer.Data.GameData;
@@ -41,6 +42,11 @@ namespace LibreLancer.Server
     {
         public const float DefaultVisitDistance = 10000f;
 
+        internal static bool CanLoadCharacterSystem(bool clusterTransfersEnabled, string? savedSystem,
+            Func<string, bool> ownsSystem) =>
+            !clusterTransfersEnabled ||
+            (!string.IsNullOrWhiteSpace(savedSystem) && ownsSystem(savedSystem));
+
         // ID
         public int ID = 0;
 
@@ -56,8 +62,42 @@ namespace LibreLancer.Server
         private PreloadObject[] msnPreload = null!;
         private readonly DynamicThn thns = new();
         private bool jumpPending;
+        private JumperNpc[]? pendingClusterJumpers;
+        private ServerWorld? pendingClusterJumpSourceWorld;
 
         private ConcurrentQueue<Action> saveActions = new();
+        private readonly object transferSync = new();
+        private readonly object saveSync = new();
+        private readonly SemaphoreSlim packetProcessingGate = new(1, 1);
+        private Guid transferId;
+        private long transferCharacterId;
+        private Task<byte[]>? transferSnapshotTask;
+        private int transferState;
+        private int sourceDisconnected;
+        private readonly long? transferLoginCharacterId;
+        private readonly SaveGame? transferLoginSaveGame;
+        private readonly LancerNexus.Protocol.NpcTransferSnapshot? transferLoginNpcSnapshot;
+
+        private const int TransferActive = 0;
+        private const int TransferFreezing = 1;
+        private const int TransferFrozen = 2;
+        private const int TransferReleased = 3;
+        private const int ShutdownFrozen = 4;
+        private const int MaxTransferSnapshotBytes = 16 * 1024 * 1024;
+
+        public bool TransferInProgress => Volatile.Read(ref transferState) is TransferFreezing or TransferFrozen;
+        public bool IsShutdownFrozen => Volatile.Read(ref transferState) == ShutdownFrozen;
+
+        public (Guid TransferId, long CharacterId)? PendingTransfer
+        {
+            get
+            {
+                lock (transferSync)
+                    return TransferInProgress && transferId != Guid.Empty && transferCharacterId > 0
+                        ? (transferId, transferCharacterId)
+                        : null;
+            }
+        }
 
         // State
         public NetCharacter? Character;
@@ -84,17 +124,142 @@ namespace LibreLancer.Server
 
         private Guid playerGuid; //:)
         public Guid AccountId => playerGuid;
+        // Populated exclusively from Gateway admission, never from a client chat payload.
+        public Guid GatewaySessionId { get; internal set; }
+        public Guid GatewayTransferId { get; internal set; }
+        public long GatewayCharacterId { get; internal set; }
+        public string? GatewayLeaseToken { get; internal set; }
+        public long GatewayLeaseVersion { get; internal set; }
+        public DateTimeOffset GatewayLeaseValidUntilUtc { get; internal set; }
+        public long StableCharacterId => GatewayCharacterId > 0 ? GatewayCharacterId : Character?.ID ?? 0;
+        private readonly ConcurrentDictionary<long, long> gatewayCharacterIds = new();
+        private CancellationTokenSource? gatewayLeaseRenewalCancellation;
+        private Task? gatewayLeaseRenewalTask;
+        private readonly SemaphoreSlim gatewaySnapshotWriteGate = new(1, 1);
+        private readonly SemaphoreSlim gatewayMarketTradeGate = new(1, 1);
+        private int gatewayMarketTradeInProgress;
+        private long gatewaySnapshotGeneration;
+        private long gatewaySnapshotRevision;
+        private long nextGatewaySnapshotUtcTicks;
+        internal bool GatewayMarketTradeInProgress => Volatile.Read(ref gatewayMarketTradeInProgress) != 0;
+        private int adminQueryRunning;
+        private long lastAdminQuery;
+
+        private void HandleAdminQuery(string text)
+        {
+            if (PermissionChatCommand.IsCommand(text))
+            {
+                HandlePermissionCommand(text);
+                return;
+            }
+            void HandlePermissionCommand(string permissionText)
+            {
+                if (!PermissionChatCommand.TryParse(permissionText, Game.InstanceId, out var query) || query is null)
+                {
+                    rpcClient.OnConsoleMessage("Admin: /admin permission node <UUID> <allow|deny> <exact|wildcard|regex> <node> [global|instance]");
+                    rpcClient.OnConsoleMessage("Admin: /admin permission group <assign|remove|promote|demote> <UUID> <group|ladder> [global|instance]");
+                    rpcClient.OnConsoleMessage("Admin: /admin op <UUID> [global|instance] | /admin deop <UUID> [global|instance]");
+                    return;
+                }
+                if (Interlocked.CompareExchange(ref adminQueryRunning, 1, 0) != 0)
+                {
+                    rpcClient.OnConsoleMessage("Admin: Anfrage läuft bereits.");
+                    return;
+                }
+                var now = Environment.TickCount64;
+                if (lastAdminQuery != 0 && now - lastAdminQuery < 2000)
+                {
+                    Interlocked.Exchange(ref adminQueryRunning, 0);
+                    rpcClient.OnConsoleMessage("Admin: Bitte kurz warten.");
+                    return;
+                }
+                lastAdminQuery = now;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var result = await Game.MutateAdministrationPermissionAsync(new GamePermissionMutationRequest(
+                            AccountId, GatewaySessionId, StableCharacterId, GatewayTransferId, query));
+                        rpcClient.OnConsoleMessage(result.Status switch
+                        {
+                            "ok" => "Admin: Rechteänderung synchronisiert.",
+                            "sync_pending" => $"Admin: Rechteänderung gespeichert (Revision {result.Revision}); Instanzen gleichen ab.",
+                            "denied" => "Admin: Keine Berechtigung permissions.manage.",
+                            "conflict" => "Admin: Änderung steht im Konflikt mit dem aktuellen Gruppenmodell.",
+                            _ => "Admin: Permissions-Dienst derzeit nicht verfügbar."
+                        });
+                    }
+                    catch (Exception e)
+                    {
+                        FLLog.Warning("Administration", $"Permission command unavailable ({e.GetType().Name})");
+                        rpcClient.OnConsoleMessage("Admin: Permissions-Dienst derzeit nicht erreichbar.");
+                    }
+                    finally { Interlocked.Exchange(ref adminQueryRunning, 0); }
+                });
+            }
+            var query = LancerNexus.Protocol.AdminQuery.ParseChat(text);
+            if (query == null)
+            {
+                rpcClient.OnConsoleMessage("Admin: /admin help | status | instances | instance <ID>");
+                return;
+            }
+            if (Interlocked.CompareExchange(ref adminQueryRunning, 1, 0) != 0)
+            {
+                rpcClient.OnConsoleMessage("Admin: Anfrage läuft bereits.");
+                return;
+            }
+            var now = Environment.TickCount64;
+            if (lastAdminQuery != 0 && now - lastAdminQuery < 2000)
+            {
+                Interlocked.Exchange(ref adminQueryRunning, 0);
+                rpcClient.OnConsoleMessage("Admin: Bitte kurz warten.");
+                return;
+            }
+            lastAdminQuery = now;
+            var characterId = StableCharacterId;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var result = await Game.QueryAdministrationAsync(new LancerNexus.Protocol.GameAdminQueryRequest
+                    {
+                        AccountId = AccountId, SessionId = GatewaySessionId, TransferId = GatewayTransferId,
+                        CharacterId = characterId, Query = query
+                    });
+                    foreach (var line in result.Lines) rpcClient.OnConsoleMessage("Admin: " + line);
+                }
+                catch (Exception e)
+                {
+                    FLLog.Warning("Administration", $"Private admin query unavailable ({e.GetType().Name})");
+                    rpcClient.OnConsoleMessage("Admin: Administration derzeit nicht erreichbar.");
+                }
+                finally { Interlocked.Exchange(ref adminQueryRunning, 0); }
+            });
+        }
         public NetResponseHandler ResponseHandler;
 
         private RemoteClientPlayer rpcClient;
 
         public RemoteClientPlayer RpcClient => rpcClient;
 
-        public Player(IPacketClient client, GameServer game, Guid playerGuid)
+        public Player(IPacketClient client, GameServer game, Guid playerGuid, long? transferLoginCharacterId = null,
+            SaveGame? transferLoginSaveGame = null,
+            LancerNexus.Protocol.NpcTransferSnapshot? transferLoginNpcSnapshot = null,
+            string? transferLeaseToken = null, long transferLeaseVersion = 0)
         {
             this.Client = client;
             this.Game = game;
             this.playerGuid = playerGuid;
+            this.transferLoginCharacterId = transferLoginCharacterId;
+            this.transferLoginSaveGame = transferLoginSaveGame;
+            this.transferLoginNpcSnapshot = transferLoginNpcSnapshot;
+            if (transferLoginCharacterId is > 0 && transferLeaseToken is not null && transferLeaseVersion > 0)
+            {
+                GatewayCharacterId = transferLoginCharacterId.Value;
+                GatewayLeaseToken = transferLeaseToken;
+                GatewayLeaseVersion = transferLeaseVersion;
+                GatewayLeaseValidUntilUtc = DateTimeOffset.UtcNow.AddSeconds(10);
+            }
             ID = Interlocked.Increment(ref _gid);
             ResponseHandler = new NetResponseHandler();
             rpcClient = new RemoteClientPlayer(client, ResponseHandler);
@@ -119,11 +284,13 @@ namespace LibreLancer.Server
 
         public void UpdateMissionRuntime(double elapsed)
         {
+            if (Volatile.Read(ref transferState) != TransferActive)
+                return;
             msnRuntime?.Update(elapsed);
 
             if (Space != null)
             {
-                while (worldActions.Count > 0)
+                while (worldActions.Count > 0 && !Space.World.NPCs.HasPendingMissionSpawns(msnRuntime))
                     worldActions.Dequeue()();
             }
         }
@@ -150,6 +317,7 @@ namespace LibreLancer.Server
                 MissionRuntime.PlayerLaunch();
                 MissionRuntime.CheckMissionScript();
                 MissionRuntime.EnteredSpace();
+                MissionRuntime.CheckMissionScript();
             }
         }
 
@@ -239,7 +407,9 @@ namespace LibreLancer.Server
         public void StartRandomMission(GeneratedRandomMission mission, NetMissionOffer netOffer)
         {
             ActiveRandomMissionPosition = mission.Parameters.TargetPosition;
-            msnRuntime = new MissionRuntime(mission.CreateScript(), this, []);
+            var missionNickname = $"random-{Guid.NewGuid():N}";
+            msnRuntime = new MissionRuntime(mission.CreateScript(), this, [], missionNickname: missionNickname,
+                generatedMissionState: mission.CaptureTransferState());
             rpcClient.SetActiveRandomMission(netOffer);
             // Keep the objective in the mission runtime as well as on the client. This
             // makes the accepted offer a real active mission and lets the normal space
@@ -773,6 +943,12 @@ namespace LibreLancer.Server
 
         private void BeginGame(NetCharacter c, SaveGame? sg)
         {
+            // Disconnect can save immediately if an initial RPC fails. Hydrate
+            // the location before exposing this character to that cleanup path.
+            Base = c.Base;
+            System = c.System!;
+            Position = c.Position;
+            Orientation = c.Orientation == Quaternion.Zero ? Quaternion.Identity : c.Orientation;
             Character = c;
             MPlayer = sg?.MPlayer ?? new() { CanDock = 1, CanTl = 1 };
             StartTime = DateTime.UtcNow;
@@ -792,26 +968,22 @@ namespace LibreLancer.Server
                 rpcClient.UpdateVisits(VisitBundle.Compress(c.GetAllVisitFlags()));
             }
 
-            Base = Character.Base;
-            System = Character.System!;
-            Position = Character.Position;
-            Orientation = Character.Orientation;
-
-            if (Orientation == Quaternion.Zero)
-            {
-                Orientation = Quaternion.Identity;
-            }
 
             foreach (var player in Game.AllPlayers.Where(x => x != this))
             {
                 player.RpcClient.OnPlayerJoin(ID, Name!);
             }
 
-            rpcClient.ListPlayers(Character.Admin);
+            rpcClient.ListPlayers(false);
 
             if (sg != null)
             {
-                InitStory(sg);
+                var missionTransferState = transferLoginNpcSnapshot is null
+                    ? null
+                    : MessagePackSerializer.Deserialize<LancerNexus.Protocol.NpcMissionRuntimeStateV1>(
+                        transferLoginNpcSnapshot.MissionRuntimeState,
+                        MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData));
+                InitStory(sg, missionTransferState);
             }
 
             rpcClient.UpdateCharacterProgress((int) Character.Rank, (long) (Story?.NextLevelWorth ?? -1));
@@ -826,7 +998,7 @@ namespace LibreLancer.Server
                 SpaceInitialSpawn(null);
             }
 
-            Game.ServerEvents.Enqueue(new ServerEvent
+            Game.PublishServerEvent(new ServerEvent
             {
                 Type = ServerEventType.CharacterConnected,
                 TimeUtc = DateTime.UtcNow,
@@ -856,20 +1028,58 @@ namespace LibreLancer.Server
 
         private void SpaceInitialSpawn(SaveGame? sg)
         {
+            FLLog.Info("SpawnFlow", "Initial spawn requested.");
             ClearScan();
             var sys = Game.GameData.Items.Systems.Get(System);
             Game.Worlds.RequestWorld(sys!, (world) =>
             {
+                FLLog.Info("SpawnFlow", "Initial spawn world callback received.");
                 Space = new SpacePlayer(world, this);
                 world.EnqueueAction(() =>
                 {
+                    if (transferLoginNpcSnapshot != null)
+                    {
+                        if (MissionRuntime == null)
+                        {
+                            FLLog.Error("NPC Transfer", "Target mission runtime was not restored before NPC activation.");
+                            Client.Disconnect(DisconnectReason.LoginError);
+                            return;
+                        }
+                    }
                     rpcClient.SpawnPlayer(ID, System, world.GameWorld.CrcTranslation.ToArray(), Objective, Position,
                         Orientation, Character!.GetDestroyedParts(), world.CurrentTick);
+                    FLLog.Info("SpawnFlow", "Initial SpawnPlayer RPC queued.");
                     var pship = world.SpawnPlayer(this, Position, Orientation);
+                    if (transferLoginNpcSnapshot != null)
+                    {
+                        try
+                        {
+                            var arrivingNpcs = GameServer.RebaseNpcSnapshotAtArrival(transferLoginNpcSnapshot, world);
+                            world.NPCs.RestoreTransfer(arrivingNpcs, MissionRuntime);
+                        }
+                        catch (Exception error)
+                        {
+                            FLLog.Error("NPC Transfer", $"Could not activate committed NPC transfer: {error.Message}");
+                            Client.Disconnect(DisconnectReason.LoginError);
+                            return;
+                        }
+                    }
                     world.Population.PopulateInitialAroundPlayer(pship);
 
                     // Ensure mission runtime is properly initialized when spawning in space
                     HandleSpaceEntry();
+                    if (transferLoginNpcSnapshot != null)
+                    {
+                        try
+                        {
+                            Game.MarkNpcTransferActivated(transferLoginNpcSnapshot.TransferId);
+                        }
+                        catch (Exception error)
+                        {
+                            FLLog.Error("NPC Transfer", $"Could not persist activation receipt: {error.Message}");
+                            Client.Disconnect(DisconnectReason.LoginError);
+                        }
+                    }
                 });
             }, msnPreload);
         }
@@ -938,13 +1148,13 @@ namespace LibreLancer.Server
                         Rep = x.Rep,
                         ForSale = x.ForSale
                     }).ToArray(), GetSoldShips().ToArray(), Baseside.NetMissionOffers,
-                    Character.GetDestroyedParts());
+                    Character.GetDestroyedParts(), Game.DynamicMarketV1Enabled);
             }
         }
 
         private uint[] loadTriggers = null!;
 
-        public void LoadMission()
+        public void LoadMission(LancerNexus.Protocol.NpcMissionRuntimeStateV1? transferState = null)
         {
             if (Story?.CurrentMission != null)
             {
@@ -953,12 +1163,16 @@ namespace LibreLancer.Server
 
                 // Load the mission script
                 var missionIni = Game.GameData.Items.Ini.LoadMissionIni(Story.CurrentMission);
-                msnRuntime = new MissionRuntime(new(missionIni!, Game.GameData.Items), this, loadTriggers!);
+                msnRuntime = new MissionRuntime(new(missionIni!, Game.GameData.Items), this, loadTriggers!,
+                    transferState, Story.CurrentMission.Nickname);
                 msnPreload = msnRuntime.Script.CalculatePreloads(Game.GameData);
                 // rpcClient.SetPreloads(msnPreload); // TODO: Re-implement
 
                 // Ensure mission runtime is properly initialized
-                msnRuntime.Update(0.0);
+                if (transferState == null)
+                    msnRuntime.Update(0.0);
+                if (transferState != null)
+                    msnRuntime.GiveNNObjectives();
 
                 // Debug: Log the mission script details
                 FLLog.Debug("Mission",
@@ -991,7 +1205,7 @@ namespace LibreLancer.Server
             rpcClient.UpdateCharacterProgress((int) Character!.Rank, (long) (Story?.NextLevelWorth ?? -1));
         }
 
-        private void InitStory(SaveGame sg)
+        private void InitStory(SaveGame sg, LancerNexus.Protocol.NpcMissionRuntimeStateV1? transferState = null)
         {
             var msn = sg.StoryInfo?.Mission ?? "No_Mission";
             var missionNum = sg.StoryInfo?.MissionNum ?? 0;
@@ -1044,9 +1258,38 @@ namespace LibreLancer.Server
             loadTriggers = sg.TriggerSave.Select(x => (uint) x.Trigger).ToArray();
 
             // Only load mission if we have a valid mission
-            if (Story?.CurrentMission != null)
+            if (transferState?.GeneratedMission is { } generatedMission)
             {
-                LoadMission();
+                ActiveRandomMissionPosition = new Vector3(generatedMission.TargetPosition.X,
+                    generatedMission.TargetPosition.Y, generatedMission.TargetPosition.Z);
+                var script = GeneratedRandomMission.CreateTransferScript(Game.GameData.Items, generatedMission);
+                msnRuntime = new MissionRuntime(script, this, [], transferState, transferState.MissionNickname,
+                    generatedMission);
+                msnPreload = msnRuntime.Script.CalculatePreloads(Game.GameData);
+                var offerFaction = Game.GameData.Items.Factions.Get(generatedMission.OfferFactionNickname)
+                    ?? throw new InvalidDataException("Generated mission offer faction is unavailable on the target.");
+                var destinationSystem = Game.GameData.Items.Systems.Get(generatedMission.DestinationSystemNickname)
+                    ?? throw new InvalidDataException("Generated mission destination system is unavailable on the target.");
+                rpcClient.SetActiveRandomMission(new NetMissionOffer
+                {
+                    Id = generatedMission.Id,
+                    FactionIdsName = offerFaction.IdsName,
+                    SystemIdsName = destinationSystem.IdsName,
+                    Reward = generatedMission.Reward,
+                    MissionType = generatedMission.MissionType,
+                    OfferText = generatedMission.OfferText,
+                    TargetName = generatedMission.TargetName
+                });
+                msnRuntime.GiveNNObjectives();
+                if (Space != null)
+                {
+                    HandleSpaceEntry();
+                    msnRuntime.Update(0.1);
+                }
+            }
+            else if (Story?.CurrentMission != null)
+            {
+                LoadMission(transferState);
             }
             else
             {
@@ -1062,6 +1305,59 @@ namespace LibreLancer.Server
             worldActions.Enqueue(a);
         }
 
+        internal void DrainMissionWorldActionsForTransfer()
+        {
+            while (worldActions.Count > 0)
+            {
+                if (Space?.World.NPCs.HasPendingMissionSpawns(msnRuntime) == true)
+                    throw new InvalidOperationException("Mission NPC identity allocation is still pending.");
+                worldActions.Dequeue()();
+            }
+            if (Space?.World.NPCs.HasPendingMissionSpawns(msnRuntime) == true)
+                throw new InvalidOperationException("Mission NPC identity allocation is still pending.");
+        }
+
+        private async Task LoadGatewayCharacterRosterAsync()
+        {
+            var localByName = CharacterList.ToDictionary(character => character.Name, StringComparer.Ordinal);
+            var gatewayRoster = await Game.ListGatewayCharactersAsync(playerGuid, GatewaySessionId);
+            var reconciled = new List<SelectableCharacter>(gatewayRoster.Length);
+            var identityMap = new Dictionary<long, long>();
+            foreach (var entry in gatewayRoster)
+            {
+                localByName.TryGetValue(entry.DisplayName, out var local);
+                SelectableCharacter selectable;
+                if (local is not null)
+                {
+                    selectable = local;
+                }
+                else
+                {
+                    var preview = await Game.ReadCharacterPreviewAsync(playerGuid, GatewaySessionId,
+                        entry.CharacterId);
+                    if (preview is null)
+                    {
+                        FLLog.Warning("Gateway", $"Character '{entry.DisplayName}' has no local cache or Gateway snapshot and was omitted from this instance's roster.");
+                        continue;
+                    }
+                    var save = SaveGame.FromString($"gateway-preview-{entry.CharacterId}.fl",
+                        new UTF8Encoding(false, true).GetString(preview.Payload));
+                    if (save.Player?.Name is not { } storedName ||
+                        !storedName.Equals(entry.DisplayName, StringComparison.Ordinal))
+                        throw new InvalidDataException("Gateway character preview name does not match its roster identity.");
+                    var localId = await Game.Database.EnsureGatewayCharacterCacheAsync(playerGuid,
+                        entry.DisplayName, db => NetCharacter.SaveToDbCharacter(Game, save, db));
+                    selectable = NetCharacter.OpenSaveGame(Game, save, localId).ToSelectable();
+                }
+                reconciled.Add(selectable);
+                identityMap[selectable.Id] = entry.CharacterId;
+            }
+            CharacterList = reconciled;
+            gatewayCharacterIds.Clear();
+            foreach (var pair in identityMap)
+                gatewayCharacterIds[pair.Key] = pair.Value;
+        }
+
         public async Task OnLoggedIn()
         {
             try
@@ -1074,7 +1370,7 @@ namespace LibreLancer.Server
                     FLLog.Info("Server", $"Account {playerGuid} is banned, kicking.");
                     Client.Disconnect(DisconnectReason.Banned);
 
-                    Game.ServerEvents.Enqueue(new ServerEvent
+                    Game.PublishServerEvent(new ServerEvent
                     {
                         Type = ServerEventType.PlayerDisconnected,
                         TimeUtc = DateTime.UtcNow,
@@ -1084,20 +1380,79 @@ namespace LibreLancer.Server
                     return;
                 }
 
-                Client.SendPacket(new LoginSuccessPacket(), PacketDeliveryMethod.ReliableOrdered);
-                Client.SendPacket(new OpenCharacterListPacket()
+                if (Game.ClusterTransfersEnabled)
                 {
-                    Info = new CharacterSelectInfo()
+                    try
                     {
-                        ServerName = Game.ServerName,
-                        ServerDescription = Game.ServerDescription,
-                        ServerNews = Game.ServerNews,
-                        Characters = CharacterList,
+                        await LoadGatewayCharacterRosterAsync();
                     }
-                }, PacketDeliveryMethod.ReliableOrdered);
-                packetQueueTask = Task.Factory.StartNew(ProcessPacketQueue, TaskCreationOptions.LongRunning);
+                    catch (Exception error)
+                    {
+                        FLLog.Warning("Gateway", $"Authoritative character roster load failed: {error}");
+                        Client.Disconnect(DisconnectReason.LoginError);
+                        return;
+                    }
+                }
 
-                Game.ServerEvents.Enqueue(new ServerEvent
+                Client.SendPacket(new LoginSuccessPacket(), PacketDeliveryMethod.ReliableOrdered);
+                packetQueueTask = Task.Factory.StartNew(ProcessPacketQueue, TaskCreationOptions.LongRunning);
+                if (transferLoginCharacterId is long gatewayCharacterId)
+                {
+                    var transferredName = transferLoginSaveGame?.Player?.Name;
+                    var selected = string.IsNullOrWhiteSpace(transferredName) ? null :
+                        CharacterList.SingleOrDefault(x => x.Name.Equals(transferredName, StringComparison.OrdinalIgnoreCase));
+                    var localCharacterId = selected?.Id ?? 0;
+                    if (selected == null || !Game.CharactersInUse.Add(localCharacterId))
+                    {
+                        Client.Disconnect(DisconnectReason.LoginError);
+                        return;
+                    }
+                    if (GatewayCharacterId > 0 && GatewayLeaseToken is { } targetLeaseToken)
+                    {
+                        try
+                        {
+                            var renewed = await Game.RenewCharacterLeaseAsync(GatewayCharacterId, targetLeaseToken,
+                                GatewayLeaseVersion);
+                            GatewayLeaseValidUntilUtc = renewed.ValidUntilUtc;
+                            var stored = await Game.ReadCharacterSnapshotAsync(GatewayCharacterId, targetLeaseToken,
+                                GatewayLeaseVersion);
+                            gatewaySnapshotRevision = stored?.Revision ?? 0;
+                            if (transferLoginSaveGame is not null)
+                                await PersistGatewaySnapshotAsync(transferLoginSaveGame);
+                        }
+                        catch (Exception error)
+                        {
+                            Game.CharactersInUse.Remove(localCharacterId);
+                            FLLog.Warning("Gateway", $"Transferred character snapshot activation failed ({error.GetType().Name}).");
+                            Client.Disconnect(DisconnectReason.LoginError);
+                            return;
+                        }
+                    }
+                    if (GatewayCharacterId != gatewayCharacterId)
+                    {
+                        Game.CharactersInUse.Remove(localCharacterId);
+                        Client.Disconnect(DisconnectReason.LoginError);
+                        return;
+                    }
+                    BeginGame(await NetCharacter.FromDb(localCharacterId, Game), transferLoginSaveGame);
+                    ScheduleNextGatewaySnapshot();
+                    StartGatewayLeaseRenewal();
+                }
+                else
+                {
+                    Client.SendPacket(new OpenCharacterListPacket()
+                    {
+                        Info = new CharacterSelectInfo()
+                        {
+                            ServerName = Game.ServerName,
+                            ServerDescription = Game.ServerDescription,
+                            ServerNews = Game.ServerNews,
+                            Characters = CharacterList,
+                        }
+                    }, PacketDeliveryMethod.ReliableOrdered);
+                }
+
+                Game.PublishServerEvent(new ServerEvent
                 {
                     Type = ServerEventType.PlayerConnected,
                     TimeUtc = DateTime.UtcNow,
@@ -1116,13 +1471,58 @@ namespace LibreLancer.Server
 
                 Client.Disconnect(DisconnectReason.LoginError);
 
-                Game.ServerEvents.Enqueue(new ServerEvent
+                Game.PublishServerEvent(new ServerEvent
                 {
                     Type = ServerEventType.PlayerDisconnected,
                     TimeUtc = DateTime.UtcNow,
                     Payload = new PlayerDisconnectedEventPayload(this, DisconnectReason.LoginError)
                 });
             }
+        }
+
+        void IServerPlayer.BeginClusterTransfer(string transferId, long characterId, long leaseVersion,
+            string targetSystem, string target, string targetInstanceId, string targetEndpoint)
+        {
+            if (!Guid.TryParseExact(transferId, "N", out var id) || !Game.ClusterTransfersEnabled ||
+                StableCharacterId != characterId || leaseVersion <= 0)
+            {
+                rpcClient.TransferSnapshotStaged(transferId, false);
+                return;
+            }
+            GatewayTransferId = id;
+            _ = Task.Run(async () =>
+            {
+                var jumpers = pendingClusterJumpers ?? [];
+                var sourceWorld = pendingClusterJumpSourceWorld;
+                pendingClusterJumpers = null;
+                pendingClusterJumpSourceWorld = null;
+                try
+                {
+                    await Game.PrepareAndSendNpcTransferAsync(id, targetInstanceId, targetEndpoint, targetSystem,
+                        target, characterId, leaseVersion, jumpers, sourceWorld, MissionRuntime,
+                        DrainMissionWorldActionsForTransfer).ConfigureAwait(false);
+                    await Game.StageCharacterTransferSnapshotAsync(id, characterId, leaseVersion,
+                        targetSystem, target).ConfigureAwait(false);
+                    rpcClient.TransferSnapshotStaged(transferId, true);
+                }
+                catch (Exception error)
+                {
+                    FLLog.Error("Transfer", $"Snapshot staging failed: {error.Message}");
+                    if (jumpers.Length > 0)
+                    {
+                        try
+                        {
+                            await Game.AbortNpcTransferAndRestoreAsync(id, sourceWorld, MissionRuntime)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception restoreError)
+                        {
+                            FLLog.Error("NPC Transfer", $"Could not restore source NPCs for {id:D}: {restoreError.Message}");
+                        }
+                    }
+                    rpcClient.TransferSnapshotStaged(transferId, false);
+                }
+            });
         }
 
         public bool SinglePlayer => Client is LocalPacketClient;
@@ -1138,6 +1538,8 @@ namespace LibreLancer.Server
 
         public void EnqueuePacket(IPacket packet)
         {
+            if (Volatile.Read(ref transferState) != TransferActive)
+                return;
             inputPackets.Post(packet);
         }
 
@@ -1168,23 +1570,30 @@ namespace LibreLancer.Server
 
         public async Task ProcessPacketDirect(IPacket packet)
         {
-            if (ResponseHandler.HandlePacket(packet))
-                return;
-            if (await GeneratedProtocol.HandleIServerPlayer(packet, this, Client))
-                return;
-            if (Space != null && await GeneratedProtocol.HandleISpacePlayer(packet, Space, Client))
-                return;
-            if (Baseside != null && await GeneratedProtocol.HandleIBasesidePlayer(packet, Baseside, Client))
-                return;
-
-            if (packet is InputUpdatePacket p)
-                Space?.World.InputsUpdate(this, p);
-            else
+            await packetProcessingGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                FLLog.Info("Player", $"Disconnecting player, invalid packet type {packet.GetType()}");
-                Client.Disconnect(DisconnectReason.ConnectionError);
-                Disconnected();
+                if (Volatile.Read(ref transferState) != TransferActive)
+                    return;
+                if (ResponseHandler.HandlePacket(packet))
+                    return;
+                if (await GeneratedProtocol.HandleIServerPlayer(packet, this, Client))
+                    return;
+                if (Space != null && await GeneratedProtocol.HandleISpacePlayer(packet, Space, Client))
+                    return;
+                if (Baseside != null && await GeneratedProtocol.HandleIBasesidePlayer(packet, Baseside, Client))
+                    return;
+
+                if (packet is InputUpdatePacket p)
+                    Space?.World.InputsUpdate(this, p);
+                else
+                {
+                    FLLog.Info("Player", $"Disconnecting player, invalid packet type {packet.GetType()}");
+                    Client.Disconnect(DisconnectReason.ConnectionError);
+                    Disconnected();
+                }
             }
+            finally { packetProcessingGate.Release(); }
         }
 
         private NetLoadout? _scanLoadout;
@@ -1255,7 +1664,114 @@ namespace LibreLancer.Server
                     return false;
                 }
 
-                BeginGame(await NetCharacter.FromDb(sc.Id, Game), null);
+                GatewayCharacterLease? acquiredLease = null;
+                if (Game.ClusterTransfersEnabled)
+                {
+                    try
+                    {
+                        acquiredLease = await Game.ResolveAndAcquireCharacterLeaseAsync(playerGuid, GatewaySessionId, sc.Name);
+                        GatewayCharacterId = acquiredLease.CharacterId;
+                        GatewayLeaseToken = acquiredLease.LeaseToken;
+                        GatewayLeaseVersion = acquiredLease.LeaseVersion;
+                        GatewayLeaseValidUntilUtc = acquiredLease.ValidUntilUtc;
+                    }
+                    catch (Exception error)
+                    {
+                        Game.CharactersInUse.Remove(sc.Id);
+                        FLLog.Warning("Gateway", $"Character lease acquisition failed ({error.GetType().Name}).");
+                        return false;
+                    }
+                }
+
+                SaveGame? selectedSave = null;
+                NetCharacter selectedCharacter;
+                try
+                {
+                    if (acquiredLease is not null)
+                    {
+                        var stored = await Game.ReadCharacterSnapshotAsync(acquiredLease.CharacterId,
+                            acquiredLease.LeaseToken, acquiredLease.LeaseVersion);
+                        if (stored is not null)
+                        {
+                            selectedSave = SaveGame.FromString($"gateway-{acquiredLease.CharacterId}.fl",
+                                new UTF8Encoding(false, true).GetString(stored.Payload));
+                            if (selectedSave.Player?.Name is not { } storedName ||
+                                !storedName.Equals(sc.Name, StringComparison.Ordinal))
+                                throw new InvalidDataException("Gateway snapshot character name does not match the selected character.");
+                            gatewaySnapshotRevision = stored.Revision;
+                            selectedCharacter = NetCharacter.OpenSaveGame(Game, selectedSave, sc.Id);
+                            FLLog.Info("Gateway", $"Loaded snapshot inventory: revision={stored.Revision}, equipment={selectedSave.Player.Equip.Count}, cargo={selectedSave.Player.Cargo.Count}, runtimeItems={selectedCharacter.Items.Count}.");
+                        }
+                        else
+                        {
+                            var localCharacter = await NetCharacter.FromDb(sc.Id, Game);
+                            selectedSave = SaveWriter.CreateSave(localCharacter, null, 0, DateTime.UtcNow,
+                                Game.GameData, null, null, null);
+                            await PersistGatewaySnapshotAsync(selectedSave, acquiredLease);
+                            selectedCharacter = NetCharacter.OpenSaveGame(Game, selectedSave, sc.Id);
+                        }
+                    }
+                    else
+                    {
+                        selectedCharacter = await NetCharacter.FromDb(sc.Id, Game);
+                    }
+
+                    if (!CanLoadCharacterSystem(Game.ClusterTransfersEnabled, selectedCharacter.System,
+                            Game.OwnsSystem))
+                    {
+                        var savedSystem = string.IsNullOrWhiteSpace(selectedCharacter.System)
+                            ? "<unknown>"
+                            : selectedCharacter.System;
+                        FLLog.Warning("Gateway",
+                            $"Rejecting character selection: instance '{Game.InstanceId}' does not own saved system '{savedSystem}'.");
+                        throw new InvalidDataException(
+                            "Selected character belongs to a system this instance does not own.");
+                    }
+                }
+                catch (Exception error)
+                {
+                    Game.CharactersInUse.Remove(sc.Id);
+                    if (acquiredLease is not null)
+                    {
+                        try
+                        {
+                            await Game.ReleaseCharacterLeaseAsync(acquiredLease.CharacterId, GatewaySessionId,
+                                acquiredLease.LeaseToken, acquiredLease.LeaseVersion);
+                        }
+                        catch (Exception releaseError)
+                        {
+                            FLLog.Warning("Gateway", $"Failed character selection retained its lease until expiry ({releaseError.GetType().Name}).");
+                        }
+                        GatewayCharacterId = 0;
+                        GatewayLeaseToken = null;
+                        GatewayLeaseVersion = 0;
+                        GatewayLeaseValidUntilUtc = default;
+                    }
+                    FLLog.Warning("Gateway", $"Character snapshot load failed ({error.GetType().Name}).");
+                    return false;
+                }
+
+                SaveGame? testMission = null;
+#if DEBUG
+                if (!string.IsNullOrWhiteSpace(Game.TestMissionNickname))
+                {
+                    testMission = new SaveGame
+                    {
+                        StoryInfo = new StoryInfo
+                        {
+                            Mission = Game.TestMissionNickname,
+                            MissionNum = 0,
+                            DeltaWorth = -1
+                        }
+                    };
+                }
+#endif
+                BeginGame(selectedCharacter, selectedSave ?? testMission);
+                if (acquiredLease is not null)
+                {
+                    ScheduleNextGatewaySnapshot();
+                    StartGatewayLeaseRenewal();
+                }
                 return true;
             }
             else
@@ -1264,14 +1780,433 @@ namespace LibreLancer.Server
             }
         }
 
-        Task<bool> IServerPlayer.DeleteCharacter(int index)
+        private void StartGatewayLeaseRenewal()
+        {
+            if (GatewayCharacterId <= 0 || string.IsNullOrWhiteSpace(GatewayLeaseToken) || GatewayLeaseVersion <= 0)
+                return;
+            if (GatewayLeaseValidUntilUtc <= DateTimeOffset.UtcNow)
+            {
+                if (!TransferInProgress) Client.Disconnect(DisconnectReason.LoginError);
+                return;
+            }
+            var cancellation = new CancellationTokenSource();
+            var previous = Interlocked.Exchange(ref gatewayLeaseRenewalCancellation, cancellation);
+            previous?.Cancel();
+            gatewayLeaseRenewalTask = Task.Run(async () =>
+            {
+                while (!cancellation.IsCancellationRequested)
+                {
+                    var remaining = GatewayLeaseValidUntilUtc - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        if (!TransferInProgress) Client.Disconnect(DisconnectReason.LoginError);
+                        return;
+                    }
+                    var delay = remaining <= TimeSpan.FromSeconds(10)
+                        ? TimeSpan.Zero
+                        : TimeSpan.FromTicks(Math.Max(TimeSpan.FromSeconds(5).Ticks, remaining.Ticks / 3));
+                    try { await Task.Delay(delay, cancellation.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                    try
+                    {
+                        var renewed = await Game.RenewCharacterLeaseAsync(GatewayCharacterId, GatewayLeaseToken!,
+                            GatewayLeaseVersion, cancellation.Token).ConfigureAwait(false);
+                        if (renewed.LeaseVersion != GatewayLeaseVersion || renewed.ValidUntilUtc <= DateTimeOffset.UtcNow)
+                            throw new InvalidDataException("Gateway returned an invalid lease renewal.");
+                        GatewayLeaseValidUntilUtc = renewed.ValidUntilUtc;
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                    catch (Exception error)
+                    {
+                        FLLog.Warning("Gateway", $"Character lease renewal failed ({error.GetType().Name}).");
+                        var stillValid = GatewayLeaseValidUntilUtc - DateTimeOffset.UtcNow;
+                        if (stillValid <= TimeSpan.FromSeconds(10))
+                        {
+                            if (!TransferInProgress) Client.Disconnect(DisconnectReason.LoginError);
+                            return;
+                        }
+                        try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(15, stillValid.TotalSeconds / 2)),
+                            cancellation.Token).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { return; }
+                    }
+                }
+            }, cancellation.Token);
+        }
+
+        private void StopGatewayLeaseRenewal() =>
+            Interlocked.Exchange(ref gatewayLeaseRenewalCancellation, null)?.Cancel();
+
+        public void QueueGatewaySnapshotIfDue()
+        {
+            if (GatewayCharacterId <= 0 || string.IsNullOrWhiteSpace(GatewayLeaseToken) ||
+                GatewayLeaseVersion <= 0 || Character == null || TransferInProgress || IsShutdownFrozen ||
+                Volatile.Read(ref gatewayMarketTradeInProgress) != 0)
+                return;
+            var now = DateTime.UtcNow.Ticks;
+            var next = Volatile.Read(ref nextGatewaySnapshotUtcTicks);
+            var interval = TimeSpan.FromMinutes(1).Ticks + TimeSpan.FromSeconds(GatewayCharacterId % 60).Ticks;
+            if (now < next || Interlocked.CompareExchange(ref nextGatewaySnapshotUtcTicks, now + interval, next) != next)
+                return;
+            saveActions.Enqueue(() =>
+            {
+                if (Character == null || TransferInProgress ||
+                    Volatile.Read(ref gatewayMarketTradeInProgress) != 0) return;
+                try
+                {
+                    var generation = Volatile.Read(ref gatewaySnapshotGeneration);
+                    var save = CaptureGatewaySaveGame();
+                    _ = PersistPeriodicGatewaySnapshotAsync(save, generation);
+                }
+                catch (Exception error)
+                {
+                    FLLog.Warning("Gateway", $"Character snapshot capture failed ({error.GetType().Name}).");
+                    Client.Disconnect(DisconnectReason.LoginError);
+                }
+            });
+        }
+
+        public async Task<bool> QueueGatewayShutdownSnapshot()
+        {
+            await gatewayMarketTradeGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (GatewayCharacterId <= 0 || string.IsNullOrWhiteSpace(GatewayLeaseToken) ||
+                    GatewayLeaseVersion <= 0 || Character == null || TransferInProgress)
+                    return false;
+
+                await packetProcessingGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    lock (transferSync)
+                    {
+                        if (transferState != TransferActive || Character == null)
+                            return false;
+                        Volatile.Write(ref transferState, ShutdownFrozen);
+                    }
+                }
+                finally { packetProcessingGate.Release(); }
+
+                var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                saveActions.Enqueue(() =>
+                {
+                    if (Character == null || TransferInProgress)
+                    {
+                        completion.TrySetResult(false);
+                        return;
+                    }
+
+                    try
+                    {
+                        var save = CaptureGatewaySaveGame();
+                        _ = PersistGatewayShutdownSnapshotAsync(save, completion);
+                    }
+                    catch (Exception error)
+                    {
+                        completion.TrySetException(error);
+                    }
+                });
+                return await completion.Task.ConfigureAwait(false);
+            }
+            finally { gatewayMarketTradeGate.Release(); }
+        }
+
+        private async Task PersistGatewayShutdownSnapshotAsync(SaveGame save,
+            TaskCompletionSource<bool> completion)
+        {
+            try
+            {
+                await PersistGatewaySnapshotAsync(save).ConfigureAwait(false);
+                completion.TrySetResult(true);
+            }
+            catch (Exception error)
+            {
+                FLLog.Error("Gateway", $"Shutdown character snapshot failed ({error.GetType().Name}).");
+                completion.TrySetException(error);
+            }
+        }
+
+        private void ScheduleNextGatewaySnapshot()
+        {
+            var stagger = TimeSpan.FromSeconds(GatewayCharacterId % 60).Ticks;
+            Volatile.Write(ref nextGatewaySnapshotUtcTicks, DateTime.UtcNow.Ticks +
+                TimeSpan.FromMinutes(1).Ticks + stagger);
+        }
+
+        private SaveGame CaptureGatewaySaveGame()
+        {
+            lock (saveSync)
+            {
+                RunSave();
+                if (Character == null) throw new InvalidOperationException("Character is no longer active.");
+                var now = DateTime.UtcNow;
+                using (var characterUpdate = Character.BeginTransaction())
+                {
+                    characterUpdate.UpdatePosition(Base, System, Position, Orientation);
+                    characterUpdate.UpdateTime(Character.Time + (now - StartTime).TotalSeconds);
+                }
+                StartTime = now;
+                SaveGame save;
+                lock (thns)
+                {
+                    save = SaveWriter.CreateSave(Character, null, 0, now, Game.GameData, thns.Rtcs,
+                        thns.Ambients, Story, MPlayer);
+                }
+                MissionRuntime?.WriteActiveTriggers(save);
+                FLLog.Info("Gateway", $"Captured live inventory: runtimeItems={Character.Items.Count}, equipment={save.Player?.Equip.Count ?? 0}, cargo={save.Player?.Cargo.Count ?? 0}.");
+                return save;
+            }
+        }
+
+        private async Task PersistPeriodicGatewaySnapshotAsync(SaveGame save, long generation)
+        {
+            try { await PersistGatewaySnapshotAsync(save, expectedPeriodicGeneration: generation).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                FLLog.Warning("Gateway", $"Periodic character snapshot save failed ({error.GetType().Name}).");
+                Client.Disconnect(DisconnectReason.LoginError);
+            }
+        }
+
+        private async Task<long> PersistGatewaySnapshotAsync(SaveGame save,
+            GatewayCharacterLease? lease = null, CancellationToken cancellationToken = default,
+            long? expectedPeriodicGeneration = null)
+        {
+            var characterId = lease?.CharacterId ?? GatewayCharacterId;
+            var token = lease?.LeaseToken ?? GatewayLeaseToken;
+            var leaseVersion = lease?.LeaseVersion ?? GatewayLeaseVersion;
+            if (characterId <= 0 || string.IsNullOrWhiteSpace(token) || leaseVersion <= 0)
+                throw new InvalidOperationException("A current Gateway character lease is required for snapshot persistence.");
+
+            using var payloadStream = new MemoryStream();
+            IniWriter.WriteIni(payloadStream, save.ToIni());
+            if (payloadStream.Length is 0 or > LancerNexus.Protocol.CharacterSaveSnapshotWriteRequestV1.MaxPayloadBytes)
+                throw new InvalidDataException("Character snapshot size is outside the supported limit.");
+            var payload = payloadStream.ToArray();
+            await gatewaySnapshotWriteGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (expectedPeriodicGeneration is { } generation &&
+                    (generation != Volatile.Read(ref gatewaySnapshotGeneration) ||
+                     Volatile.Read(ref gatewayMarketTradeInProgress) != 0))
+                    return Volatile.Read(ref gatewaySnapshotRevision);
+                var revision = checked(gatewaySnapshotRevision + 1);
+                var storedRevision = await Game.WriteCharacterSnapshotAsync(characterId, token, leaseVersion,
+                    revision, payload, save.Player.System, cancellationToken).ConfigureAwait(false);
+                if (storedRevision != revision)
+                    throw new InvalidDataException("Gateway stored an unexpected character snapshot revision.");
+                Interlocked.Exchange(ref gatewaySnapshotRevision, revision);
+                return revision;
+            }
+            finally
+            {
+                global::System.Security.Cryptography.CryptographicOperations.ZeroMemory(payload);
+                gatewaySnapshotWriteGate.Release();
+            }
+        }
+
+        internal async Task<bool> CommitGatewayMarketTradeAsync(
+            LancerNexus.Protocol.MarketTradeQuoteReadRequestV1 quoteRequest,
+            Func<SaveGame, LancerNexus.Protocol.MarketQuoteResponseV1, long,
+                LancerNexus.Protocol.MarketTradeQuoteReservationRequestV1> prepareTradeSave,
+            Action applyCommittedTrade,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(quoteRequest);
+            ArgumentNullException.ThrowIfNull(prepareTradeSave);
+            ArgumentNullException.ThrowIfNull(applyCommittedTrade);
+            if (!Game.DynamicMarketV1Enabled || GatewayCharacterId <= 0 ||
+                string.IsNullOrWhiteSpace(GatewayLeaseToken) || GatewayLeaseVersion <= 0 || Character == null ||
+                TransferInProgress || IsShutdownFrozen || quoteRequest.CharacterId != GatewayCharacterId ||
+                quoteRequest.LeaseVersion != GatewayLeaseVersion || quoteRequest.LeaseToken != GatewayLeaseToken)
+                return false;
+
+            await gatewayMarketTradeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var quoteResponse = await Game.ReadMarketTradeQuoteAsync(quoteRequest, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!quoteResponse.IsValidFor(quoteRequest) ||
+                    quoteResponse.Quote?.Status != LancerNexus.Protocol.MarketQuoteStatusV1.Quoted ||
+                    quoteResponse.Quote.ExpiresUtc <= DateTimeOffset.UtcNow)
+                    return false;
+
+                Interlocked.Increment(ref gatewaySnapshotGeneration);
+                Volatile.Write(ref gatewayMarketTradeInProgress, 1);
+                // Once a quote-bound snapshot is projected, cancellation cannot safely abandon its outcome.
+                await gatewaySnapshotWriteGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    var liveSave = await CaptureGatewaySaveGameAsync().ConfigureAwait(false);
+                    var revision = checked(Volatile.Read(ref gatewaySnapshotRevision) + 1);
+                    var reservation = prepareTradeSave(liveSave, quoteResponse.Quote, revision);
+                    if (!reservation.IsValid() || reservation.CharacterId != GatewayCharacterId ||
+                        reservation.ExpectedMarketRevision != quoteResponse.Quote.MarketRevision ||
+                        reservation.ExpectedReputationRevision != quoteResponse.ExpectedReputationRevision ||
+                        reservation.ExpectedQuoteUnitPrice != quoteResponse.Quote.QuoteUnitPrice ||
+                        reservation.ExpectedTotalPrice != quoteResponse.Quote.TotalPrice ||
+                        reservation.GoodId != quoteRequest.GoodId || reservation.MarketId != quoteRequest.MarketId ||
+                        reservation.SystemId != quoteRequest.SystemId || reservation.Side != quoteRequest.Side ||
+                        reservation.Quantity != quoteRequest.Quantity)
+                        return false;
+
+                    using var payloadStream = new MemoryStream();
+                    IniWriter.WriteIni(payloadStream, liveSave.ToIni());
+                    if (payloadStream.Length is 0 or >
+                        LancerNexus.Protocol.CharacterSaveSnapshotWriteRequestV1.MaxPayloadBytes)
+                        throw new InvalidDataException("Market trade snapshot size is outside the supported limit.");
+                    var payload = payloadStream.ToArray();
+                    var commit = new LancerNexus.Protocol.MarketTradeCommitRequestV1
+                    {
+                        CorrelationId = Guid.NewGuid(), TradeId = reservation.TradeId, Reservation = reservation,
+                        Snapshot = new LancerNexus.Protocol.CharacterSaveSnapshotWriteRequestV1
+                        {
+                            CorrelationId = Guid.NewGuid(), CharacterId = GatewayCharacterId,
+                            LeaseToken = GatewayLeaseToken!, LeaseVersion = GatewayLeaseVersion,
+                            Revision = revision, Payload = payload,
+                            SystemId = string.IsNullOrWhiteSpace(liveSave.Player.System)
+                                ? null
+                                : liveSave.Player.System.Trim().ToLowerInvariant()
+                        }
+                    };
+                    if (!commit.IsValid())
+                    {
+                        global::System.Security.Cryptography.CryptographicOperations.ZeroMemory(payload);
+                        return false;
+                    }
+
+                    var retryCount = 0;
+                    while (true)
+                    {
+                        LancerNexus.Protocol.MarketTradeCommitResponseV1 result;
+                        try
+                        {
+                            result = await Game.CommitMarketTradeAsync(commit, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception error)
+                        {
+                            if (++retryCount % 15 == 1)
+                                FLLog.Warning("Gateway", $"Market trade outcome unknown; retrying the same trade id ({error.GetType().Name}).");
+                            await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (result.Status is LancerNexus.Protocol.MarketTradeCommitStatusV1.Committed or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.Duplicate)
+                        {
+                            global::System.Security.Cryptography.CryptographicOperations.ZeroMemory(payload);
+                            Interlocked.Exchange(ref gatewaySnapshotRevision, revision);
+                            await ApplyCommittedMarketTradeAsync(applyCommittedTrade).ConfigureAwait(false);
+                            return true;
+                        }
+                        if (result.Status is LancerNexus.Protocol.MarketTradeCommitStatusV1.ReservationRejected or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.SnapshotConflict or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.LeaseRejected or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.SessionRejected or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.NotFound or
+                            LancerNexus.Protocol.MarketTradeCommitStatusV1.Conflict)
+                        {
+                            global::System.Security.Cryptography.CryptographicOperations.ZeroMemory(payload);
+                            return false;
+                        }
+
+                        if (++retryCount % 15 == 1)
+                            FLLog.Warning("Gateway", "Market trade remains pending; retrying the same trade id.");
+                        await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    gatewaySnapshotWriteGate.Release();
+                    Volatile.Write(ref gatewayMarketTradeInProgress, 0);
+                    Interlocked.Increment(ref gatewaySnapshotGeneration);
+                }
+            }
+            finally
+            {
+                gatewayMarketTradeGate.Release();
+            }
+        }
+
+        private Task<SaveGame> CaptureGatewaySaveGameAsync()
+        {
+            var completion = new TaskCompletionSource<SaveGame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            saveActions.Enqueue(() =>
+            {
+                try { completion.TrySetResult(CaptureGatewaySaveGame()); }
+                catch (Exception error) { completion.TrySetException(error); }
+            });
+            return completion.Task;
+        }
+
+        private Task ApplyCommittedMarketTradeAsync(Action applyCommittedTrade)
+        {
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            saveActions.Enqueue(() =>
+            {
+                try
+                {
+                    applyCommittedTrade();
+                    UpdateCurrentInventory();
+                    completion.TrySetResult();
+                }
+                catch (Exception error)
+                {
+                    FLLog.Error("Gateway", $"Committed market trade could not be applied to the live player ({error.GetType().Name}); disconnecting for snapshot recovery.");
+                    Client.Disconnect(DisconnectReason.LoginError);
+                    completion.TrySetException(error);
+                }
+            });
+            return completion.Task;
+        }
+
+        private async Task CompleteGatewaySaveAsync(SaveGame save, string path,
+            TaskCompletionSource<string> completionSource, long capturedGeneration)
+        {
+            await gatewayMarketTradeGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (capturedGeneration != Volatile.Read(ref gatewaySnapshotGeneration))
+                    save = await CaptureGatewaySaveGameAsync().ConfigureAwait(false);
+                await PersistGatewaySnapshotAsync(save).ConfigureAwait(false);
+                completionSource.TrySetResult(path);
+            }
+            catch (Exception error)
+            {
+                FLLog.Warning("Gateway", $"Character snapshot save failed ({error.GetType().Name}).");
+                Client.Disconnect(DisconnectReason.LoginError);
+                completionSource.TrySetException(error);
+            }
+            finally { gatewayMarketTradeGate.Release(); }
+        }
+
+        async Task<bool> IServerPlayer.DeleteCharacter(int index)
         {
             if (index < 0 || index >= CharacterList.Count)
-                return Task.FromResult(false);
+                return false;
             var sc = CharacterList[index];
-            Game.Database.DeleteCharacter(sc.Id);
+            if (Game.ClusterTransfersEnabled)
+            {
+                if (!gatewayCharacterIds.TryGetValue(sc.Id, out var gatewayCharacterId))
+                    return false;
+                try
+                {
+                    await Game.DeleteGatewayCharacterAsync(playerGuid, GatewaySessionId, gatewayCharacterId);
+                }
+                catch (Exception error)
+                {
+                    FLLog.Warning("Gateway", $"Character deletion was rejected ({error.GetType().Name}).");
+                    return false;
+                }
+                if (!await Game.Database.DeleteCharacterAsync(sc.Id))
+                    FLLog.Warning("Gateway", "Gateway deleted the character, but its local compatibility row could not be removed.");
+                gatewayCharacterIds.TryRemove(sc.Id, out _);
+                CharacterList.Remove(sc);
+                return true;
+            }
+            if (!await Game.Database.DeleteCharacterAsync(sc.Id)) return false;
             CharacterList.Remove(sc);
-            return Task.FromResult(true);
+            return true;
         }
 
         async Task<bool> IServerPlayer.CreateNewCharacter(string name, int index)
@@ -1279,10 +2214,35 @@ namespace LibreLancer.Server
             if (!Game.Database.NameInUse(name))
             {
                 FLLog.Info("Player", $"New char: {name}");
-                SelectableCharacter? sel = null;
+                var newCharacter = Game.NewCharacter(name, index);
                 long id = await Game.Database.AddCharacter(playerGuid,
-                    (db) => { NetCharacter.SaveToDbCharacter(Game, Game.NewCharacter(name, index), db); });
-                sel = (await NetCharacter.FromDb(id, Game)).ToSelectable();
+                    (db) => { NetCharacter.SaveToDbCharacter(Game, newCharacter, db); });
+                if (Game.ClusterTransfersEnabled)
+                {
+                    try
+                    {
+                        using var initialSave = new MemoryStream();
+                        var initialCharacter = NetCharacter.OpenSaveGame(Game, newCharacter);
+                        var gatewayBootstrapSave = SaveWriter.CreateSave(initialCharacter, null, 0,
+                            DateTime.UtcNow, Game.GameData, null, null, null);
+                        IniWriter.WriteIni(initialSave, gatewayBootstrapSave.ToIni());
+                        var initialPayload = initialSave.ToArray();
+                        var gatewayId = await Game.RegisterNewCharacterAsync(playerGuid, GatewaySessionId, name,
+                            initialPayload, gatewayBootstrapSave.Player.System);
+                        gatewayCharacterIds[id] = gatewayId;
+                    }
+                    catch (Exception error)
+                    {
+                        try { await Game.Database.DeleteCharacterAsync(id); }
+                        catch (Exception cleanupError)
+                        {
+                            FLLog.Warning("Gateway", $"Local character rollback failed ({cleanupError.GetType().Name}).");
+                        }
+                        FLLog.Warning("Gateway", $"Character identity creation failed ({error.GetType().Name}).");
+                        return false;
+                    }
+                }
+                var sel = (await NetCharacter.FromDb(id, Game)).ToSelectable();
                 CharacterList.Add(sel);
                 Client.SendPacket(new AddCharacterPacket()
                 {
@@ -1493,6 +2453,13 @@ namespace LibreLancer.Server
 
         void IServerPlayer.ChatMessage(ChatCategory category, BinaryChatMessage message)
         {
+            // Reconstruct styled/fragmented chat before interception. Admin text is private and never logged/broadcast.
+            var adminText = string.Concat(message.Segments.Select(segment => segment.Contents));
+            if (LancerNexus.Protocol.AdminQuery.IsAdminChat(adminText))
+            {
+                HandleAdminQuery(adminText);
+                return;
+            }
             string msg0 = message.Segments.Count > 0 ? message.Segments[0].Contents : "";
 
             if (msg0.Length >= 2 && msg0[0] == '/' && char.IsLetter(msg0[1]))
@@ -1522,8 +2489,207 @@ namespace LibreLancer.Server
 
         public void RunSave()
         {
-            while (saveActions.TryDequeue(out var a))
-                a();
+            lock (saveSync)
+            {
+                while (saveActions.TryDequeue(out var a))
+                    a();
+            }
+        }
+
+        /// <summary>Freezes this character in the source simulation and returns its Freelancer save snapshot.</summary>
+        public async Task<byte[]> FreezeForTransferAsync(Guid id, long expectedCharacterId,
+            string? targetSystem = null, string? target = null,
+            Func<Task<(Vector3 Position, Quaternion Orientation)>>? freezeSimulation = null)
+        {
+            if (id == Guid.Empty || expectedCharacterId <= 0)
+                throw new ArgumentException("Transfer and character IDs must be valid.");
+
+            await packetProcessingGate.WaitAsync().ConfigureAwait(false);
+            Task<byte[]> snapshotTask;
+            try
+            {
+                lock (transferSync)
+                {
+                    if (transferState != TransferActive)
+                    {
+                        if (transferId == id && transferSnapshotTask != null)
+                            snapshotTask = transferSnapshotTask;
+                        else
+                            throw new InvalidOperationException("Player already has another transfer in progress.");
+                    }
+                    else
+                    {
+                        if (Character == null || StableCharacterId != expectedCharacterId || Space == null || Base != null)
+                            throw new InvalidOperationException("Character is not eligible for a space transfer.");
+                        transferId = id;
+                        transferCharacterId = expectedCharacterId;
+                        Volatile.Write(ref transferState, TransferFreezing);
+                        transferSnapshotTask = FreezeTransferCoreAsync(id, expectedCharacterId, Space,
+                            targetSystem, target, freezeSimulation ?? Space.FreezeAsync, freezeSimulation is not null);
+                        snapshotTask = transferSnapshotTask;
+                    }
+                }
+            }
+            finally { packetProcessingGate.Release(); }
+
+            return await snapshotTask.ConfigureAwait(false);
+        }
+
+        private async Task<byte[]> FreezeTransferCoreAsync(Guid id, long expectedCharacterId, SpacePlayer sourceSpace,
+            string? targetSystem, string? target,
+            Func<Task<(Vector3 Position, Quaternion Orientation)>> freezeSimulation, bool coordinatedFreeze)
+        {
+            var removedFromWorld = false;
+            try
+            {
+                var transform = await freezeSimulation().ConfigureAwait(false);
+                removedFromWorld = true;
+                Position = transform.Position;
+                Orientation = transform.Orientation;
+
+                byte[] snapshot;
+                lock (saveSync)
+                {
+                    if (Character == null || StableCharacterId != expectedCharacterId || transferId != id)
+                        throw new InvalidOperationException("Character ownership changed during transfer freeze.");
+
+                    RunSave();
+                    var now = DateTime.UtcNow;
+                    using (var characterUpdate = Character.BeginTransaction())
+                    {
+                        characterUpdate.UpdatePosition(Base, System, Position, Orientation);
+                        characterUpdate.UpdateTime(Character.Time + (now - StartTime).TotalSeconds);
+                    }
+                    StartTime = now;
+
+                    SaveGame save;
+                    lock (thns)
+                    {
+                        save = SaveWriter.CreateSave(Character, null, 0, now, Game.GameData, thns.Rtcs,
+                            thns.Ambients, Story, MPlayer);
+                    }
+                    if (!string.IsNullOrWhiteSpace(targetSystem) && !string.IsNullOrWhiteSpace(target))
+                    {
+                        var destination = Game.GameData.Items.Systems.Get(targetSystem);
+                        var arrival = destination?.Objects.FirstOrDefault(obj =>
+                            obj.Nickname.Equals(target, StringComparison.OrdinalIgnoreCase));
+                        if (arrival == null)
+                            throw new InvalidDataException($"Transfer arrival object '{target}' was not found in '{targetSystem}'.");
+                        save.Player.System = targetSystem;
+                        save.Player.Base = null;
+                        save.Player.Position = Vector3.Transform(new Vector3(0, 0, 500), arrival.Rotation) + arrival.Position;
+                    }
+                    MissionRuntime?.WriteActiveTriggers(save);
+                    using var stream = new MemoryStream();
+                    IniWriter.WriteIni(stream, save.ToIni());
+                    if (stream.Length is 0 or > MaxTransferSnapshotBytes)
+                        throw new InvalidDataException("Transfer snapshot size is outside the supported limit.");
+                    snapshot = stream.ToArray();
+                }
+
+                lock (transferSync)
+                    Volatile.Write(ref transferState, TransferFrozen);
+                return snapshot;
+            }
+            catch
+            {
+                if (removedFromWorld && coordinatedFreeze)
+                {
+                    // The player and mission NPCs have already been removed together. Keep the
+                    // source fenced until Gateway confirms abort or commit; the caller restores
+                    // the NPC group before AbortTransferFreeze can respawn the player.
+                    lock (transferSync)
+                        Volatile.Write(ref transferState, TransferFrozen);
+                }
+                else
+                {
+                    lock (transferSync)
+                    {
+                        transferId = Guid.Empty;
+                        transferCharacterId = 0;
+                        transferSnapshotTask = null;
+                        Volatile.Write(ref transferState, TransferActive);
+                    }
+                    if (removedFromWorld && Character != null && Volatile.Read(ref sourceDisconnected) == 0)
+                        SpaceInitialSpawn(null);
+                    if (Volatile.Read(ref sourceDisconnected) != 0)
+                        FinalizeDisconnectedTransfer();
+                }
+                throw;
+            }
+        }
+
+        /// <summary>Resumes the source character after Gateway confirms that the transfer was aborted.</summary>
+        public bool AbortTransferFreeze(Guid id)
+        {
+            lock (transferSync)
+            {
+                if (transferState != TransferFrozen || transferId != id)
+                    return false;
+                transferId = Guid.Empty;
+                transferCharacterId = 0;
+                transferSnapshotTask = null;
+                Volatile.Write(ref transferState, TransferActive);
+            }
+            if (Volatile.Read(ref sourceDisconnected) != 0)
+                FinalizeDisconnectedTransfer();
+            else
+            {
+                StartGatewayLeaseRenewal();
+                SpaceInitialSpawn(null);
+            }
+            return true;
+        }
+
+        /// <summary>Discards the source copy only after Gateway confirms the atomic lease commit.</summary>
+        public bool ReleaseAfterTransferCommit(Guid id)
+        {
+            lock (transferSync)
+            {
+                if (transferState != TransferFrozen || transferId != id || Character == null)
+                    return false;
+                var characterId = Character.ID;
+                StopGatewayLeaseRenewal();
+                Volatile.Write(ref transferState, TransferReleased);
+                Game.CharactersInUse.Remove(characterId);
+                Game.PublishServerEvent(new ServerEvent
+                {
+                    Type = ServerEventType.CharacterDisconnected,
+                    TimeUtc = DateTime.UtcNow,
+                    Payload = new CharacterDisconnectedEventPayload(this)
+                });
+                Character = null;
+                Space = null;
+            }
+            foreach (var player in Game.AllPlayers.Where(x => x != this))
+                player.RpcClient.OnPlayerLeave(ID, Name);
+            Client.Disconnect(DisconnectReason.Unknown);
+            if (Volatile.Read(ref sourceDisconnected) != 0)
+                RemoveDisconnectedTransferPlayer();
+            return true;
+        }
+
+        private void FinalizeDisconnectedTransfer()
+        {
+            if (Character != null)
+            {
+                Game.CharactersInUse.Remove(Character.ID);
+                Game.PublishServerEvent(new ServerEvent
+                {
+                    Type = ServerEventType.CharacterDisconnected,
+                    TimeUtc = DateTime.UtcNow,
+                    Payload = new CharacterDisconnectedEventPayload(this)
+                });
+                Character = null;
+            }
+            Space = null;
+            RemoveDisconnectedTransferPlayer();
+        }
+
+        private void RemoveDisconnectedTransferPlayer()
+        {
+            lock (Game.ConnectedPlayers)
+                Game.ConnectedPlayers.Remove(this);
         }
 
         private const string SAVE_ALPHABET = "23456789bcdfghjlmnpqrstvwxyz";
@@ -1547,60 +2713,70 @@ namespace LibreLancer.Server
 
         public Task<string> SaveSP(string? description, int ids, bool isAutoSave, DateTime? timeStamp)
         {
-            var completionSource = new TaskCompletionSource<string>();
-            saveActions.Enqueue(() =>
+            var completionSource = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (transferSync)
             {
-                if (Character != null)
+                if (transferState != TransferActive)
+                    return Task.FromException<string>(new InvalidOperationException("Character is frozen for transfer."));
+                saveActions.Enqueue(() =>
                 {
-                    using var c = Character.BeginTransaction();
-                    c.UpdatePosition(Base, System, Position, Orientation);
-                    var n = DateTime.UtcNow;
-                    c.UpdateTime(Character.Time + (n - StartTime).Seconds);
-                    StartTime = n;
-                }
-
-                SaveGame sg;
-
-                lock (thns)
-                {
-                    sg = SaveWriter.CreateSave(Character!, description, ids, timeStamp, Game.GameData, thns.Rtcs,
-                        thns.Ambients, Story, MPlayer);
-                }
-
-                string path;
-                MissionRuntime?.WriteActiveTriggers(sg);
-
-                if (isAutoSave)
-                {
-                    path = Path.Combine(SaveFolder, "AutoSave.fl");
-                }
-                else
-                {
-                    var filename = $"Save0{EncodeTime(DateTimeOffset.Now.ToUnixTimeSeconds())}.fl";
-                    path = Path.Combine(SaveFolder, filename);
-                    int i = 0;
-
-                    while (File.Exists(path))
+                    var capturedSnapshotGeneration = Volatile.Read(ref gatewaySnapshotGeneration);
+                    if (Character != null)
                     {
-                        filename = $"Save0{EncodeTime(DateTimeOffset.Now.ToUnixTimeSeconds())}{i++}.fl";
-                        path = Path.Combine(SaveFolder, filename);
+                        using var c = Character.BeginTransaction();
+                        c.UpdatePosition(Base, System, Position, Orientation);
+                        var n = DateTime.UtcNow;
+                        c.UpdateTime(Character.Time + (n - StartTime).Seconds);
+                        StartTime = n;
                     }
-                }
 
-                IniWriter.WriteIniFile(path, sg.ToIni());
-                completionSource.SetResult(path);
+                    SaveGame sg;
 
-                if (isAutoSave || ids != 0)
-                {
-                    // For the "load autosave" functionality
-                    rpcClient.SPSetAutosave(path);
-                }
-            });
+                    lock (thns)
+                    {
+                        sg = SaveWriter.CreateSave(Character!, description, ids, timeStamp, Game.GameData, thns.Rtcs,
+                            thns.Ambients, Story, MPlayer);
+                    }
+
+                    string path;
+                    MissionRuntime?.WriteActiveTriggers(sg);
+
+                    if (isAutoSave)
+                    {
+                        path = Path.Combine(SaveFolder, "AutoSave.fl");
+                    }
+                    else
+                    {
+                        var filename = $"Save0{EncodeTime(DateTimeOffset.Now.ToUnixTimeSeconds())}.fl";
+                        path = Path.Combine(SaveFolder, filename);
+                        int i = 0;
+
+                        while (File.Exists(path))
+                        {
+                            filename = $"Save0{EncodeTime(DateTimeOffset.Now.ToUnixTimeSeconds())}{i++}.fl";
+                            path = Path.Combine(SaveFolder, filename);
+                        }
+                    }
+
+                    IniWriter.WriteIniFile(path, sg.ToIni());
+                    if (GatewayCharacterId > 0)
+                        _ = CompleteGatewaySaveAsync(sg, path, completionSource, capturedSnapshotGeneration);
+                    else
+                        completionSource.SetResult(path);
+
+                    if (isAutoSave || ids != 0)
+                    {
+                        // For the "load autosave" functionality
+                        rpcClient.SPSetAutosave(path);
+                    }
+                });
+            }
             return completionSource.Task;
         }
 
         private void LoggedOut()
         {
+            StopGatewayLeaseRenewal();
             if (Character != null)
             {
                 using var c = Character.BeginTransaction();
@@ -1612,7 +2788,7 @@ namespace LibreLancer.Server
                     player.RpcClient.OnPlayerLeave(ID, Name);
                 Game.CharactersInUse.Remove(Character.ID);
 
-                Game.ServerEvents.Enqueue(new ServerEvent
+                Game.PublishServerEvent(new ServerEvent
                 {
                     Type = ServerEventType.CharacterDisconnected,
                     TimeUtc = DateTime.UtcNow,
@@ -1621,34 +2797,97 @@ namespace LibreLancer.Server
 
                 Character = null;
             }
-            else
+            FLLog.Info("Gateway", "Publishing player disconnect after character cleanup completed.");
+            Game.PublishServerEvent(new ServerEvent
             {
-                Game.ServerEvents.Enqueue(new ServerEvent
-                {
-                    Type = ServerEventType.PlayerDisconnected,
-                    TimeUtc = DateTime.UtcNow,
-                    Payload = new PlayerDisconnectedEventPayload(this, DisconnectReason.Unknown)
-                });
-            }
+                Type = ServerEventType.PlayerDisconnected,
+                TimeUtc = DateTime.UtcNow,
+                Payload = new PlayerDisconnectedEventPayload(this, DisconnectReason.Unknown)
+            });
 
         }
 
-        public void Disconnected()
+        public Task Disconnected()
         {
-            if (packetQueueTask != null)
+            if (Volatile.Read(ref transferState) == TransferReleased)
             {
-                inputPackets.Complete();
-                packetQueueTask.Wait(1000);
-
-                Game.ServerEvents.Enqueue(new ServerEvent
-                {
-                    Type = ServerEventType.PlayerDisconnected,
-                    TimeUtc = DateTime.UtcNow,
-                    Payload = new PlayerDisconnectedEventPayload(this, DisconnectReason.Unknown)
-                });
+                FLLog.Info("Gateway", "Skipping lease release because character ownership was committed to a target instance.");
+                RemoveDisconnectedTransferPlayer();
+                return Task.CompletedTask;
             }
+            if (TransferInProgress)
+            {
+                FLLog.Info("Gateway", "Deferring lease release while character transfer recovery remains active.");
+                Volatile.Write(ref sourceDisconnected, 1);
+                return Task.CompletedTask;
+            }
+            lock (disconnectSync)
+            {
+                if (disconnectTask != null) return disconnectTask;
+                FLLog.Info("Gateway", "Starting normal character disconnect cleanup.");
+                disconnectTask = CompleteDisconnectAsync();
+                return disconnectTask;
+            }
+        }
 
-            LoggedOut();
+        private readonly object disconnectSync = new();
+        private Task? disconnectTask;
+
+        private async Task CompleteDisconnectAsync()
+        {
+            try
+            {
+                if (packetQueueTask != null)
+                {
+                    inputPackets.Complete();
+                    await Task.WhenAny(packetQueueTask, Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+                }
+
+                if (Character != null && GatewayCharacterId > 0 && GatewayLeaseToken is { } leaseToken &&
+                    GatewayLeaseVersion > 0 && GatewaySessionId != Guid.Empty)
+                {
+                    try
+                    {
+                        if (await QueueGatewayShutdownSnapshot().ConfigureAwait(false))
+                        {
+                            FLLog.Info("Gateway", "Final character snapshot confirmed; releasing the current lease.");
+                            await Game.ReleaseCharacterLeaseAsync(GatewayCharacterId, GatewaySessionId, leaseToken,
+                                GatewayLeaseVersion).ConfigureAwait(false);
+                            GatewayLeaseToken = null;
+                            FLLog.Info("Gateway", "Character lease released after the final snapshot.");
+                        }
+                        else
+                        {
+                            FLLog.Warning("Gateway", "Character lease retained because final snapshot was not confirmed.");
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        FLLog.Warning("Gateway", $"Character lease retained after disconnect ({error.GetType().Name}).");
+                    }
+                }
+                else if (Character != null)
+                {
+                    FLLog.Warning("Gateway", "Character lease retained because its session or fencing context is incomplete.");
+                }
+
+            }
+            catch (Exception error)
+            {
+                FLLog.Error("Server", $"Player disconnect cleanup failed ({error.GetType().Name}).");
+            }
+            finally
+            {
+                try
+                {
+                    LoggedOut();
+                }
+                catch (Exception logoutError)
+                {
+                    FLLog.Error("Server", $"Player logout after disconnect failed ({logoutError.GetType().Name}).");
+                }
+                RemoveDisconnectedTransferPlayer();
+            }
         }
 
         public void JumpTo(string system, string target, JumperNpc[] jumpers)
@@ -1659,8 +2898,21 @@ namespace LibreLancer.Server
                 return;
             }
 
+            if (Game.ClusterTransfersEnabled && !Game.OwnsSystem(system))
+            {
+                if (Character == null)
+                    return;
+                pendingClusterJumpers = jumpers;
+                pendingClusterJumpSourceWorld = Space?.World;
+                rpcClient.StartJumpTunnel(system, target, StableCharacterId);
+                return;
+            }
+
+            if (jumpers.Length > 0 && Space is { } sourceSpace)
+                _ = sourceSpace.World.FreezeJumpersAsync(jumpers, MissionRuntime);
+
             jumpPending = true;
-            rpcClient.StartJumpTunnel();
+            rpcClient.StartLocalJumpTunnel(system);
             FLLog.Debug("Player", $"Jumping to {system} - {target}");
 
             if (Space != null)
@@ -1708,17 +2960,23 @@ namespace LibreLancer.Server
                         world.Population.PopulateInitialAroundPlayer(pship);
                         HandleSpaceEntry();
                         msnRuntime?.SystemEnter(system, "Player");
+                        Game.PublishServerEvent(new ServerEvent
+                        {
+                            Type = ServerEventType.PlayerSystemChanged,
+                            TimeUtc = DateTime.UtcNow,
+                            Payload = new PlayerSystemChangedEventPayload(this, system)
+                        });
                     }
                     finally
                     {
                         jumpPending = false;
                     }
                 });
-                world.DelayAction(() => { world.SpawnJumpers(target, jumpers); }, 4);
+                world.DelayAction(() => { world.SpawnJumpers(target, jumpers, MissionRuntime!); }, 4);
             }, msnPreload);
         }
 
-        public void LaunchFromBase()
+        public void LaunchFromBase(Action? afterLaunch = null)
         {
             if (Character?.Ship == null)
             {
@@ -1729,6 +2987,13 @@ namespace LibreLancer.Server
             if (Base == null)
             {
                 rpcClient.OnConsoleMessage("You are not on a base.");
+                return;
+            }
+
+            if (!Character.Items.Any(item =>
+                    item.Equipment is LibreLancer.Data.GameData.Items.PowerEquipment))
+            {
+                rpcClient.OnConsoleMessage("You cannot launch without a powercore installed.");
                 return;
             }
 
@@ -1817,6 +3082,7 @@ namespace LibreLancer.Server
                     }
 
                     HandleSpaceEntry();
+                    afterLaunch?.Invoke();
                 });
             }, msnPreload);
         }

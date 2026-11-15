@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net.Http;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using LibreLancer.Net.Protocol;
@@ -28,11 +29,17 @@ namespace LibreLancer.Net
         private static readonly object TagConnecting = new();
 
         public int Port = LNetConst.DEFAULT_PORT;
+        public string? BindAddress;
         public int MaxConnections = 200;
         public string AppIdentifier = LNetConst.DEFAULT_APP_IDENT;
 
         private bool running = false;
         private Thread netThread = null!;
+		private readonly object lifecycleSync = new();
+		private bool stopRequested;
+		private readonly object connectionTasksSync = new();
+		private int activeConnectionTasks;
+		private TaskCompletionSource connectionTasksDrained = CompletedConnectionTasks();
 		public NetManager Server = null!;
         private HttpClient http = null!;
 
@@ -43,20 +50,70 @@ namespace LibreLancer.Net
 
 		public void Start()
 		{
-			running = true;
-            netThread = new Thread(NetThread)
+			lock (lifecycleSync)
             {
-                Name = "Server Listener"
-            };
-            netThread.Start();
+				if (stopRequested || netThread != null) return;
+				running = true;
+				stopHandle = new AutoResetEvent(false);
+				netThread = new Thread(NetThread)
+				{
+					Name = "Server Listener"
+				};
+				netThread.Start();
+			}
 		}
 
         private AutoResetEvent stopHandle = null!;
         private DateTime lastKeyPrint = DateTime.UnixEpoch;
 
+		private static TaskCompletionSource CompletedConnectionTasks()
+		{
+			var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			completion.SetResult();
+			return completion;
+		}
+
+		private void RunConnectionTask(Action reject, Func<Task> action)
+		{
+			lock (connectionTasksSync)
+			{
+				if (game.IsStopping)
+				{
+					reject();
+					return;
+				}
+				if (activeConnectionTasks++ == 0)
+					connectionTasksDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			}
+			_ = Task.Run(async () =>
+			{
+				try { await action().ConfigureAwait(false); }
+				catch (Exception exception)
+				{
+					var detail = exception is TypeLoadException ? $": {exception.Message}" : string.Empty;
+					FLLog.Error("Server", $"Connection task failed ({exception.GetType().Name}){detail}.");
+					if (exception.StackTrace is { } stackTrace)
+						FLLog.Debug("Server", stackTrace);
+				}
+				finally
+				{
+					lock (connectionTasksSync)
+					{
+						if (--activeConnectionTasks == 0)
+							connectionTasksDrained.TrySetResult();
+					}
+				}
+			});
+		}
+
+		public Task WaitForPendingConnectionTasksAsync()
+		{
+			lock (connectionTasksSync)
+				return connectionTasksDrained.Task;
+		}
+
         private void NetThread()
         {
-            stopHandle = new AutoResetEvent(false);
             http = new HttpClient();
             EventBasedNetListener listener = new EventBasedNetListener();
             EventBasedNetListener broadcastListener = new EventBasedNetListener();
@@ -64,6 +121,11 @@ namespace LibreLancer.Net
             var unique = Guid.NewGuid();
             listener.ConnectionRequestEvent += request =>
             {
+                if (game.IsStopping)
+                {
+                    request.Reject();
+                    return;
+                }
                 if (!new PacketReader(request.Data).TryGetString(out var key))
                 {
                     FLLog.Debug("Server", $"Connect with no key {request.RemoteEndPoint}");
@@ -105,10 +167,52 @@ namespace LibreLancer.Net
                     }
                     else
                     {
-                        Task.Run(async () =>
+                        RunConnectionTask(request.Reject, async () =>
                         {
-                            var guid = await http.VerifyToken(game.LoginUrl, token);
-                            if (guid == Guid.Empty)
+                            if (game.IsStopping)
+                            {
+                                request.Reject();
+                                return;
+                            }
+                            if (token.StartsWith("lnx-transfer:", StringComparison.Ordinal))
+                            {
+                                var parts = token.Split(':', 3);
+                                if (parts.Length != 3 || !Guid.TryParseExact(parts[1], "N", out var transferId))
+                                {
+                                    request.Reject();
+                                    return;
+                                }
+                                try
+                                {
+                                    var targetLeaseToken = game.CreateTargetTransferLeaseToken(transferId);
+                                    var imported = await game.ImportTransferSnapshotAndAcceptAsync(transferId,
+                                        parts[2], targetLeaseToken);
+                                    var transferPeer = request.Accept();
+                                    var transferPlayer = new Player(new RemotePacketClient(transferPeer), game,
+                                        imported.AccountId, imported.CharacterId, imported.SaveGame, imported.NpcSnapshot,
+                                        targetLeaseToken, imported.LeaseVersion)
+                                    {
+                                        GatewayTransferId = imported.TransferId,
+                                        GatewaySessionId = imported.SessionId
+                                    };
+                                    transferPeer.Tag = transferPlayer;
+                                    lock (game.ConnectedPlayers) game.ConnectedPlayers.Add(transferPlayer);
+                                    await transferPlayer.OnLoggedIn().ConfigureAwait(false);
+                                }
+                                catch (Exception error)
+                                {
+                                    FLLog.Error("Transfer", $"Target transfer login rejected: {error.Message}");
+                                    request.Reject();
+                                }
+                                return;
+                            }
+                            var identity = await http.VerifyGameIdentity(game.LoginUrl, token);
+                            if (game.IsStopping)
+                            {
+                                request.Reject();
+                                return;
+                            }
+                            if (identity.guid == Guid.Empty)
                             {
                                 FLLog.Info("Login", $"Login failed for {request.RemoteEndPoint}");
                                 var dw = new PacketWriter();
@@ -120,13 +224,14 @@ namespace LibreLancer.Net
                                 var peer = request.Accept();
                                 var remote = new RemotePacketClient(peer);
                                 var p = new Player(remote,
-                                    game, guid);
+                                    game, identity.guid) { GatewaySessionId = identity.sessionId };
                                 peer.Tag = p;
-                                _ = Task.Run(async () => await p.OnLoggedIn());
                                 lock (game.ConnectedPlayers)
                                 {
                                     game.ConnectedPlayers.Add(p);
                                 }
+								FLLog.Debug("Login", "Game peer accepted; starting account login.");
+                                await p.OnLoggedIn().ConfigureAwait(false);
                             }
                         });
                     }
@@ -145,11 +250,13 @@ namespace LibreLancer.Net
                 FLLog.Info("Server", $"Disconnected: {peer.Address}. Reason: {info.Reason}");
                 if (peer.Tag is Player player)
                 {
-                    player.Disconnected();
-                    lock (game.ConnectedPlayers)
+                    if (game.IsStopping)
                     {
-                        game.ConnectedPlayers.Remove(player);
+                        lock (game.ConnectedPlayers)
+                            game.ConnectedPlayers.Remove(player);
+                        return;
                     }
+                    _ = player.Disconnected();
                 }
             };
             broadcastListener.ConnectionRequestEvent += request => request.RejectForce();
@@ -194,10 +301,16 @@ namespace LibreLancer.Net
             {
                 try
                 {
+                    if (game.IsStopping) return;
                     var reader = new PacketReader(msg);
                     var pkt = Packets.Read(reader);
                     if (peer.Tag is DateTime)
                     {
+                        if (game.IsStopping)
+                        {
+                            peer.Disconnect();
+                            return;
+                        }
                         if (pkt is AuthenticationReplyPacket auth)
                         {
                             if (auth.Guid == Guid.Empty)
@@ -262,18 +375,21 @@ namespace LibreLancer.Net
             broadcastServer.IPv6Enabled = true;
             broadcastServer.BroadcastReceiveEnabled = true;
             broadcastServer.UnsyncedEvents = true;
-            broadcastServer.Start(LNetConst.BROADCAST_PORT);
+            if (!game.ClusterTransfersEnabled)
+                broadcastServer.Start(LNetConst.BROADCAST_PORT);
             Server = new NetManager(listener)
             {
-                IPv6Enabled = true,
+                IPv6Enabled = string.IsNullOrWhiteSpace(BindAddress),
                 UnconnectedMessagesEnabled = true,
                 ChannelsCount = 3,
                 UnsyncedEvents = true
             };
-            Server.Start(Port);
+            var started = string.IsNullOrWhiteSpace(BindAddress) ? Server.Start(Port) :
+                Server.Start(IPAddress.Parse(BindAddress), IPAddress.IPv6Any, Port);
+            if (!started)
+                throw new InvalidOperationException("Game listener could not bind the configured address and port.");
             FLLog.Info("Server", "Listening on port " + Port);
             stopHandle.WaitOne();
-            http.Dispose();
             Server.Stop();
             broadcastServer.Stop();
         }
@@ -288,9 +404,19 @@ namespace LibreLancer.Net
 
 		public void Stop()
         {
-            stopHandle.Set();
-			running = false;
-			netThread.Join();
+			Thread? thread;
+			lock (lifecycleSync)
+			{
+				if (stopRequested) return;
+				stopRequested = true;
+				running = false;
+				thread = netThread;
+				if (thread is null) return;
+				stopHandle.Set();
+			}
+			thread.Join();
+			WaitForPendingConnectionTasksAsync().GetAwaiter().GetResult();
+			http?.Dispose();
         }
 	}
 }

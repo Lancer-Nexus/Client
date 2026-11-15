@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using LibreLancer.Data;
 using LibreLancer.Data.IO;
 using LibreLancer.Data.Schema.Universe;
@@ -20,8 +21,9 @@ namespace LibreLancer.Resources;
 
 public class GameResourceManager : ResourceManager, IDisposable
 {
-    public IGLWindow GLWindow;
-    public long EstimatedTextureMemory { get; private set; }
+    public IRenderWindow RenderWindow;
+    private readonly TextureMemoryLedger textureMemory = new();
+    public long EstimatedTextureMemory => textureMemory.EstimatedBytes;
 
     private Dictionary<uint, VMeshResource?> meshes = new();
     private Dictionary<uint, VMeshData?> meshDatas = new();
@@ -45,11 +47,75 @@ public class GameResourceManager : ResourceManager, IDisposable
 
     private VertexResourceAllocator vertexResourceAllocator;
 
+    public const long GeneratedTangentGpuBudgetBytes = 64L * 1024 * 1024;
+    public long GeneratedTangentGpuBytes { get; private set; }
+    private readonly Dictionary<VertexResource, long> generatedTangentAllocations = new();
+    private readonly Dictionary<DfmTangentBuffer, long> dfmTangentAllocations = new();
+
+    public override DfmTangentBuffer? TryAllocateDfmTangentVertices(DfmTangentVertex[] vertices)
+    {
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
+        ObjectDisposedException.ThrowIf(isDisposed, this);
+        var bytes = checked((long)vertices.Length * Marshal.SizeOf<DfmTangentVertex>());
+        if (vertices.Length == 0 || bytes > GeneratedTangentGpuBudgetBytes - GeneratedTangentGpuBytes) return null;
+        VertexBuffer? buffer = null;
+        try
+        {
+            buffer = new VertexBuffer(RenderWindow.RenderContext, typeof(DfmTangentVertex), vertices.Length);
+            buffer.SetData<DfmTangentVertex>(vertices);
+            var resource = new DfmTangentBuffer(buffer);
+            dfmTangentAllocations.Add(resource, bytes);
+            GeneratedTangentGpuBytes += bytes;
+            return resource;
+        }
+        catch { buffer?.Dispose(); throw; }
+    }
+
+    private void ClearDfmTangentResources()
+    {
+        foreach (var (resource, bytes) in dfmTangentAllocations)
+        {
+            resource.Dispose();
+            GeneratedTangentGpuBytes -= bytes;
+        }
+        dfmTangentAllocations.Clear();
+    }
+
     public override VertexResource AllocateVertices(FVFVertex format, byte[] vertices, ushort[] indices)
     {
-        if (!GLWindow.IsUiThread()) throw new InvalidOperationException();
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
         if (isDisposed) throw new ObjectDisposedException(nameof(GameResourceManager));
         return vertexResourceAllocator.Allocate(format, vertices, indices);
+    }
+
+    public override VertexResource? TryAllocateGeneratedTangentVertices(FVFVertex format, byte[] vertices, ushort[] indices)
+    {
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
+        if (isDisposed) throw new ObjectDisposedException(nameof(GameResourceManager));
+        var requestedBytes = checked((long)vertices.LongLength + (long)indices.LongLength * sizeof(ushort));
+        if (requestedBytes > GeneratedTangentGpuBudgetBytes - GeneratedTangentGpuBytes) return null;
+        var resource = AllocateVertices(format, vertices, indices);
+        generatedTangentAllocations.Add(resource, requestedBytes);
+        GeneratedTangentGpuBytes += requestedBytes;
+        return resource;
+    }
+
+    public override void ReleaseGeneratedTangentVertices(VertexResource resource)
+    {
+        if (isDisposed) return;
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
+        if (generatedTangentAllocations.Remove(resource, out var releasedBytes))
+            GeneratedTangentGpuBytes -= releasedBytes;
+        resource.Dispose();
+    }
+
+    public override void ClearGeneratedTangentResources()
+    {
+        if (isDisposed) return;
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
+        foreach (var mesh in meshes.Values)
+            mesh?.ClearGeneratedTangentResources();
+        ClearDfmTangentResources();
     }
 
     public override QuadSphere GetQuadSphere(int slices)
@@ -59,7 +125,7 @@ public class GameResourceManager : ResourceManager, IDisposable
             return sph;
         }
 
-        sph = new QuadSphere(GLWindow.RenderContext, slices);
+        sph = new QuadSphere(RenderWindow.RenderContext, slices);
         quadSpheres.Add(slices, sph);
 
         return sph;
@@ -72,7 +138,7 @@ public class GameResourceManager : ResourceManager, IDisposable
             return cyl;
         }
 
-        cyl = new OpenCylinder(GLWindow.RenderContext, slices);
+        cyl = new OpenCylinder(RenderWindow.RenderContext, slices);
         cylinders.Add(slices, cyl);
 
         return cyl;
@@ -83,9 +149,10 @@ public class GameResourceManager : ResourceManager, IDisposable
 
     public override Dictionary<string, TexFrameAnimation?> AnimationDictionary => frameanims;
 
-    public GameResourceManager(IGLWindow g, FileSystem vfs) : base(vfs)
+    public GameResourceManager(IRenderWindow g, FileSystem vfs) : base(vfs)
     {
-        GLWindow = g;
+        RenderWindow = g;
+        SurfaceGpuTextures = new SurfaceGpuTextureCache(g);
         vertexResourceAllocator = new VertexResourceAllocator(g.RenderContext);
         DefaultMaterial = new Material(this)
         {
@@ -105,8 +172,15 @@ public class GameResourceManager : ResourceManager, IDisposable
         ConvexCollection = new ConvexShapeCollection(GetSur);
     }
 
-    public GameResourceManager(GameResourceManager src) : this(src.GLWindow, src.VFS)
+    public GameResourceManager(GameResourceManager src) : this(src.RenderWindow, src.VFS)
     {
+        SurfaceMaps = src.SurfaceMaps;
+        SurfaceNormalMapsEnabled = src.SurfaceNormalMapsEnabled;
+        SurfacePbrMapsEnabled = src.SurfacePbrMapsEnabled;
+        PbrEnvironmentMapsEnabled = src.PbrEnvironmentMapsEnabled;
+        LegacyEnvironmentMapsEnabled = src.LegacyEnvironmentMapsEnabled;
+        PbrDiffuseIblEnabled = src.PbrDiffuseIblEnabled;
+        SurfaceGeneratedTangentsEnabled = src.SurfaceGeneratedTangentsEnabled;
         texturefiles = new Dictionary<string, string>(src.texturefiles, StringComparer.OrdinalIgnoreCase);
         shapes = new Dictionary<string, TextureShape?>(src.shapes, StringComparer.OrdinalIgnoreCase);
         materialfiles = new Dictionary<uint, string>(src.materialfiles);
@@ -170,32 +244,37 @@ public class GameResourceManager : ResourceManager, IDisposable
     public void AddTexture(string name, string filename)
     {
         using var stream = VFS.Open(filename);
-        var dat = ImageLib.Generic.TextureFromStream(GLWindow.RenderContext, stream);
+        var dat = ImageLib.Generic.TextureFromStream(RenderWindow.RenderContext, stream);
         textures.Add(name, dat);
         texturefiles.Add(name, filename);
-        EstimatedTextureMemory += dat.EstimatedTextureMemory;
+        textureMemory.AddReference(dat);
     }
 
     public void ClearTextures()
     {
+        SurfaceGpuTextures?.ClearUnused();
+        SurfaceImages.ClearUnused();
         loadedResFiles = [];
         var keys = new string[textures.Count];
         textures.Keys.CopyTo(keys, 0);
+        var disposed = new HashSet<Texture>(ReferenceEqualityComparer.Instance);
 
         foreach (var k in keys)
         {
-            if (textures[k] != null)
+            if (textures[k] is { } texture && disposed.Add(texture))
             {
-                textures[k]!.Dispose();
-                textures[k] = null;
+                texture.Dispose();
             }
+            textures[k] = null;
         }
 
-        EstimatedTextureMemory = 0;
+        textureMemory.Clear();
     }
 
     public void ClearMeshes()
     {
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException();
+        ClearDfmTangentResources();
         loadedResFiles = [];
         var keys = new uint[meshes.Count];
         meshes.Keys.CopyTo(keys, 0);
@@ -360,11 +439,11 @@ public class GameResourceManager : ResourceManager, IDisposable
         }
 
         List<string> removeTex = [];
-
         foreach (var tex in textures.Where(tex => texturefiles[tex.Key] == id))
         {
             texturefiles.Remove(tex.Key);
-            tex.Value?.Dispose();
+            if (tex.Value != null && textureMemory.RemoveReference(tex.Value))
+                tex.Value.Dispose();
             removeTex.Add(tex.Key);
         }
 
@@ -469,18 +548,42 @@ public class GameResourceManager : ResourceManager, IDisposable
 
     private void AddTextures(TxmFile t, string filename)
     {
+        var normalizedFilename = filename.Replace('\\', '/');
+        var environmentAliases = SurfaceMaps.CubeMaps.Values
+            .Where(cube => string.Equals(cube.File.Replace('\\', '/'), normalizedFilename,
+                StringComparison.OrdinalIgnoreCase))
+            .Select(cube => cube.Nickname)
+            .ToArray();
+
         foreach (var tex in t.Textures)
         {
+            var v = tex.Value;
+            if (environmentAliases.Length > 0)
+            {
+                // Surface cubemap MAT files reuse the internal name `envmapbasic`.
+                // Initialize each file independently and expose its catalog nickname so
+                // loading one cube cannot make the other catalog entries alias it.
+                v.Initialize(RenderWindow.RenderContext);
+                if (v.Texture is TextureCube cubeTexture)
+                {
+                    foreach (var alias in environmentAliases)
+                    {
+                        textures[alias] = cubeTexture;
+                        texturefiles.TryAdd(alias, filename);
+                        textureMemory.AddReference(cubeTexture);
+                    }
+                }
+            }
+
             if (!textures.TryGetValue(tex.Key, out var existing) || existing == null)
             {
-                var v = tex.Value;
-                v.Initialize(GLWindow.RenderContext);
+                v.Initialize(RenderWindow.RenderContext);
 
                 if (v.Texture != null)
                 {
-                    EstimatedTextureMemory += v.Texture.EstimatedTextureMemory;
                     textures[tex.Key] = v.Texture;
                     texturefiles.TryAdd(tex.Key, filename);
+                    textureMemory.AddReference(v.Texture);
                 }
             }
         }
@@ -621,7 +724,7 @@ public class GameResourceManager : ResourceManager, IDisposable
             }
             case DfmFile dfm:
             {
-                dfm.Initialize(this, GLWindow.RenderContext);
+                dfm.Initialize(this, RenderWindow.RenderContext);
                 if (dfm.MaterialLibrary != null) AddMaterials(dfm.MaterialLibrary, filename);
                 if (dfm.TextureLibrary != null) AddTextures(dfm.TextureLibrary, filename);
                 break;
@@ -646,7 +749,11 @@ public class GameResourceManager : ResourceManager, IDisposable
     public void Dispose()
     {
         if (isDisposed) return;
+        if (!RenderWindow.IsUiThread()) throw new InvalidOperationException("GPU resource manager disposal requires the render thread");
         isDisposed = true;
+        SurfaceGpuTextures?.Dispose();
+        SurfaceImages.Dispose();
+        ClearMeshes();
 
         // Textures
         foreach (var v in textures.Values)
@@ -659,6 +766,8 @@ public class GameResourceManager : ResourceManager, IDisposable
         WhiteTexture.Dispose();
         GreyTexture.Dispose();
         // Vertex buffers
+        generatedTangentAllocations.Clear();
+        GeneratedTangentGpuBytes = 0;
         vertexResourceAllocator.Dispose();
         ConvexCollection.Dispose();
     }

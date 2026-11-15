@@ -19,12 +19,11 @@ namespace LibreLancer
 		public ScreenshotManager(FreelancerGame game)
 		{
             g = game;
-			screenshotdir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "FreelancerShots");
+			screenshotdir = Path.Combine(Platform.GetPicturesFolder(), "FreelancerShots");
 		}
 		public void TakeScreenshot()
 		{
-			if (!Directory.Exists(screenshotdir))
-				Directory.CreateDirectory(screenshotdir);
+			SDLIOStream.CreateDirectory(screenshotdir);
 			var dt = DateTime.Now.ToString("yyyy-MM-dd-HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
 			var name = Path.Combine(screenshotdir, "librelancer_" + dt);
 			if (names.Contains(name))
@@ -35,10 +34,10 @@ namespace LibreLancer
 			g.Screenshot(Path.Combine(screenshotdir, name + ".png"));
 		}
 
-        public void Save(string filename, int width, int height, Bgra8[] data) => Task.Run(() =>
+        public void Save(string filename, int width, int height, Bgra8[] data, bool flipRows) => Task.Run(() =>
         {
-            using var output = File.Create(filename);
-            ImageLib.PNG.Save(output, width, height, data, true);
+			using var output = SDLIOStream.OpenWrite(filename);
+            ImageLib.PNG.Save(output, width, height, data, flipRows);
         });
 	}
 }

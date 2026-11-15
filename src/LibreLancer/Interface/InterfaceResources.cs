@@ -49,7 +49,7 @@ namespace LibreLancer.Interface
 
         public static InterfaceResources FromFile(string file)
         {
-            using (var stream = File.OpenRead(file))
+            using (var stream = SDLIOStream.OpenRead(file))
             {
                 return (InterfaceResources) _serializer.Deserialize(stream)!;
             }

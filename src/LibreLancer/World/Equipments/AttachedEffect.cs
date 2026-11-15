@@ -36,6 +36,9 @@ public class AttachedEffect : EquipmentObject<EffectEquipment>
         if (particles != null)
         {
             pfx = new ParticleEffectRenderer(particles);
+            pfx.SetEffectLight(equipment.Effect?.DynamicLightAnimation,
+                equipment.Effect?.LightRadius ?? 0,
+                equipment.Effect?.LightTimeScale ?? 1f);
         }
     }
 

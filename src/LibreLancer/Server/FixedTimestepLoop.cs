@@ -17,7 +17,7 @@ namespace LibreLancer.Server
         private OnStep onStep;
 
         private Stopwatch timer = null!;
-        private bool running = false;
+        private volatile bool running = false;
 
         private TimeSpan accumulatedTime;
         private TimeSpan lastTime;

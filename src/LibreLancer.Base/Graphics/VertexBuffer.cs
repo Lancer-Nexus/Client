@@ -16,6 +16,7 @@ public class VertexBuffer : IDisposable
     private IVertexBuffer impl;
 
     public int VertexCount => impl.VertexCount;
+    public bool IsDisposed { get; private set; }
     public IVertexType VertexType => impl.VertexType;
     public bool HasElements => Elements != null;
     public ElementBuffer? Elements { get; private set; }
@@ -40,11 +41,17 @@ public class VertexBuffer : IDisposable
         => impl.Expand(newSize);
 
     public void Draw(PrimitiveTypes primitiveType, int baseVertex, int startIndex, int primitiveCount)
-        => impl.Draw(primitiveType, baseVertex, startIndex, primitiveCount);
+    {
+        TotalDrawcalls++;
+        impl.Draw(primitiveType, baseVertex, startIndex, primitiveCount);
+    }
 
     public unsafe void DrawImmediateElements(PrimitiveTypes primitiveTypes, int baseVertex,
         ReadOnlySpan<ushort> elements)
-        => impl.DrawImmediateElements(primitiveTypes, baseVertex, elements);
+    {
+        TotalDrawcalls++;
+        impl.DrawImmediateElements(primitiveTypes, baseVertex, elements);
+    }
 
     public IntPtr BeginStreaming() => impl.BeginStreaming();
 
@@ -77,6 +84,9 @@ public class VertexBuffer : IDisposable
 
     public void Dispose()
     {
+        if (IsDisposed)
+            return;
+        IsDisposed = true;
         TotalBuffers--;
         impl.Dispose();
     }

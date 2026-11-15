@@ -64,6 +64,9 @@ namespace LibreLancer.Interface
     [WattleScriptUserData]
     public class DisplayModel : DisplayElement
     {
+        // Diagnostic only: LANCER_UI_TRACE_DISPLAYMODEL=1 logs each DisplayModel callback.
+        private static readonly bool DisplayModelTrace =
+            Environment.GetEnvironmentVariable("LANCER_UI_TRACE_DISPLAYMODEL") == "1";
         public InterfaceModel? Model { get; set; }
         public InterfaceColor? Tint { get; set; }
         public bool ForceTint { get; set; } = false;
@@ -151,6 +154,25 @@ namespace LibreLancer.Interface
 
             drawList.AddCallback(rc =>
             {
+                if (DisplayModelTrace)
+                    Console.WriteLine($"DISPLAYMODEL {Model?.Name} drawModel={DrawModel} parts={(model == null ? -1 : model.AllParts.Count())} drawable={(model == null ? -1 : model.AllParts.Count(p => p.Active && p.Mesh != null))} tint={tint.A:F2} clip={rc.ScissorEnabled}:{rc.ScissorRectangle.X},{rc.ScissorRectangle.Y},{rc.ScissorRectangle.Width},{rc.ScissorRectangle.Height} blend={rc.BlendMode} depth={rc.DepthEnabled}");
+                if (DisplayModelTrace && Model?.Name?.Contains("gauge", StringComparison.OrdinalIgnoreCase) == true && model != null)
+                {
+                    foreach (var p in model.AllParts)
+                    {
+                        if (p.Mesh?.Levels is not { } lvls) continue;
+                        foreach (var lv in lvls)
+                        {
+                            if (lv == null) continue;
+                            foreach (var dcall in lv.Drawcalls)
+                            {
+                                var mat = dcall.GetMaterial(context.Data.ResourceManager)?.Render;
+                                var bm = mat as BasicMaterial;
+                                Console.WriteLine($"DISPLAYMATERIAL {Model?.Name} type={mat?.GetType().Name} shader={bm?.Type} dc={bm?.Dc} dt={bm?.DtSampler}");
+                            }
+                        }
+                    }
+                }
                 Matrix4x4 rotationMatrix = Matrix4x4.Identity;
                 var rot = Rotate + (RotateAnimation * (float)context.GlobalTime);
                 if (Model.XZPlane)

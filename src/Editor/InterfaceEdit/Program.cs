@@ -20,7 +20,7 @@ internal class MainClass
             var resources = InterfaceResources.FromFile(Path.Combine(folder, "resources.xml"));
             var loader = new UiXmlLoader(resources, null);
             loader.Stylesheet = (Stylesheet)loader.FromString(
-                File.ReadAllText(Path.Combine(folder, "stylesheet.xml")), null);
+                SDLIOStream.ReadAllText(Path.Combine(folder, "stylesheet.xml")), null);
             Compiler.Compile(folder, loader, Path.Combine(folder, "out"),
                 "src/LibreLancer/Interface/Default/interface.json");
             return;

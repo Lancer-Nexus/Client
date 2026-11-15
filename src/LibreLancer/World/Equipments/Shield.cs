@@ -1,6 +1,7 @@
 using System;
 using LibreLancer.Resources;
 using LibreLancer.Data.GameData.Items;
+using LibreLancer.Server;
 using LibreLancer.Server.Components;
 using LibreLancer.World.Components;
 
@@ -37,6 +38,19 @@ public class Shield : EquipmentModelObject<ShieldEquipment>
         suppressTimer = duration;
         suppressedRestoreHealth = Math.Max(suppressedRestoreHealth, _health);
         _health = 0;
+    }
+
+    internal NpcShieldTransferStateV1 CaptureTransferState() =>
+        new(_health, Math.Max(0, suppressTimer), suppressedRestoreHealth);
+
+    internal void RestoreTransferState(NpcShieldTransferStateV1 state)
+    {
+        _health = Math.Clamp(state.Health, 0, Equipment.Def.MaxCapacity);
+        suppressedRestoreHealth = Math.Clamp(state.SuppressedRestoreHealth, 0, Equipment.Def.MaxCapacity);
+        suppressTimer = Math.Max(0, state.SuppressionRemainingSeconds);
+        if (suppressTimer > 0)
+            _health = 0;
+        shieldHpActive = false;
     }
 
     public bool Damage(float incomingDamage)

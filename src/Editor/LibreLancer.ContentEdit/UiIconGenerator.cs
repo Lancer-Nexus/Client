@@ -2,6 +2,7 @@
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -28,7 +29,7 @@ namespace LibreLancer.ContentEdit
         public static EditableUtf UncompressedFromFile(string iconName, string filename, bool alpha)
         {
             var texNode = new LUtfNode();
-            var tgaNodes = TextureImport.TGAMipmaps(File.ReadAllBytes(filename), MipmapMethod.Lanczos4, true);
+            var tgaNodes = TextureImport.TGAMipmaps(SDLIOStream.ReadAllBytes(filename), MipmapMethod.Lanczos4, true);
             foreach (var n in tgaNodes)
                 n.Parent = texNode;
             texNode.Children = tgaNodes;
@@ -41,7 +42,7 @@ namespace LibreLancer.ContentEdit
             ddsNode.Children.Add(new LUtfNode()
             {
                 Name = "MIPS",
-                Data = TextureImport.CreateDDS(File.ReadAllBytes(filename), alpha ? DDSFormat.DXT5 : DDSFormat.DXT1, MipmapMethod.Lanczos4, true, true),
+                Data = TextureImport.CreateDDS(SDLIOStream.ReadAllBytes(filename), alpha ? DDSFormat.DXT5 : DDSFormat.DXT1, MipmapMethod.Lanczos4, true, true),
                 Parent = ddsNode,
             });
             return Generate(iconName, ddsNode, alpha);

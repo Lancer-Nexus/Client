@@ -40,6 +40,9 @@ namespace LibreLancer.Render
         {
             public BitArray128 SourceEnabled;
             public SystemLighting SourceLighting;
+            public ulong SelectedSourceLightIndices;
+            public byte SelectedSourceLightCount;
+            public byte HasCompactSourceLightSelection;
             public int NebulaCount;
             public RenderLight Nebula0;
         }

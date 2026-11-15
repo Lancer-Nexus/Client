@@ -25,7 +25,15 @@ internal class LinuxPlatform : IPlatform
         if ("x11".Equals(sdlBackend, StringComparison.OrdinalIgnoreCase))
             XInitThreads();
 
-        gtk_init_check(IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            gtk_init_check(IntPtr.Zero, IntPtr.Zero);
+        }
+        catch (DllNotFoundException)
+        {
+            // SDL3 runtimes (including Steam Runtime) do not necessarily ship GTK.
+            // The game does not need GTK for normal startup or rendering.
+        }
     }
 
     public string GetLocalConfigFolder()
@@ -75,7 +83,7 @@ internal class LinuxPlatform : IPlatform
         bool use = GetString(fnt, LibFontConfig.FC_FILE, 0, ref file) == LibFontConfig.FcResult.Match;
         LibFontConfig.FcPatternDestroy(pat);
         if (use)
-            return File.ReadAllBytes(file!);
+            return SDLIOStream.ReadAllBytes(file!);
         else
             throw new Exception("No system monospace font found");
     }

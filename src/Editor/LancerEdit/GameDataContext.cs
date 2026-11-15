@@ -25,6 +25,7 @@ using LibreLancer.Data.IO;
 using LibreLancer.ImageLib;
 using LibreLancer.Resources;
 using LibreLancer.Sounds;
+using Nexus.Assets;
 using Archetype = LibreLancer.Data.GameData.Archetype;
 
 namespace LancerEdit;
@@ -50,6 +51,10 @@ public class GameDataContext : IDisposable
 
     public string Folder;
     public string UniverseVfsFolder;
+#nullable enable
+    public string? WorkspaceDirectory { get; private set; }
+    public SurfaceMapWorkspace? SurfaceMapWorkspace { get; private set; }
+#nullable disable
 
     private string cacheDir;
 
@@ -62,7 +67,7 @@ public class GameDataContext : IDisposable
 
     static string CacheID(string path)
     {
-        var data = SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpper()));
+        var data = SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant()));
         var builder = new StringBuilder();
         // Get the first 192 bits of hash, don't need all 256 for this purpose
         var val = new BigInteger(data.AsSpan().Slice(0,24), true);
@@ -74,6 +79,13 @@ public class GameDataContext : IDisposable
         }
 
         return builder.ToString();
+    }
+
+    static string WorkspaceBaseDirectory()
+    {
+        var directory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(directory)) return Path.Combine(directory, "LancerEdit");
+        return Path.Combine(AppContext.BaseDirectory, "user-data", "LancerEdit");
     }
 
     T YieldAndWait<T>(Task<T> task)
@@ -174,8 +186,28 @@ public class GameDataContext : IDisposable
         {
             try
             {
+                var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
+                    SDLIOStream.OpenRead);
+                if (packageProvider is not null)
+                {
+                    vfs.FileProviders.Add(packageProvider);
+                    WorkspaceDirectory = Path.Combine(WorkspaceBaseDirectory(), "NAPWorkspace", CacheID(folder));
+                    vfs.FileProviders.Add(new NexusPackageWorkspaceFileProvider(WorkspaceDirectory, packageProvider));
+                    FLLog.Info("NAP", $"LancerEdit package workspace: {WorkspaceDirectory}");
+                }
                 var sw = Stopwatch.StartNew();
                 GameData = new GameDataManager(new GameItemDb(vfs), Resources);
+                GameData.Items.Ini.SurfaceProfile = win.Config.SurfaceProfile;
+                var surfaceMapVirtualPath = GameData.Items.Ini.Freelancer.DataPath.TrimEnd('\\', '/') +
+                                            "/LancerEdit/SurfaceMapsWorkspace.ini";
+                var surfaceMapWorkspaceFile = WorkspaceDirectory is { } packageWorkspace
+                    ? Path.Combine(packageWorkspace, "LancerEdit", "SurfaceMapsWorkspace.ini")
+                    : Path.Combine(WorkspaceBaseDirectory(), "SurfaceMaps", CacheID(folder),
+                        "SurfaceMapsWorkspace.ini");
+                SurfaceMapWorkspace = new SurfaceMapWorkspace(surfaceMapVirtualPath, surfaceMapWorkspaceFile);
+                vfs.FileProviders.Add(new SurfaceMapWorkspaceFileProvider(surfaceMapVirtualPath,
+                    surfaceMapWorkspaceFile));
+                GameData.Items.Ini.Freelancer.SurfaceMapPaths.Add(surfaceMapVirtualPath);
                 GameData.LoadData(win);
                 //Replace infocard manager with editable version
                 GameData.Items.Ini.Infocards = new EditableInfocardManager(GameData.Items.Ini.Infocards.Dlls);
@@ -309,7 +341,7 @@ public class GameDataContext : IDisposable
             Texture2D tex;
             try
             {
-                using var stream = new ZstdSharp.DecompressionStream(File.OpenRead(cachePath), 0, true, false);
+                using var stream = new ZstdSharp.DecompressionStream(SDLIOStream.OpenRead(cachePath), 0, true, false);
                 tex = (Texture2D)DDS.FromStream(win.RenderContext, stream);
             }
             catch (Exception)
@@ -347,7 +379,7 @@ public class GameDataContext : IDisposable
                         renderedArchetypes[cacheId] = arch;
                         compSource.SetResult(arch.Item2);
                     });
-                    using var zstd = new ZstdSharp.CompressionStream(File.Create(cachePath), 3, 0, false);
+                    using var zstd = new ZstdSharp.CompressionStream(SDLIOStream.OpenWrite(cachePath), 3, 0, false);
                     zstd.Write(dxt1);
                 });
             });

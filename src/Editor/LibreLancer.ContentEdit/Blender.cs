@@ -1,3 +1,4 @@
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -34,7 +35,7 @@ public class Blender
         public string WriteText(string text)
         {
             var p = Path.GetTempFileName();
-            File.WriteAllText(p, text);
+            SDLIOStream.WriteAllText(p, text);
             allFiles.Add(p);
             return p;
         }
@@ -91,7 +92,7 @@ public class Blender
 
     public static bool FileIsBlender(string filename)
     {
-        using var stream = File.OpenRead(filename);
+        using var stream = SDLIOStream.OpenRead(filename);
         return FileIsBlender(stream);
     }
 
@@ -229,7 +230,7 @@ public class Blender
         {
             return await EditResult<SimpleMesh.Model>.RunBackground(() =>
             {
-                var bytes = File.ReadAllBytes(tmpfile);
+                var bytes = SDLIOStream.ReadAllBytes(tmpfile);
                 File.Delete(tmpfile);
                 using var ms = new MemoryStream(bytes);
                 return EditResult<SimpleMesh.Model>.TryCatch(() => SimpleMesh.Model.FromStream(ms));
@@ -263,7 +264,7 @@ public class Blender
         using var temp = new TempFiles();
         var tmpblend = temp.GetPath();
         var tmpfile = temp.GetPath();
-        using (var gltfStream = File.Create(tmpfile)) {
+        using (var gltfStream = SDLIOStream.OpenWrite(tmpfile)) {
             exported.SaveTo(gltfStream, ModelSaveFormat.GLTF2);
         }
 

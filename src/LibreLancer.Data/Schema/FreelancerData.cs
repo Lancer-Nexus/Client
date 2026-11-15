@@ -41,7 +41,11 @@ public class FreelancerData
     //Data
     public CameraIni Cameras = null!;
     public InfocardManager Infocards = null!;
+    public SurfaceMapProfile SurfaceProfile = SurfaceMapProfile.Full;
+    public SurfaceMapsIni SurfaceMaps = new();
     public EffectsIni Effects = null!;
+    public JumpEffectsIni JumpEffects = new();
+    public GateTunnelsIni GateTunnels = new();
     public ExplosionsIni Explosions = null!;
     public FuseIni Fuses = null!;
     public EquipmentIni? Equipment;
@@ -57,6 +61,7 @@ public class FreelancerData
     public GoodsIni? Goods;
     public MarketsIni? Markets;
     public GraphIni Graphs = null!;
+    public LightAnimIni LightAnimations = new();
     public TexturePanels EffectShapes = null!;
     public MouseIni Mouse = null!;
     public AsteroidArchIni Asteroids = null!;
@@ -145,6 +150,12 @@ public class FreelancerData
 
         Run(() =>
         {
+            SurfaceMaps = new SurfaceMapsIni();
+            SurfaceMaps.Load(Freelancer.SurfaceMapPaths, VFS, Freelancer.DataPath, stringPool, SurfaceProfile);
+        });
+
+        Run(() =>
+        {
             Equipment = new EquipmentIni();
             Equipment.ParseAllInis(Freelancer.EquipmentPaths, this, stringPool);
         });
@@ -205,6 +216,14 @@ public class FreelancerData
             foreach (var g in Freelancer.GraphPaths)
                 Graphs.AddGraphIni(g, VFS, stringPool);
         });
+        Run(() =>
+        {
+            const string lightAnimPath = "FX\\lightanim.ini";
+            var path = Freelancer.DataPath + lightAnimPath;
+            LightAnimations = new LightAnimIni();
+            if (VFS.FileExists(path))
+                LightAnimations.Load(path, VFS, stringPool);
+        });
         //Shapes
         Run(() =>
         {
@@ -218,6 +237,13 @@ public class FreelancerData
             Effects = new EffectsIni();
             foreach (var fx in Freelancer.EffectPaths)
                 Effects.AddIni(fx, VFS, stringPool);
+        });
+        Run(() =>
+        {
+            if (Freelancer.JumpEffectsPath is { } jumpEffectsPath && VFS.FileExists(jumpEffectsPath))
+                JumpEffects.Load(jumpEffectsPath, VFS, stringPool);
+            if (Freelancer.GateTunnelsPath is { } gateTunnelsPath && VFS.FileExists(gateTunnelsPath))
+                GateTunnels.Load(gateTunnelsPath, VFS, stringPool);
         });
         Run(() =>
         {
@@ -432,8 +458,11 @@ public class FreelancerData
         Run(() =>
         {
             ContentDll = new ContentDll();
-            if (VFS.FileExists("DLLS\\BIN\\content.dll"))
-                ContentDll.Load(VFS.ReadAllBytes("DLLS\\BIN\\content.dll"));
+            var contentDllPath = VFS.FileExists("content.dll")
+                ? "content.dll"
+                : "DLLS\\BIN\\content.dll";
+            if (VFS.FileExists(contentDllPath))
+                ContentDll.Load(VFS.ReadAllBytes(contentDllPath));
             if (!string.IsNullOrEmpty(Freelancer.DataVersion))
                 DataVersion = Freelancer.DataVersion;
             else

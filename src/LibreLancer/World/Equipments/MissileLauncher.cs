@@ -23,7 +23,8 @@ public class MissileLauncher : AbstractWeapon
         Hardpoint? attachment,
         MissileLauncherEquipment equipment,
         EquipmentType type,
-        ResourceManager resources) : base(parent, attachment, equipment, type, resources)
+        ResourceManager resources) : base(parent, attachment, equipment, type, resources,
+            equipment.FlashLightAnimation, equipment.FlashRadius)
     {
         missile = equipment;
         maxRange = CalculateRange(missile.Munition.Def.Lifetime, missile.Def.MuzzleVelocity,
@@ -112,6 +113,7 @@ public class MissileLauncher : AbstractWeapon
         }
 
         CurrentCooldown = missile.Def.RefireDelay;
+        RunMuzzleFlash();
         return true;
     }
 }

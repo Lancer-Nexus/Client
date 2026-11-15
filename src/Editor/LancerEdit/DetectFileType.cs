@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text;
+using LibreLancer;
 using LibreLancer.ContentEdit;
 
 namespace LancerEdit
@@ -46,7 +47,7 @@ namespace LancerEdit
 
 		public static FileType Detect(string filename)
 		{
-			using (var stream = File.OpenRead(filename))
+			using (var stream = SDLIOStream.OpenRead(filename))
             {
                 Span<byte> bytes = stackalloc byte[128];
                 bytes = bytes.Slice(0, stream.Read(bytes));

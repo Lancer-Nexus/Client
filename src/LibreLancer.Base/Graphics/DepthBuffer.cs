@@ -10,8 +10,13 @@ namespace LibreLancer.Graphics;
 public class DepthBuffer : IDisposable
 {
     internal IDepthBuffer Backing;
+    public long EstimatedMemoryBytes { get; }
+    /// <summary>Whether this buffer was created with a stencil attachment.</summary>
+    public bool HasStencil { get; }
     public DepthBuffer(RenderContext context, int width, int height, bool stencil = false)
     {
+        EstimatedMemoryBytes = (long)width * height * 4;
+        HasStencil = stencil;
         Backing = context.Backend.CreateDepthBuffer(width, height, stencil);
     }
     public void Dispose()

@@ -32,7 +32,7 @@ public class AudioImportPopup : PopupWindow
         FileDialog.Open(path =>
         {
             AudioImportInfo info;
-            using (var s = File.OpenRead(path))
+            using (var s = SDLIOStream.OpenRead(path))
             {
                 info = AudioImporter.Analyze(s, true);
             }
@@ -45,7 +45,7 @@ public class AudioImportPopup : PopupWindow
                 if (onImport != null)
                 {
                     m.MessageBox("Import", "Imported Freelancer-encoded wav as-is");
-                    onImport(File.ReadAllBytes(path));
+                    onImport(SDLIOStream.ReadAllBytes(path));
                 }
                 else
                 {
@@ -56,7 +56,7 @@ public class AudioImportPopup : PopupWindow
                             {
                                 FileDialog.Save(x =>
                                 {
-                                    using var f = File.Create(x);
+                                    using var f = SDLIOStream.OpenWrite(x);
                                     AudioImporter.WritePcmWav(info.PcmFormat, info.Frequency, info.Data, f);
                                 }, PcmFilters);
                             }
@@ -121,7 +121,7 @@ public class AudioImportPopup : PopupWindow
         {
             log = new AppLog();
             cancellation = new CancellationTokenSource();
-            var stream = File.OpenRead(path);
+            var stream = SDLIOStream.OpenRead(path);
             Mp3EncodePreset preset = Mp3EncodePreset.Bitrate;
             if (!useBitrate)
             {
@@ -308,7 +308,7 @@ public class AudioImportPopup : PopupWindow
         {
             if (ImGui.Button("Import as-is"))
             {
-                onImport(File.ReadAllBytes(path));
+                onImport(SDLIOStream.ReadAllBytes(path));
                 ImGui.CloseCurrentPopup();
             }
             ImGui.SameLine();
@@ -318,7 +318,7 @@ public class AudioImportPopup : PopupWindow
             loopInstance?.Stop();
             FileDialog.Save(x =>
             {
-                RunConversion(File.Create(x), null);
+                RunConversion(SDLIOStream.OpenWrite(x), null);
             }, AudioOutputFilters);
         }
         if (onImport != null && ImGui.Button("Convert + Import"))

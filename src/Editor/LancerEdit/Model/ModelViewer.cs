@@ -8,7 +8,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 using LibreLancer;
+using LibreLancer.Data;
+using LibreLancer.Data.Schema;
 using LibreLancer.ImUI;
 using LibreLancer.Utf.Cmp;
 using LibreLancer.Utf.Mat;
@@ -72,7 +75,7 @@ namespace LancerEdit
         const int M_NORMALS = 3;
         const int M_NONE = 4;
 
-        Vector3 ambientColor = new(0.0f, 0.0f, 0.0f);
+        Vector3 ambientColor = new(0.25f, 0.25f, 0.25f);
 
         static readonly Color4[] initialCmpColors = new Color4[] {
             Color4.White,
@@ -103,10 +106,27 @@ namespace LancerEdit
         bool showWarnings = false;
 
         private RigidModel vmsModel;
+        private readonly string? previewEnvMapMaterial;
+        private string previewEnvironmentOverride;
+        private SurfaceMapsIni environmentChoiceCatalog;
+        private string[] environmentChoiceList = Array.Empty<string>();
+
+        private string PreviewEnvironment => previewEnvironmentOverride ?? previewEnvMapMaterial;
+
+        private string[] GetPreviewEnvironmentChoices()
+        {
+            if (ReferenceEquals(environmentChoiceCatalog, res.SurfaceMaps)) return environmentChoiceList;
+            var choices = new List<string> { "Archetype default", "(none)" };
+            choices.AddRange(res.SurfaceMaps.CubeMaps.Keys.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+            environmentChoiceCatalog = res.SurfaceMaps;
+            environmentChoiceList = choices.ToArray();
+            return environmentChoiceList;
+        }
 
         private VerticalTabLayout layout;
 
-        public ModelViewer(string name, IDrawable drawable, MainWindow win, UtfTab parent, ModelNodes hprefs)
+        public ModelViewer(string name, IDrawable drawable, MainWindow win, UtfTab parent, ModelNodes hprefs,
+            string? previewEnvMapMaterial = null)
         {
             blenderEnabled = Blender.BlenderPathValid(win.Config.BlenderPath);
             selectedCam = win.Config.DefaultCameraMode;
@@ -114,6 +134,7 @@ namespace LancerEdit
             Title = string.Format("Model Viewer ({0})",name);
             Name = name;
             this.drawable = drawable;
+            this.previewEnvMapMaterial = previewEnvMapMaterial;
             this.parent = parent;
             this.TabColor = parent.TabColor;
             this.hprefs = hprefs;
@@ -260,6 +281,7 @@ namespace LancerEdit
                     ct.CheckItem("VMeshWire",  ref drawVMeshWire);
                 ct.CheckItem("Bounds", ref doBounds);
                 ct.CheckItem("Normals", ref drawNormals);
+                ct.CheckItem("Mirror X", ref mirrorX);
                 if (ct.ButtonItem(Icons.Link.ToString(), tooltip: "Show associated files"))
                 {
                     _window.OpenResourcesFiltered(Name);
@@ -398,6 +420,7 @@ namespace LancerEdit
             }
         }
         Vector2 rotation = Vector2.Zero;
+        bool mirrorX;
 
         public override void OnHotkey(Hotkeys hk, bool shiftPressed)
         {
@@ -849,7 +872,7 @@ namespace LancerEdit
             try
             {
 #endif
-                using (var f = System.IO.File.OpenRead(file))
+                using (var f = SDLIOStream.OpenRead(file))
                 {
                     surFile = SurFile.Read(f);
                 }
@@ -996,7 +1019,7 @@ namespace LancerEdit
             if(ImGui.Button("Open Anm")) {
                 FileDialog.Open((file) =>
                 {
-                    using var stream = File.OpenRead(file);
+                    using var stream = SDLIOStream.OpenRead(file);
                     dfmAnimFile = new Anm.AnmFile(file, stream);
                     dfmAnimFile.Buffer.Commit();
                     dfmExports = new BitArray(dfmAnimFile.Scripts.Count);
@@ -1065,7 +1088,7 @@ namespace LancerEdit
                 {
                     var exported = DfmExporter.Export((DF.DfmFile)drawable,
                         dfmAnimFile == null ? [] : DfmExportScripts(), _window.Resources, exportSettings);
-                    using var os = File.Create(output);
+                    using var os = SDLIOStream.OpenWrite(output);
                     exported.SaveTo(os, ModelSaveFormat.GLB);
                 }, AppFilters.GlbFilter);
             }
@@ -1102,8 +1125,346 @@ namespace LancerEdit
         int imageHeight = 256;
         bool renderBackground = false;
         FileDialogFilters pngFilters = new FileDialogFilters(new FileFilter("PNG Files", "png"));
+
+#nullable enable
+        private sealed class SurfaceMapEditState
+        {
+            public string Library = "";
+            public string NormalNode = "";
+            public float Strength = 1f;
+            public int UvChannel;
+            public int PbrUvChannel;
+            public string RoughnessNode = "";
+            public bool HasRoughnessFactor;
+            public float RoughnessFactor = 0.5f;
+            public string MetallicNode = "";
+            public bool HasMetallicFactor;
+            public float MetallicFactor;
+            public string? Status;
+            public SurfaceNormalMap? Pending;
+            public Task? ValidationTask;
+        }
+
+        private readonly Dictionary<string, SurfaceMapEditState> surfaceMapEditStates =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        private readonly record struct SurfaceMaterialRow(string Owner, string MaterialName, uint Crc);
+
+        private IEnumerable<SurfaceMaterialRow> EnumerateSurfaceMaterialRows()
+        {
+            var seen = new HashSet<(string Owner, uint Crc)>();
+            if (vmsModel != null)
+            {
+                foreach (var part in vmsModel.AllParts)
+                {
+                    if (part.Mesh?.Levels == null) continue;
+                    var owner = part.Name ?? part.Path ?? "Model";
+                    foreach (var level in part.Mesh.Levels)
+                    {
+                        if (level == null) continue;
+                        foreach (var drawcall in level.Drawcalls)
+                        {
+                            if (!seen.Add((owner, drawcall.MaterialCrc))) continue;
+                            var name = res.FindMaterial(drawcall.MaterialCrc)?.Name ?? "";
+                            yield return new SurfaceMaterialRow(owner, name, drawcall.MaterialCrc);
+                        }
+                    }
+                }
+            }
+            else if (drawable is DF.DfmFile dfm)
+            {
+                foreach (var (levelNumber, level) in dfm.Levels.OrderBy(x => x.Key))
+                {
+                    foreach (var group in level.FaceGroups)
+                    {
+                        if (string.IsNullOrWhiteSpace(group.MaterialName)) continue;
+                        var name = group.MaterialName;
+                        var crc = CrcTool.FLModelCrc(name);
+                        var owner = $"LOD {levelNumber}";
+                        if (seen.Add((owner, crc)))
+                            yield return new SurfaceMaterialRow(owner, name, crc);
+                    }
+                }
+            }
+        }
+
+        private void DrawSurfaceMaterialAssignments()
+        {
+            ImGui.Separator();
+            ImGui.Text("Surface material assignments");
+            var loadedProfile = _window.OpenDataContext?.GameData.Items.Ini.SurfaceProfile;
+            ImGui.TextDisabled($"Loaded Surface profile: {loadedProfile?.ToString() ?? "unavailable"}");
+            ImGui.TextDisabled($"Archetype environment: {previewEnvMapMaterial ?? "(none)"}");
+            var environmentNick = PreviewEnvironment;
+            var environmentTexture = environmentNick == null ? null : res.FindTexture(environmentNick);
+            var environmentStatus = environmentNick == null
+                ? "none"
+                : environmentTexture is TextureCube
+                    ? "TextureCube"
+                    : viewMode == M_LIT ? "not loaded" : "not loaded; Lit mode required";
+            ImGui.TextDisabled($"Environment texture: {environmentStatus}");
+            var environmentChoices = GetPreviewEnvironmentChoices();
+            var selectedEnvironment = previewEnvironmentOverride == null ? 0 :
+                previewEnvironmentOverride.Length == 0 ? 1 : Array.IndexOf(environmentChoices, previewEnvironmentOverride);
+            if (selectedEnvironment < 0) selectedEnvironment = 0;
+            if (ImGui.Combo("Cubemap preview override", ref selectedEnvironment,
+                    environmentChoices, environmentChoices.Length))
+            {
+                previewEnvironmentOverride = selectedEnvironment switch
+                {
+                    0 => null,
+                    1 => string.Empty,
+                    _ => environmentChoices[selectedEnvironment]
+                };
+            }
+            if (environmentNick != null && viewMode != M_LIT && ImGui.SmallButton("Preview environment in Lit mode"))
+                viewMode = M_LIT;
+            ImGui.TextDisabled("Preview only; does not modify Shiparch.ini or SolarArch.ini.");
+            if (environmentNick != null && res.SurfaceMaps.TryResolveCubeMap(environmentNick, out var cubeMap))
+                ImGui.TextDisabled($"Preview catalog strength: {cubeMap!.Strength:F2}");
+            ImGui.TextDisabled($"Loaded catalog: {res.SurfaceMaps.Libraries.Count} libraries, " +
+                               $"{res.SurfaceMaps.NormalMaps.Count} normal-map mappings, " +
+                               $"{res.SurfaceMaps.CubeMaps.Count} cubemaps");
+            if (res.SurfaceMaps.Diagnostics.Count > 0 && ImGui.TreeNode($"Catalog diagnostics ({res.SurfaceMaps.Diagnostics.Count})"))
+            {
+                foreach (var diagnostic in res.SurfaceMaps.Diagnostics)
+                    ImGui.TextWrapped(diagnostic);
+                ImGui.TreePop();
+            }
+
+            var rows = EnumerateSurfaceMaterialRows().ToArray();
+            if (rows.Length == 0)
+            {
+                ImGui.TextDisabled("No material assignments are available for this model.");
+                return;
+            }
+
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var row = rows[i];
+                var material = res.FindMaterial(row.Crc);
+                var displayName = material?.Name ??
+                                  (string.IsNullOrWhiteSpace(row.MaterialName) ? "Unknown material" : row.MaterialName);
+                ImGui.PushID(i);
+                if (ImGui.TreeNode($"{row.Owner}: {displayName} (0x{row.Crc:X8})"))
+                {
+                    if (material == null)
+                    {
+                        ImGui.TextDisabled("Material is not loaded in the active resource manager.");
+                    }
+                    else
+                    {
+                        ImGui.Text($"Type: {material.Type}");
+                        ImGui.Text($"Diffuse: {material.DtName ?? "(none)"}");
+                        if (!string.IsNullOrWhiteSpace(material.NmName))
+                            ImGui.Text($"MAT normal: {material.NmName} " +
+                                       $"(UV{((material.NmFlags & (int)SamplerFlags.SecondUV) != 0 ? 1 : 0)})");
+                        else if (material.SurfaceBinding?.Normal is { } normal)
+                            ImGui.Text($"Surface normal: {normal.Library}/{normal.File}#{normal.Node}, " +
+                                       $"UV{material.SurfaceBinding.NormalUvChannel}, " +
+                                       $"strength {material.SurfaceBinding.NormalStrength:F3}");
+                        else if (material.DtName == null)
+                            ImGui.TextDisabled("Surface normal: no diffuse texture to resolve.");
+                        else if (res.SurfaceMaps.TryResolveNormalMap(material.DtName, out var candidate))
+                            ImGui.TextDisabled($"Surface normal: catalog mapping {candidate!.Library.Name}/{candidate.Map.Map} " +
+                                               "exists, but this material has no active supplemental binding.");
+                        else
+                            ImGui.TextDisabled("Surface normal: no catalog mapping for this diffuse texture.");
+
+                        if (!string.IsNullOrWhiteSpace(material.RtName) || material.RFactor.HasValue)
+                            ImGui.Text($"MAT roughness: {material.RtName ?? "factor only"}, " +
+                                       $"factor {material.RFactor?.ToString("F3") ?? "(default)"}");
+                        else
+                        {
+                            if (material.SurfaceBinding?.RoughnessMap is { } roughness)
+                                ImGui.Text($"Surface roughness: {roughness.Library}/{roughness.File}#{roughness.Node}");
+                            if (material.SurfaceBinding?.Roughness is { } roughnessFactor)
+                                ImGui.Text($"Surface roughness factor: {roughnessFactor:F3}");
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(material.MtName) || material.MFactor.HasValue)
+                            ImGui.Text($"MAT metallic: {material.MtName ?? "factor only"}, " +
+                                       $"factor {material.MFactor?.ToString("F3") ?? "(default)"}");
+                        else
+                        {
+                            if (material.SurfaceBinding?.MetallicMap is { } metallic)
+                                ImGui.Text($"Surface metallic: {metallic.Library}/{metallic.File}#{metallic.Node}");
+                            if (material.SurfaceBinding?.Metallic is { } metallicFactor)
+                                ImGui.Text($"Surface metallic factor: {metallicFactor:F3}");
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(material.DtName))
+                            DrawSurfaceMappingEditor(material);
+                    }
+                    ImGui.TreePop();
+                }
+                ImGui.PopID();
+            }
+        }
+
+        private SurfaceMapEditState GetSurfaceMapEditState(string texture)
+        {
+            if (surfaceMapEditStates.TryGetValue(texture, out var state)) return state;
+            state = new SurfaceMapEditState();
+            if (res.SurfaceMaps.NormalMaps.TryGetValue(texture, out var existing))
+            {
+                state.Library = existing.Library;
+                state.NormalNode = existing.Map;
+                state.Strength = existing.Strength;
+                state.UvChannel = existing.UvChannel;
+                state.PbrUvChannel = existing.PbrUvChannel ?? existing.UvChannel;
+                state.RoughnessNode = existing.RoughnessMap ?? "";
+                state.HasRoughnessFactor = existing.Roughness.HasValue;
+                state.RoughnessFactor = existing.Roughness ?? 0.5f;
+                state.MetallicNode = existing.MetallicMap ?? "";
+                state.HasMetallicFactor = existing.Metallic.HasValue;
+                state.MetallicFactor = existing.Metallic ?? 0f;
+            }
+            else if (res.SurfaceMaps.Libraries.Count > 0)
+            {
+                state.Library = res.SurfaceMaps.Libraries.Keys.Order(StringComparer.OrdinalIgnoreCase).First();
+            }
+            surfaceMapEditStates.Add(texture, state);
+            return state;
+        }
+
+        private void DrawSurfaceMappingEditor(Material material)
+        {
+            var texture = material.DtName!;
+            var state = GetSurfaceMapEditState(texture);
+            ImGui.Separator();
+            ImGui.Text("Edit supplemental Surface mapping");
+            ImGui.TextDisabled($"Diffuse key: {texture}");
+            if (!string.IsNullOrWhiteSpace(material.NmName))
+                ImGui.TextDisabled("This material has a MAT-owned normal map; it takes precedence over Surface metadata.");
+            if (_window.OpenDataContext?.SurfaceMapWorkspace is { } workspace)
+                ImGui.TextDisabled($"Workspace INI: {workspace.FilePath}");
+
+            ImGui.InputText("Library", ref state.Library, 256);
+            ImGui.InputText("Normal-map UTF node", ref state.NormalNode, 256);
+            ImGui.SliderFloat("Normal strength", ref state.Strength, 0f, 16f);
+            string[] uvChannels = ["UV0", "UV1"];
+            ImGui.Combo("Normal-map UV", ref state.UvChannel, uvChannels, uvChannels.Length);
+            ImGui.Combo("Roughness/metallic-map UV", ref state.PbrUvChannel, uvChannels, uvChannels.Length);
+            ImGui.InputText("Roughness-map node (optional)", ref state.RoughnessNode, 256);
+            ImGui.Checkbox("Set roughness factor", ref state.HasRoughnessFactor);
+            if (state.HasRoughnessFactor)
+                ImGui.SliderFloat("Roughness", ref state.RoughnessFactor, 0f, 1f);
+            ImGui.InputText("Metallic-map node (optional)", ref state.MetallicNode, 256);
+            ImGui.Checkbox("Set metallic factor", ref state.HasMetallicFactor);
+            if (state.HasMetallicFactor)
+                ImGui.SliderFloat("Metallic", ref state.MetallicFactor, 0f, 1f);
+
+            CompleteSurfaceMappingValidation(texture, state, workspace: _window.OpenDataContext?.SurfaceMapWorkspace);
+            bool unavailable = !string.IsNullOrWhiteSpace(material.NmName) ||
+                               _window.OpenDataContext?.SurfaceMapWorkspace == null ||
+                               state.ValidationTask != null;
+            ImGui.BeginDisabled(unavailable);
+            if (ImGui.Button("Validate and save mapping"))
+                StartSurfaceMappingValidation(texture, state);
+            ImGui.EndDisabled();
+            if (state.Status != null) ImGui.TextWrapped(state.Status);
+            ImGui.TextDisabled("After saving, choose Data > Reload Data to apply the mapping.");
+        }
+
+        private void StartSurfaceMappingValidation(string texture, SurfaceMapEditState state)
+        {
+            if (!float.IsFinite(state.Strength) || state.Strength is < 0 or > 16 || state.UvChannel is < 0 or > 1 || state.PbrUvChannel is < 0 or > 1 ||
+                (state.HasRoughnessFactor && (!float.IsFinite(state.RoughnessFactor) || state.RoughnessFactor is < 0 or > 1)) ||
+                (state.HasMetallicFactor && (!float.IsFinite(state.MetallicFactor) || state.MetallicFactor is < 0 or > 1)))
+            {
+                state.Status = "Strength, map UV channel or PBR factor is outside its valid range.";
+                return;
+            }
+            if (!res.SurfaceMaps.Libraries.TryGetValue(state.Library, out var library))
+            {
+                state.Status = "Select a library present in the loaded Surface catalog.";
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(state.NormalNode))
+            {
+                state.Status = "A normal-map UTF node is required.";
+                return;
+            }
+
+            var pending = new SurfaceNormalMap(texture, state.Library, state.NormalNode, state.Strength,
+                string.IsNullOrWhiteSpace(state.RoughnessNode) ? null : state.RoughnessNode,
+                state.HasRoughnessFactor ? state.RoughnessFactor : null,
+                string.IsNullOrWhiteSpace(state.MetallicNode) ? null : state.MetallicNode,
+                state.HasMetallicFactor ? state.MetallicFactor : null,
+                state.UvChannel, state.PbrUvChannel);
+            var vfs = _window.OpenDataContext!.GameData.VFS;
+            var references = new List<SurfaceTextureReference>
+            {
+                new(library.Name, library.File, pending.Map)
+            };
+            if (pending.RoughnessMap is { Length: > 0 } roughness)
+                references.Add(new(library.Name, library.File, roughness));
+            if (pending.MetallicMap is { Length: > 0 } metallic)
+                references.Add(new(library.Name, library.File, metallic));
+            state.Pending = pending;
+            state.Status = "Validating referenced UTF texture nodes…";
+            state.ValidationTask = Task.Run(() =>
+            {
+                foreach (var reference in references)
+                    _ = SurfaceTextureReader.Read(vfs, reference);
+            });
+        }
+
+        private static void CompleteSurfaceMappingValidation(string texture, SurfaceMapEditState state,
+            SurfaceMapWorkspace? workspace)
+        {
+            if (state.ValidationTask is not { IsCompleted: true } task) return;
+            state.ValidationTask = null;
+            try
+            {
+                task.GetAwaiter().GetResult();
+                if (workspace == null || state.Pending == null)
+                    throw new InvalidOperationException("The Surface workspace is no longer available.");
+                workspace.Set(state.Pending);
+                state.Status = $"Validated and saved {texture}. Reload Data to apply it.";
+            }
+            catch (Exception ex)
+            {
+                state.Status = $"Validation failed: {ex.GetBaseException().Message}";
+            }
+            finally
+            {
+                state.Pending = null;
+            }
+        }
+#nullable disable
+
         unsafe void RenderPanel()
         {
+            ImGui.Separator();
+            ImGui.Text("Surface Map Preview");
+            bool surfacePbrMapsEnabled = res.SurfacePbrMapsEnabled;
+            if (ImGui.Checkbox("Surface roughness/metallic maps", ref surfacePbrMapsEnabled))
+                res.SurfacePbrMapsEnabled = surfacePbrMapsEnabled;
+            bool legacyEnvironmentMapsEnabled = res.LegacyEnvironmentMapsEnabled;
+            if (ImGui.Checkbox("Legacy environment maps", ref legacyEnvironmentMapsEnabled))
+                res.LegacyEnvironmentMapsEnabled = legacyEnvironmentMapsEnabled;
+            bool pbrEnvironmentMapsEnabled = res.PbrEnvironmentMapsEnabled;
+            if (ImGui.Checkbox("PBR environment reflections", ref pbrEnvironmentMapsEnabled))
+                res.PbrEnvironmentMapsEnabled = pbrEnvironmentMapsEnabled;
+            bool pbrDiffuseIblEnabled = res.PbrDiffuseIblEnabled;
+            if (ImGui.Checkbox("PBR diffuse image-based lighting", ref pbrDiffuseIblEnabled))
+                res.PbrDiffuseIblEnabled = pbrDiffuseIblEnabled;
+            bool surfaceNormalMapsEnabled = res.SurfaceNormalMapsEnabled;
+            if (ImGui.Checkbox("Surface normal maps", ref surfaceNormalMapsEnabled))
+                res.SurfaceNormalMapsEnabled = surfaceNormalMapsEnabled;
+            bool generatedTangentsEnabled = res.SurfaceGeneratedTangentsEnabled;
+            ImGui.BeginDisabled(!surfaceNormalMapsEnabled);
+            if (ImGui.Checkbox("Generate missing tangents", ref generatedTangentsEnabled))
+                res.SurfaceGeneratedTangentsEnabled = generatedTangentsEnabled;
+            ImGui.EndDisabled();
+            if (res.SurfaceMaps == null)
+                ImGui.TextDisabled("Load game data to use Surface Maps.");
+            else
+                ImGui.TextDisabled("Toggles apply immediately to the model preview.");
+            DrawSurfaceMaterialAssignments();
+            ImGui.Separator();
             ImGui.Text("Render to Image");
             ImGui.Checkbox("Background?", ref renderBackground);
             ImGui.InputInt("Width", ref imageWidth);
@@ -1156,7 +1517,7 @@ namespace LancerEdit
                     _window.ResultMessages(exported);
                 if (exported != null && !exported.IsError)
                 {
-                    using var os = File.Create(output);
+                    using var os = SDLIOStream.OpenWrite(output);
                     exported.Data.SaveTo(os, fmt);
                 }
             }, filters);

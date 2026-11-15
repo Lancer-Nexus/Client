@@ -11,6 +11,7 @@ using System.Linq;
 using System.Numerics;
 using System.Resources;
 using System.Runtime;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Archetypes;
 using LibreLancer.Data.GameData.Items;
@@ -116,7 +117,11 @@ public class GameItemDb
         VFS = vfs;
         var flini = new FreelancerIni(VFS);
         flData = new FreelancerData(flini, VFS);
-        ThornReadCallback = (file) => VFS.ReadAllBytes("EXE/" + file);
+        ThornReadCallback = (file) =>
+        {
+            var legacyPath = "EXE/" + file;
+            return VFS.ReadAllBytes(VFS.FileExists(legacyPath) ? legacyPath : file);
+        };
     }
 
     public string? DataPath(string? input)
@@ -246,7 +251,11 @@ public class GameItemDb
                 Bolt = bolt,
                 CRC = FLHash.CreateID(effect.Nickname),
                 Nickname = effect.Nickname,
-                Sound = sound
+                Sound = sound,
+                DynamicLightAnimation = flData.LightAnimations.Find(effect.LgtEffect),
+                LightRangeScale = effect.LgtRangeScale,
+                LightTimeScale = effect.LgtTimeScale,
+                LightRadius = effect.LgtRadius
             });
         }
     }
@@ -286,6 +295,7 @@ public class GameItemDb
                 {
                     SourceFile = room.File,
                     Music = room.RoomSound?.Music,
+                    MusicTracks = room.RoomSound?.MusicTracks.ToList() ?? [],
                     MusicOneShot = room.RoomSound?.MusicOneShot ?? false,
                     SceneScripts = [],
                     PlayerShipPlacement = room.PlayerShipPlacement?.Name,
@@ -569,14 +579,17 @@ public class GameItemDb
                 }
                 else if (Goods.TryGetValue(gd.Good, out var good))
                 {
-                    @base.SoldGoods.Add(new BaseSoldGood()
-                    {
-                        Rep = gd.Rep,
-                        Rank = gd.Rank,
-                        Good = good!,
-                        Price = (ulong)((double)good!.Ini.Price * gd.Multiplier),
-                        ForSale = gd.Max > 0
-                    });
+                    @base.SoldGoods.Add(new BaseSoldGood(
+                        gd.Rank,
+                        good!,
+                        gd.Rep,
+                        (ulong)((double)good!.Ini.Price * gd.Multiplier),
+                        gd.Max > 0,
+                        m.SourceFile,
+                        gd.Min,
+                        gd.Max,
+                        gd.Preserve,
+                        gd.Multiplier));
                 }
             }
         }
@@ -809,6 +822,18 @@ public class GameItemDb
             }
         }
     }
+
+    internal static TradelaneEquipment CreateTradelaneEquipment(
+        Tradelane tradelane, Func<string?, ResolvedFx?> resolveEffect) => new()
+    {
+        ShipEnter = resolveEffect(tradelane.TlShipEnter),
+        ShipTravel = resolveEffect(tradelane.TlShipTravel),
+        ShipExit = resolveEffect(tradelane.TlShipExit),
+        ShipDisrupt = resolveEffect(tradelane.TlShipDisrupt),
+        PlayerTravel = resolveEffect(tradelane.TlPlayerTravel),
+        PlayerSplash = resolveEffect(tradelane.TlPlayerSplash),
+        RingActive = resolveEffect(tradelane.TlRingActive)
+    };
 
     public void LoadData(Action? onIniLoaded = null)
     {
@@ -1161,7 +1186,9 @@ public class GameItemDb
                         HpType = gn.HpGunType,
                         Munition = mn,
                         Def = gn,
-                        FlashEffect = Effects.Get(gn.FlashParticleName)
+                        FlashEffect = Effects.Get(gn.FlashParticleName),
+                        FlashLightAnimation = flData.LightAnimations.Find(gn.LightAnim),
+                        FlashRadius = gn.FlashRadius
                     };
                     equip = eqp;
                     equip.ModelFile = ResolveDrawable(gn.MaterialLibrary, gn.DaArchetype);
@@ -1172,7 +1199,9 @@ public class GameItemDb
                     {
                         HpType = gn.HpGunType,
                         Munition = me,
-                        Def = gn
+                        Def = gn,
+                        FlashLightAnimation = flData.LightAnimations.Find(gn.LightAnim),
+                        FlashRadius = gn.FlashRadius
                     };
                     equip = eqp;
                     equip.ModelFile = ResolveDrawable(gn.MaterialLibrary, gn.DaArchetype);
@@ -1279,16 +1308,7 @@ public class GameItemDb
 
             if (val is Tradelane tl)
             {
-                var tlequip = new TradelaneEquipment
-                {
-                    ShipEnter = Effects.Get(tl.TlShipEnter),
-                    ShipExit = Effects.Get(tl.TlShipExit),
-                    ShipDisrupt = Effects.Get(tl.TlShipDisrupt),
-                    PlayerTravel = Effects.Get(tl.TlPlayerTravel),
-                    PlayerSplash = Effects.Get(tl.TlPlayerSplash),
-                    RingActive = Effects.Get(tl.TlRingActive)
-                };
-                equip = tlequip;
+                equip = CreateTradelaneEquipment(tl, name => Effects.Get(name));
             }
 
             if (val is Commodity cm)
@@ -1512,14 +1532,28 @@ public class GameItemDb
                         : LightKind.Directional;
                     lt.Attenuation = src.Attenuation ?? Vector3.UnitY;
 
-                    if (src.AttenCurve != null)
+                    if (src.AttenCurve != null && lt.Kind != LightKind.Directional)
                     {
                         lt.Kind = LightKind.PointAttenCurve;
                         lt.Attenuation = GetQuadratic(src.AttenCurve);
                     }
 
+                    ColorGraph? colorCurve = null;
+                    if (src.ColorCurve != null)
+                    {
+                        colorCurve = flData.Graphs.FindColorGraph(src.ColorCurve);
+                        if (colorCurve == null)
+                            FLLog.Warning("Light", $"{inisys.Nickname}: Light Source {src.Nickname} references missing color graph {src.ColorCurve}");
+                    }
+
                     sys.LightSources.Add(new LightSource()
-                        { Light = lt, AttenuationCurveName = src.AttenCurve, Nickname = src.Nickname });
+                    {
+                        Light = lt,
+                        AttenuationCurveName = src.AttenCurve,
+                        ColorCurve = colorCurve,
+                        ColorCurvePeriod = src.ColorCurvePeriod ?? 0,
+                        Nickname = src.Nickname
+                    });
                 }
             }
 
@@ -1683,6 +1717,13 @@ public class GameItemDb
                 }
             }
 
+            foreach (var obj in sys.Objects)
+            {
+                if (obj.RingZone != null && sys.ZoneDict.TryGetValue(obj.RingZone, out var ringZone) &&
+                    ringZone.Shape == ShapeKind.Ring)
+                    obj.RingBounds = ringZone;
+            }
+
             tasks.Begin(() =>
             {
                 if (inisys.Asteroids != null)
@@ -1802,20 +1843,42 @@ public class GameItemDb
             }
         }
 
-        if (ast.Band != null)
+        AsteroidBand? ConvertBand(Schema.Universe.Band source)
         {
-            field.Band = new AsteroidBand
+            Zone? bandZone = null;
+            if (!string.IsNullOrWhiteSpace(source.Zone) &&
+                !sys.ZoneDict.TryGetValue(source.Zone, out bandZone))
             {
-                RenderParts = ast.Band.RenderParts!.Value,
-                Height = ast.Band.Height!.Value,
-                Shape = ast.Band.Shape!,
-                Fade = new Vector4(ast.Band.Fade![0], ast.Band.Fade[1], ast.Band.Fade[2], ast.Band.Fade[3])
+                FLLog.Error("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
+                return null;
+            }
+
+            var result = new AsteroidBand
+            {
+                Zone = bandZone,
+                RenderParts = source.RenderParts!.Value,
+                Height = source.Height!.Value,
+                Shape = source.Shape!,
+                Fade = new Vector4(source.Fade![0], source.Fade[1], source.Fade[2], source.Fade[3])
             };
 
-            var cs = ast.Band.ColorShift ?? Vector3.One;
-            field.Band.ColorShift = new Color4(cs.X, cs.Y, cs.Z, 1f);
-            field.Band.TextureAspect = ast.Band.TextureAspect ?? 1f;
-            field.Band.OffsetDistance = ast.Band.OffsetDist ?? 0f;
+            var colorShift = source.ColorShift ?? Vector3.One;
+            result.ColorShift = new Color4(colorShift.X, colorShift.Y, colorShift.Z, 1f);
+            result.TextureAspect = source.TextureAspect ?? 1f;
+            result.OffsetDistance = source.OffsetDist ?? 0f;
+            return result;
+        }
+
+        if (ast.Band != null)
+        {
+            field.Band = ConvertBand(ast.Band);
+        }
+
+        foreach (var exclusionBand in ast.ExclusionBands)
+        {
+            var convertedBand = ConvertBand(exclusionBand);
+            if (convertedBand != null)
+                field.ExclusionBands.Add(convertedBand);
         }
 
         field.Cube = [];
@@ -1931,7 +1994,29 @@ public class GameItemDb
             }
         }
 
-        field.BillboardCount = ast.AsteroidBillboards?.Count ?? -1;
+        var configuredBillboardCount = ast.AsteroidBillboards?.Count;
+        field.BillboardCount = configuredBillboardCount ?? -1;
+
+        if (configuredBillboardCount is >= 0)
+        {
+            var maximumBillboardCount = configuredBillboardCount.Value;
+            foreach (var exclusion in field.ExclusionZones)
+            {
+                if (exclusion.BillboardCount is > 0)
+                    maximumBillboardCount = Math.Max(maximumBillboardCount, exclusion.BillboardCount.Value);
+            }
+
+            field.BillboardDensity = maximumBillboardCount > 0
+                ? configuredBillboardCount.Value / (float) maximumBillboardCount
+                : 0;
+            foreach (var exclusion in field.ExclusionZones)
+            {
+                exclusion.BillboardDensity = exclusion.BillboardCount.HasValue
+                    ? exclusion.BillboardCount.Value / (float) maximumBillboardCount
+                    : -1;
+            }
+            field.BillboardCount = maximumBillboardCount;
+        }
 
         if (field.BillboardCount != -1)
         {
@@ -2399,7 +2484,8 @@ public class GameItemDb
             {
                 Nickname = dynast.Nickname,
                 ModelFile = ResolveDrawable(dynast.MaterialLibrary ?? "", dynast.DaArchetype),
-                Explosion = Explosions.Get(dynast.ExplosionArch)
+                Explosion = Explosions.Get(dynast.ExplosionArch),
+                ParticleEffect = Effects.Get(dynast.ParticleEffect)
             };
             dyn.CRC = FLHash.CreateID(dyn.Nickname);
             DynamicAsteroids.Add(dyn);
@@ -2410,6 +2496,8 @@ public class GameItemDb
     {
         FLLog.Info("Game", "Initing " + flData.Stars.Stars.Count + " stars");
         var glows = new Dictionary<string, StarGlow>(StringComparer.OrdinalIgnoreCase);
+        var lensGlows = new Dictionary<string, LensGlow>(StringComparer.OrdinalIgnoreCase);
+        var lensFlares = new Dictionary<string, LensFlare>(StringComparer.OrdinalIgnoreCase);
         var spines = new Dictionary<string, Spines>(StringComparer.OrdinalIgnoreCase);
 
         StarGlow? GetGlow(string? g)
@@ -2421,6 +2509,28 @@ public class GameItemDb
 
             glows.TryGetValue(g, out var glow);
             return glow;
+        }
+
+        LensGlow? GetLensGlow(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return null;
+            }
+
+            lensGlows.TryGetValue(id, out var glow);
+            return glow;
+        }
+
+        LensFlare? GetLensFlare(string? id)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return null;
+            }
+
+            lensFlares.TryGetValue(id, out var flare);
+            return flare;
         }
 
         Spines? GetSpines(string? id)
@@ -2439,6 +2549,16 @@ public class GameItemDb
             glows[glow.Nickname] = glow;
         }
 
+        foreach (var glow in flData.Stars.LensGlows)
+        {
+            lensGlows[glow.Nickname] = glow;
+        }
+
+        foreach (var flare in flData.Stars.LensFlares)
+        {
+            lensFlares[flare.Nickname] = flare;
+        }
+
         foreach (var sp in flData.Stars.Spines)
         {
             spines[sp.Nickname] = sp;
@@ -2452,7 +2572,11 @@ public class GameItemDb
             {
                 Nickname = star.Nickname,
                 CRC = FLHash.CreateID(star.Nickname),
-                Radius = star.Radius
+                Radius = star.Radius,
+                LensFlareZoneFadeInSeconds = star.ZoneOcclusionFadeIn ?? 2f,
+                LensFlareZoneFadeOutSeconds = star.ZoneOcclusionFadeOut ?? 2f,
+                LensFlareVisibilityFadeInSeconds = star.IntensityFadeIn ?? 1f,
+                LensFlareVisibilityFadeOutSeconds = star.IntensityFadeOut ?? 1f
             };
 
             //glow
@@ -2475,6 +2599,33 @@ public class GameItemDb
                 s.CenterColorInner = centerglow.InnerColor;
                 s.CenterColorOuter = centerglow.OuterColor;
                 s.CenterScale = centerglow.Scale;
+            }
+
+            var lensGlow = GetLensGlow(star.LensGlow);
+            if (lensGlow is not null)
+            {
+                s.LensGlowFadeInSeconds = lensGlow.GlowFadeInSeconds;
+                s.LensGlowFadeOutSeconds = lensGlow.GlowFadeOutSeconds;
+                if (lensGlow.RadiusScale > 0)
+                {
+                    s.LensGlowSprite = lensGlow.Shape;
+                    s.LensGlowColorInner = lensGlow.InnerColor;
+                    s.LensGlowColorOuter = lensGlow.OuterColor;
+                    s.LensGlowRadiusScale = lensGlow.RadiusScale;
+                }
+            }
+
+            var lensFlare = GetLensFlare(star.LensFlare);
+            if (lensFlare is not null)
+            {
+                s.LensFlareMinRadius = lensFlare.MinRadius;
+                s.LensFlareMaxRadius = lensFlare.MaxRadius;
+                s.LensFlareShape = lensFlare.Shape;
+                foreach (var bead in lensFlare.Beads)
+                {
+                    s.LensFlareBeads.Add(new SunLensFlareBead(
+                        bead.Position, bead.RadiusScale, bead.Red, bead.Green, bead.Blue, bead.Alpha));
+                }
             }
 
             var sp = GetSpines(star.Spines);
@@ -2613,8 +2764,93 @@ public class GameItemDb
         obj.Voice = o.Voice;
         obj.SpaceCostume = o.SpaceCostume;
         obj.JumpEffect = o.JumpEffect;
+        obj.JumpEffectData = flData.JumpEffects.GetJumpGateEffect(o.JumpEffect);
+        obj.GateTunnelData = flData.GateTunnels.GetGateTunnel(obj.JumpEffectData?.JumpTunnel);
         obj.RingZone = o.RingZone;
         obj.RingFile = o.RingFile;
+        if (!string.IsNullOrWhiteSpace(o.RingFile))
+        {
+            var ringPath = DataPath(o.RingFile);
+            if (ringPath != null)
+            {
+                var ringSections = IniFile.ParseFile(ringPath, VFS).ToArray();
+                foreach (var section in ringSections)
+                {
+                    if (section.Name.Equals("TexturePanels", StringComparison.OrdinalIgnoreCase) &&
+                        section["file"] is { Count: > 0 } panelFile)
+                    {
+                        var panelPath = DataPath(panelFile[0].ToString());
+                        if (panelPath != null)
+                        {
+                            var panels = new TexturePanels(panelPath, VFS);
+                            obj.RingTextureLibraries = panels.Files.Select(DataPath)
+                                .Where(x => x != null).Cast<string>().ToArray();
+                            foreach (var shapePair in panels.Shapes)
+                                obj.RingTextureShapes[shapePair.Key] = shapePair.Value;
+                            var exterior = ringSections
+                                .FirstOrDefault(x => x.Name.Equals("Exterior", StringComparison.OrdinalIgnoreCase));
+                            var shapeName = exterior?["shape"] is { Count: > 0 } shapeEntry
+                                ? shapeEntry[0].ToString()
+                                : null;
+                            if (shapeName != null && panels.Shapes.TryGetValue(shapeName, out var textureShape))
+                                obj.RingTextureShape = textureShape;
+                            var detailName = exterior?["detail_shape"] is { Count: > 0 } detailEntry
+                                ? detailEntry[0].ToString()
+                                : null;
+                            if (detailName != null && panels.Shapes.TryGetValue(detailName, out var detailShape))
+                                obj.RingDetailTextureShape = detailShape;
+                            if (exterior?["detail_tile"] is { Count: >= 2 } detailTile)
+                                obj.RingDetailTile = new Vector2(Math.Clamp(detailTile[0].ToInt32(), 1, 128),
+                                    Math.Clamp(detailTile[1].ToInt32(), 1, 128));
+                        }
+                    }
+                    if (section.Name.Equals("Exterior", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (section["color"] is { Count: >= 3 } color)
+                            obj.RingColor = new Color4(color[0].ToInt32() / 255f,
+                                color[1].ToInt32() / 255f, color[2].ToInt32() / 255f, 1);
+                        if (section["opacity"] is { Count: > 0 } opacity)
+                            obj.RingOpacity = Math.Clamp(opacity[0].ToSingle(), 0, 1);
+                        if (section["inner_edge"] is { Count: > 0 } innerEdge)
+                            obj.RingInnerEdge = Math.Clamp(innerEdge[0].ToSingle(), 0, 1);
+                        if (section["outer_edge"] is { Count: > 0 } outerEdge)
+                            obj.RingOuterEdge = Math.Clamp(outerEdge[0].ToSingle(), 0, 1);
+                        if (section["num_segments"] is { Count: > 0 } segments)
+                            obj.RingSegments = Math.Clamp(segments[0].ToInt32(), 16, 256);
+                        if (section["fade_range"] is { Count: >= 2 } fadeRange)
+                            obj.RingFadeRange = new Vector2(fadeRange[0].ToSingle(), fadeRange[1].ToSingle());
+                        if (section["transition_dist"] is { Count: > 0 } transitionDistance)
+                            obj.RingTransitionDistance = Math.Max(0, transitionDistance[0].ToSingle());
+                    }
+                    else if (section.Name.Equals("Clouds", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (section["max_distance"] is { Count: > 0 } maxDistance)
+                            obj.RingPuffMaxDistance = Math.Max(0, maxDistance[0].ToInt32());
+                        if (section["puff_count"] is { Count: > 0 } puffCount)
+                            obj.RingPuffCount = Math.Clamp(puffCount[0].ToInt32(), 0, 2048);
+                        if (section["puff_radius"] is { Count: > 0 } puffRadius)
+                            obj.RingPuffRadius = Math.Max(0, puffRadius[0].ToInt32());
+                        if (section["puff_colora"] is { Count: >= 3 } puffColorA)
+                            obj.RingPuffColorA = new Color3f(puffColorA[0].ToInt32() / 255f,
+                                puffColorA[1].ToInt32() / 255f, puffColorA[2].ToInt32() / 255f);
+                        if (section["puff_colorb"] is { Count: >= 3 } puffColorB)
+                            obj.RingPuffColorB = new Color3f(puffColorB[0].ToInt32() / 255f,
+                                puffColorB[1].ToInt32() / 255f, puffColorB[2].ToInt32() / 255f);
+                        if (section["puff_max_alpha"] is { Count: > 0 } puffAlpha)
+                            obj.RingPuffMaxAlpha = Math.Clamp(puffAlpha[0].ToSingle(), 0, 1);
+                        if (section["puff_drift"] is { Count: > 0 } puffDrift)
+                            obj.RingPuffDrift = Math.Max(0, puffDrift[0].ToSingle());
+                        if (section["puff_weights"] is { Count: > 0 } puffWeights)
+                            obj.RingPuffWeights = puffWeights.Select(x => Math.Max(0, x.ToInt32())).ToArray();
+                        if (section["near_fade_distance"] is { Count: >= 2 } nearFade)
+                            obj.RingPuffNearFade = new Vector2(nearFade[0].ToSingle(), nearFade[1].ToSingle());
+                        foreach (var entry in section.Where(x => x.Name.Equals("puff_shape", StringComparison.OrdinalIgnoreCase)))
+                            if (entry.Count > 0)
+                                obj.RingPuffShapes.Add(entry[0].ToString());
+                    }
+                }
+            }
+        }
         obj.Comment = o.Comment is not null ? CommentEscaping.Unescape(o.Comment) : null;
 
         if (o.DockWith != null)

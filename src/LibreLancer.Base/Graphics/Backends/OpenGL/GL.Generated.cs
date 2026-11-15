@@ -10,10 +10,13 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         private static delegate* unmanaged<int,void> _glEnable;
         private static delegate* unmanaged<int,void> _glDisable;
         private static delegate* unmanaged<int,int*,void> _glGetIntegerv;
+        private static delegate* unmanaged<int,int> _glIsEnabled;
         private static delegate* unmanaged<int,int,byte*> _glGetStringi;
         private static delegate* unmanaged<int,byte*> _glGetString;
         private static delegate* unmanaged<float,float,float,float,void> _glClearColor;
         private static delegate* unmanaged<int,void> _glClear;
+        private static delegate* unmanaged<double,void> _glClearDepth;
+        private static delegate* unmanaged<float,void> _glClearDepthf;
         private static delegate* unmanaged<int,int,int,int,void> _glViewport;
         private static delegate* unmanaged<int,int,int,int,void> _glScissor;
         private static delegate* unmanaged<int,int,void> _glBlendFunc;
@@ -50,6 +53,8 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         private static delegate* unmanaged<uint,int,int*,IntPtr,void> _glGetShaderInfoLog;
         private static delegate* unmanaged<uint,int,int*,IntPtr,void> _glGetProgramInfoLog;
         private static delegate* unmanaged<uint> _glCreateProgram;
+        private static delegate* unmanaged<uint,void> _glDeleteProgram;
+        private static delegate* unmanaged<uint,byte> _glIsProgram;
         private static delegate* unmanaged<uint,uint,void> _glAttachShader;
         private static delegate* unmanaged<uint,uint,void> _glDetachShader;
         private static delegate* unmanaged<uint,void> _glDeleteShader;
@@ -115,20 +120,30 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         private static delegate* unmanaged<int> _glGetError;
         private static delegate* unmanaged<IntPtr,IntPtr,void> _glDebugMessageCallback;
         private static delegate* unmanaged<int,int,int,int,IntPtr,int,void> _glDebugMessageControl;
+        private static delegate* unmanaged<int,uint*,void> _glGenQueries;
+        private static delegate* unmanaged<int,uint*,void> _glDeleteQueries;
+        private static delegate* unmanaged<int,uint,void> _glBeginQuery;
+        private static delegate* unmanaged<int,void> _glEndQuery;
+        private static delegate* unmanaged<uint,int,int*,void> _glGetQueryObjectiv;
+        private static delegate* unmanaged<uint,int,ulong*,void> _glGetQueryObjectui64v;
         private static delegate* unmanaged<uint,uint,IntPtr> _glFenceSync;
         private static delegate* unmanaged<IntPtr,void> _glDeleteSync;
         private static delegate* unmanaged<IntPtr,uint,ulong,uint> _glClientWaitSync;
         private static delegate* unmanaged<void> _glFlush;
+        private static delegate* unmanaged<void> _glFinish;
         
         public static void Load(Func<string,IntPtr> getProcAddress, bool isGles)
         {
             _glEnable = (delegate* unmanaged<int,void>)getProcAddress("glEnable");
             _glDisable = (delegate* unmanaged<int,void>)getProcAddress("glDisable");
             _glGetIntegerv = (delegate* unmanaged<int,int*,void>)getProcAddress("glGetIntegerv");
+            _glIsEnabled = (delegate* unmanaged<int,int>)getProcAddress("glIsEnabled");
             _glGetStringi = (delegate* unmanaged<int,int,byte*>)getProcAddress("glGetStringi");
             _glGetString = (delegate* unmanaged<int,byte*>)getProcAddress("glGetString");
             _glClearColor = (delegate* unmanaged<float,float,float,float,void>)getProcAddress("glClearColor");
             _glClear = (delegate* unmanaged<int,void>)getProcAddress("glClear");
+            _glClearDepth = (delegate* unmanaged<double,void>)getProcAddress("glClearDepth");
+            _glClearDepthf = (delegate* unmanaged<float,void>)getProcAddress("glClearDepthf");
             _glViewport = (delegate* unmanaged<int,int,int,int,void>)getProcAddress("glViewport");
             _glScissor = (delegate* unmanaged<int,int,int,int,void>)getProcAddress("glScissor");
             _glBlendFunc = (delegate* unmanaged<int,int,void>)getProcAddress("glBlendFunc");
@@ -165,6 +180,8 @@ namespace LibreLancer.Graphics.Backends.OpenGL
             _glGetShaderInfoLog = (delegate* unmanaged<uint,int,int*,IntPtr,void>)getProcAddress("glGetShaderInfoLog");
             _glGetProgramInfoLog = (delegate* unmanaged<uint,int,int*,IntPtr,void>)getProcAddress("glGetProgramInfoLog");
             _glCreateProgram = (delegate* unmanaged<uint>)getProcAddress("glCreateProgram");
+            _glDeleteProgram = (delegate* unmanaged<uint,void>)getProcAddress("glDeleteProgram");
+            _glIsProgram = (delegate* unmanaged<uint,byte>)getProcAddress("glIsProgram");
             _glAttachShader = (delegate* unmanaged<uint,uint,void>)getProcAddress("glAttachShader");
             _glDetachShader = (delegate* unmanaged<uint,uint,void>)getProcAddress("glDetachShader");
             _glDeleteShader = (delegate* unmanaged<uint,void>)getProcAddress("glDeleteShader");
@@ -230,10 +247,17 @@ namespace LibreLancer.Graphics.Backends.OpenGL
             _glGetError = (delegate* unmanaged<int>)getProcAddress("glGetError");
             _glDebugMessageCallback = (delegate* unmanaged<IntPtr,IntPtr,void>)getProcAddress("glDebugMessageCallback");
             _glDebugMessageControl = (delegate* unmanaged<int,int,int,int,IntPtr,int,void>)getProcAddress("glDebugMessageControl");
+            _glGenQueries = (delegate* unmanaged<int,uint*,void>)getProcAddress("glGenQueries");
+            _glDeleteQueries = (delegate* unmanaged<int,uint*,void>)getProcAddress("glDeleteQueries");
+            _glBeginQuery = (delegate* unmanaged<int,uint,void>)getProcAddress("glBeginQuery");
+            _glEndQuery = (delegate* unmanaged<int,void>)getProcAddress("glEndQuery");
+            _glGetQueryObjectiv = (delegate* unmanaged<uint,int,int*,void>)getProcAddress("glGetQueryObjectiv");
+            _glGetQueryObjectui64v = (delegate* unmanaged<uint,int,ulong*,void>)getProcAddress("glGetQueryObjectui64v");
             _glFenceSync = (delegate* unmanaged<uint,uint,IntPtr>)getProcAddress("glFenceSync");
             _glDeleteSync = (delegate* unmanaged<IntPtr,void>)getProcAddress("glDeleteSync");
             _glClientWaitSync = (delegate* unmanaged<IntPtr,uint,ulong,uint>)getProcAddress("glClientWaitSync");
             _glFlush = (delegate* unmanaged<void>)getProcAddress("glFlush");
+            _glFinish = (delegate* unmanaged<void>)getProcAddress("glFinish");
         }
         public static void Enable(int flags)
         {
@@ -252,6 +276,13 @@ namespace LibreLancer.Graphics.Backends.OpenGL
                 _glGetIntegerv(val, _param_ptr);
             }
             ErrorCheck();
+        }
+        public static bool IsEnabled(int cap)
+        {
+            bool retval;
+            retval = (_glIsEnabled(cap) != 0);
+            ErrorCheck();
+            return retval;
         }
         public static string GetStringi(int name, int index)
         {
@@ -277,6 +308,16 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         public static void Clear(int flags)
         {
             _glClear(flags);
+            ErrorCheck();
+        }
+        public static void ClearDepth(double depth)
+        {
+            _glClearDepth(depth);
+            ErrorCheck();
+        }
+        public static void ClearDepthf(float depth)
+        {
+            _glClearDepthf(depth);
             ErrorCheck();
         }
         public static void Viewport(int x, int y, int width, int height)
@@ -454,6 +495,18 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         {
             uint retval;
             retval = _glCreateProgram();
+            ErrorCheck();
+            return retval;
+        }
+        public static void DeleteProgram(uint program)
+        {
+            _glDeleteProgram(program);
+            ErrorCheck();
+        }
+        public static byte IsProgram(uint program)
+        {
+            byte retval;
+            retval = _glIsProgram(program);
             ErrorCheck();
             return retval;
         }
@@ -837,6 +890,48 @@ namespace LibreLancer.Graphics.Backends.OpenGL
             _glDebugMessageControl(source, type, severity, count, ids, (enabled ? 1 : 0));
             ErrorCheck();
         }
+        public static void GenQueries(int n, uint[] ids)
+        {
+            fixed (uint* _ids_ptr = ids)
+            {
+                _glGenQueries(n, _ids_ptr);
+            }
+            ErrorCheck();
+        }
+        public static void DeleteQueries(int n, uint[] ids)
+        {
+            fixed (uint* _ids_ptr = ids)
+            {
+                _glDeleteQueries(n, _ids_ptr);
+            }
+            ErrorCheck();
+        }
+        public static void BeginQuery(int target, uint id)
+        {
+            _glBeginQuery(target, id);
+            ErrorCheck();
+        }
+        public static void EndQuery(int target)
+        {
+            _glEndQuery(target);
+            ErrorCheck();
+        }
+        public static void GetQueryObjectiv(uint id, int pname, out int param)
+        {
+            fixed (int* _param_ptr = &param)
+            {
+                _glGetQueryObjectiv(id, pname, _param_ptr);
+            }
+            ErrorCheck();
+        }
+        public static void GetQueryObjectui64v(uint id, int pname, out ulong param)
+        {
+            fixed (ulong* _param_ptr = &param)
+            {
+                _glGetQueryObjectui64v(id, pname, _param_ptr);
+            }
+            ErrorCheck();
+        }
         public static IntPtr FenceSync(uint condition, uint flags)
         {
             IntPtr retval;
@@ -859,6 +954,11 @@ namespace LibreLancer.Graphics.Backends.OpenGL
         public static void Flush()
         {
             _glFlush();
+            ErrorCheck();
+        }
+        public static void Finish()
+        {
+            _glFinish();
             ErrorCheck();
         }
     }

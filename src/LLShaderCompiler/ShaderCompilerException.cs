@@ -14,6 +14,7 @@ public enum ShaderError : int
     MissingDescriptorSet = 7,
     VaryingMissing = 8,
     VaryingMismatch = 9,
+    SdlGpuBindingError = 10,
     GLBufferNotReadOnly = 1001,
     GLBufferInvalidType = 1002,
     GLComputeUnsupported = 1003,

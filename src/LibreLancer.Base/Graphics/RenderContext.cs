@@ -14,13 +14,102 @@ namespace LibreLancer.Graphics;
 
 public enum DepthFunction
 {
-    Less = 0x201,
-    LessEqual = 0x203
+    Less,
+    LessEqual
 }
 
 //OpenGL Render States
-public class RenderContext
+public class RenderContext : IDisposable
 {
+    private readonly int shaderThread = Environment.CurrentManagedThreadId;
+    private readonly HashSet<Shader> ownedShaders = new();
+    private bool shaderScopeClosed;
+    private readonly GpuFrameRetirement gpuRetirement;
+    private readonly RenderResourceScope ownedResources = new();
+    private bool disposed;
+    private const int RenderColorSpaceUniformBlock = 6;
+    private const ulong RenderColorSpaceTagBase = 0x100;
+    public int PendingGpuReleaseCount => gpuRetirement.PendingCount;
+    public void RetireAfterFrame(Action release) => gpuRetirement.Defer(release);
+    /// <summary>Waits for submitted GPU work before synchronously replacing render resources.</summary>
+    public void CompletePendingGpuWork() => gpuRetirement.CompletePending();
+    public int OwnedShaderCount => ownedShaders.Count;
+
+    internal void CheckShaderThread()
+    {
+        if (Environment.CurrentManagedThreadId != shaderThread)
+            throw new InvalidOperationException("Shader lifetime operations require the render thread");
+    }
+    internal void CheckShaderCreation()
+    {
+        CheckShaderThread();
+        ObjectDisposedException.ThrowIf(shaderScopeClosed, this);
+    }
+    internal void RegisterShader(Shader shader) => ownedShaders.Add(shader);
+    internal void UnregisterShader(Shader shader)
+    {
+        if (ReferenceEquals(requestedShader, shader)) Shader = null;
+        ownedShaders.Remove(shader);
+    }
+    /// <summary>Call on the render thread before destroying the native context.</summary>
+    public void DisposeShaders()
+    {
+        CheckShaderThread();
+        if (shaderScopeClosed) return;
+        List<Exception>? errors = null;
+        try
+        {
+            gpuRetirement.Close();
+        }
+        catch (Exception ex)
+        {
+            (errors ??= new()).Add(ex);
+        }
+
+        if (gpuRetirement.IsClosed)
+        {
+            shaderScopeClosed = true;
+            foreach (var shader in new List<Shader>(ownedShaders))
+            {
+                try { shader.Dispose(); }
+                catch (Exception ex) { (errors ??= new()).Add(ex); }
+            }
+        }
+
+        if (errors != null)
+            throw new AggregateException("RenderContext shader shutdown failed", errors);
+    }
+
+    public void Dispose()
+    {
+        CheckShaderThread();
+        if (disposed)
+            return;
+
+        List<Exception>? errors = null;
+        try { DisposeShaders(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+
+        // Do not release resources still referenced by in-flight GPU work.
+        if (!gpuRetirement.IsClosed)
+        {
+            if (errors != null)
+                throw new AggregateException("RenderContext GPU work did not retire; owned resources remain pending", errors);
+            throw new InvalidOperationException("RenderContext GPU work did not retire; owned resources remain pending");
+        }
+
+        disposed = true;
+        try { ownedResources.Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+        try { impl.Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+        if (ReferenceEquals(Instance, this))
+            Instance = null!;
+
+        if (errors != null)
+            throw new AggregateException("RenderContext resource shutdown failed", errors);
+    }
+
     public long FrameNumber => frameNumber;
     private long frameNumber = 0;
     private Shader tintShader;
@@ -29,6 +118,10 @@ public class RenderContext
     internal ShaderBundle SMAAEdgeDetection;
     internal ShaderBundle SMAABlendingWeightCalculation;
     internal ShaderBundle SMAANeighborhoodBlending;
+    internal Shader TonemapShader;
+    internal Shader BloomExtractShader;
+    internal Shader BloomBlurShader;
+    internal Shader SsaoShader;
     internal VertexBuffer FullScreenTriangle;
 
     internal static RenderContext Instance = null!;
@@ -40,6 +133,9 @@ public class RenderContext
     }
 
     public bool SupportsWireframe => impl.SupportsWireframe;
+    public bool SupportsGpuTimerQueries => impl.SupportsGpuTimerQueries;
+    public IGpuTimerQuery? CreateGpuTimerQuery() => impl.CreateGpuTimerQuery();
+    public bool GpuTimingEnabled { get; set; }
 
     private Point _drawableSize;
     public Point DrawableSize => _drawableSize;
@@ -150,7 +246,25 @@ public class RenderContext
         {
             requestedRenderTarget = value;
             requested.RenderTarget = requestedRenderTarget?.Target;
+            UpdateRenderColorSpace(requestedShader);
         }
+    }
+
+    public bool HdrOutputActive => requestedRenderTarget is AntialiasTarget { HdrOutputEnabled: true };
+
+    private void UpdateRenderColorSpace(Shader? shader)
+    {
+        if (shader == null || !shader.HasUniformBlock(RenderColorSpaceUniformBlock))
+            return;
+
+        var hdrOutput = HdrOutputActive;
+        var tag = RenderColorSpaceTagBase | (hdrOutput ? 1UL : 0UL);
+        if (shader.UniformBlockTag(RenderColorSpaceUniformBlock) == tag)
+            return;
+
+        var parameters = new Vector4(hdrOutput ? 1f : 0f, 0f, 0f, 0f);
+        shader.SetUniformBlock(RenderColorSpaceUniformBlock, ref parameters);
+        shader.UniformBlockTag(RenderColorSpaceUniformBlock) = tag;
     }
 
     private Shader? requestedShader;
@@ -159,8 +273,10 @@ public class RenderContext
         get => requestedShader;
         set
         {
+            value?.ThrowIfDisposed();
             requestedShader = value;
             requested.Shader = value?.Backing;
+            UpdateRenderColorSpace(value);
         }
     }
 
@@ -183,8 +299,28 @@ public class RenderContext
     }
 
 
+    public bool RenderDocMaterialMarkersEnabled => impl.RenderDocMaterialMarkersEnabled;
+    public void PushRenderDocMaterialMarker(string label) => impl.PushRenderDocMaterialMarker(label);
+    public void PopRenderDocMaterialMarker() => impl.PopRenderDocMaterialMarker();
+
     public void SetIdentityCamera() => Backend.SetIdentityCamera();
     public void SetCamera(ICamera camera) => Backend.SetCamera(camera);
+
+    public void ReadBackbuffer(Span<Bgra8> pixels, int width, int height)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (Environment.CurrentManagedThreadId != shaderThread)
+            throw new InvalidOperationException("Backbuffer readback requires the render thread");
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "Backbuffer dimensions must be positive");
+        var required = checked(width * height);
+        if (pixels.Length < required)
+            throw new ArgumentException($"Backbuffer requires {required} pixels, but the buffer has {pixels.Length}", nameof(pixels));
+        impl.ReadBackbuffer(pixels[..required], width, height);
+    }
+
+    /// <summary>Whether backbuffer rows are returned bottom-up by the active graphics backend.</summary>
+    public bool ReadbackIsBottomUp => impl.ReadbackIsBottomUp;
 
     public Renderer2D Renderer2D { get; }
 
@@ -200,10 +336,12 @@ public class RenderContext
     internal RenderContext (IRenderContext impl)
     {
         this.impl = impl;
+        gpuRetirement = new GpuFrameRetirement(impl.AfterGpuWork, impl.CompleteGpuWork);
+        try {
         Instance = this;
         PreferredFilterLevel = TextureFiltering.Trilinear;
         impl.Init(ref requested);
-        Renderer2D = new Renderer2D(this);
+        Renderer2D = ownedResources.Own(new Renderer2D(this));
         Textures = new(this);
         Samplers = new(this);
         SetIdentityCamera();
@@ -211,22 +349,38 @@ public class RenderContext
         SMAAEdgeDetection = ShaderBundle.FromResource<RenderContext>(this, "SMAAEdgeDetection.bin");
         SMAABlendingWeightCalculation = ShaderBundle.FromResource<RenderContext>(this, "SMAABlendingWeightCalculation.bin");
         SMAANeighborhoodBlending = ShaderBundle.FromResource<RenderContext>(this, "SMAANeighborhoodBlending.bin");
+        TonemapShader = ShaderBundle.FromResource<RenderContext>(this, "Tonemap.bin").Get(0);
+        BloomExtractShader = ShaderBundle.FromResource<RenderContext>(this, "BloomExtract.bin").Get(0);
+        BloomBlurShader = ShaderBundle.FromResource<RenderContext>(this, "BloomBlur.bin").Get(0);
+        SsaoShader = ShaderBundle.FromResource<RenderContext>(this, "ScreenSpaceAmbientOcclusion.bin").Get(0);
         using (var stream = typeof(RenderContext).Assembly.GetManifestResourceStream("LibreLancer.Shaders.AreaTexDX10.dds")!)
         {
-            SMAAAreaTex = (Texture2D)ImageLib.DDS.FromStream(this, stream);
+            SMAAAreaTex = ownedResources.Own((Texture2D)ImageLib.DDS.FromStream(this, stream));
         }
         using (var stream = typeof(RenderContext).Assembly.GetManifestResourceStream("LibreLancer.Shaders.SearchTex.dds")!)
         {
-            SMAASearchTex = (Texture2D)ImageLib.DDS.FromStream(this, stream);
+            SMAASearchTex = ownedResources.Own((Texture2D)ImageLib.DDS.FromStream(this, stream));
         }
 
-        FullScreenTriangle = new VertexBuffer(this, typeof(VertexPositionTexture), 3);
+        FullScreenTriangle = ownedResources.Own(new VertexBuffer(this, typeof(VertexPositionTexture), 3));
         FullScreenTriangle.SetData(new VertexPositionTexture[]
         {
             new(new(-1f, -1f, 0f), new(0f, 0f)),
             new(new(-1f, 3f, 0f), new(0f, 2f)),
             new(new(3f, -1f, 0f), new(2f, 0f))
         });
+        } catch (Exception initializationError) {
+            try { Dispose(); }
+            catch (Exception cleanupError) {
+                if (ReferenceEquals(Instance, this))
+                    Instance = null!;
+                throw new AggregateException("RenderContext initialization and cleanup failed",
+                    initializationError, cleanupError);
+            }
+            if (ReferenceEquals(Instance, this))
+                Instance = null!;
+            throw;
+        }
     }
 
     public Rectangle CurrentViewport => requested.Viewport;
@@ -327,21 +481,60 @@ public class RenderContext
 
     public void ClearAll()
     {
-        Apply();
-        impl.ClearAll();
-        frameNumber++;
+        var originalClearColor = requested.ClearColor;
+        try
+        {
+            if (HdrOutputActive)
+                requested.ClearColor = ToLinearClearColor(originalClearColor);
+            Apply();
+            impl.ClearAll();
+            frameNumber++;
+        }
+        finally
+        {
+            requested.ClearColor = originalClearColor;
+        }
     }
 
     public void ClearColorOnly()
     {
-        Apply();
-        impl.ClearColorOnly();
+        var originalClearColor = requested.ClearColor;
+        try
+        {
+            if (HdrOutputActive)
+                requested.ClearColor = ToLinearClearColor(originalClearColor);
+            Apply();
+            impl.ClearColorOnly();
+        }
+        finally
+        {
+            requested.ClearColor = originalClearColor;
+        }
+    }
+
+    private static Color4 ToLinearClearColor(Color4 color) => new(
+        SRgbToLinear(color.R), SRgbToLinear(color.G), SRgbToLinear(color.B), color.A);
+
+    private static float SRgbToLinear(float value)
+    {
+        value = MathF.Max(value, 0f);
+        return value <= 0.04045f
+            ? value / 12.92f
+            : MathF.Pow((value + 0.055f) / 1.055f, 2.4f);
     }
 
     public void ClearDepth()
     {
+        ClearDepth(1f);
+    }
+
+    /// <summary>Clears the active depth attachment to a normalized depth value.</summary>
+    public void ClearDepth(float depth)
+    {
+        if (!float.IsFinite(depth) || depth < 0f || depth > 1f)
+            throw new ArgumentOutOfRangeException(nameof(depth), "Depth clear value must be finite and between zero and one.");
         Apply();
-        impl.ClearDepth();
+        impl.ClearDepth(depth);
     }
 
     private GraphicsState requested;
@@ -365,6 +558,7 @@ public class RenderContext
             viewports = new Stack<Rectangle>([viewports.Peek()]);
 #endif
         }
+        gpuRetirement.EndFrame();
     }
 
     internal void ApplyScissor() => impl.ApplyScissor(ref requested);

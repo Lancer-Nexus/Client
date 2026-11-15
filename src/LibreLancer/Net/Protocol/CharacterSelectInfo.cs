@@ -29,8 +29,8 @@ namespace LibreLancer.Net.Protocol
             return column.ToLowerInvariant() switch
             {
                 "name" => Characters[row].Name,
-                "rank" => Characters[row].Rank.ToString(),
-                "funds" => Characters[row].Funds.ToString(),
+                "rank" => Characters[row].Rank < 0 ? "" : Characters[row].Rank.ToString(),
+                "funds" => Characters[row].Funds < 0 ? "" : Characters[row].Funds.ToString(),
                 "ship" => Characters[row].Ship,
                 "location" => Characters[row].Location,
                 _ => null

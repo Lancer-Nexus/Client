@@ -47,7 +47,7 @@ public class DesignerTab : SaveableTab
 
     public override void Save()
     {
-        File.WriteAllText(savePath, xmlEditor.GetText());
+        SDLIOStream.WriteAllText(savePath, xmlEditor.GetText());
     }
 
     private float h1 = 200, h2 = 200;

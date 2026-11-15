@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using LibreLancer;
 
 namespace LibreLancer.Data.Ini;
 
@@ -17,7 +18,7 @@ public static class IniWriter
 
     public static void WriteIniFile(string outFile, IEnumerable<Section> sections)
     {
-        using var stream = File.Create(outFile);
+        using var stream = SDLIOStream.OpenWrite(outFile);
         WriteIni(stream, sections);
     }
 

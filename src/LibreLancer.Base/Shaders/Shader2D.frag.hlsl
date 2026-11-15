@@ -1,5 +1,5 @@
-Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
-SamplerState Sampler : register(s0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState Sampler : register(s0, TEXTURE_SPACE);
 
 struct Input
 {

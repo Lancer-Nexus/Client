@@ -5,9 +5,11 @@
 using System;
 using System.Numerics;
 using LibreLancer.Data;
+using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Graphics;
 using LibreLancer.Resources;
+using LibreLancer.World;
 
 namespace LibreLancer.Render
 {
@@ -19,6 +21,8 @@ namespace LibreLancer.Render
 
         private SystemRenderer? sys;
         private LightEquipment equip;
+        private readonly DynamicLight emittedLight = new();
+        internal GameObject? OcclusionOwner { get; set; }
         public bool LightOn = true;
         private static Random rnd = new();
 
@@ -73,8 +77,9 @@ namespace LibreLancer.Render
                 new Vector2(shineshape.Dimensions.X + shineshape.Dimensions.Width,
                     shineshape.Dimensions.Y + shineshape.Dimensions.Height),
                 0,
-                SortLayers.OBJECT,
-                BlendMode.Additive
+                SortLayers.CORONA,
+                BlendMode.Additive,
+                depthTest: true
             );
         }
 
@@ -108,47 +113,47 @@ namespace LibreLancer.Render
             if (bulbtex == null || shinetex == null)
                 return;
 
-            if (equip.FlareCone != null)
-            {
-                float cosAngle = Vector3.Dot(
-                    Vector3.Normalize(forward),
-                    Vector3.Normalize(sys!.Camera.Position - pos)
-                );
+            var fade = GetViewConeFade(forward, sys!.Camera.Position - pos, equip.FlareCone);
+            if (fade <= 0)
+                return;
 
-                // flare cone is defined as outer, inner
-                float cosStart = MathF.Cos(equip.FlareCone.Value.Y * MathF.PI / 180f);
-                float cosEnd   = MathF.Cos(equip.FlareCone.Value.X   * MathF.PI / 180f);
-
-                float fade = MathHelper.Clamp(
-                    (cosAngle - cosEnd) / (cosStart - cosEnd),
-                    0f,
-                    1f
-                );
-                if(fade > 0)
-                    DrawShine(fade);
-            }
-            else
-            {
-                DrawShine(1);
-            }
-
-
+            DrawShine(fade);
 
             sys.Billboards.Draw(
                 bulbtex,
                 pos,
                 new Vector2(equip.BulbSize) * 2,
-                new Color4(colorBulb, 1),
+                new Color4(colorBulb, fade),
                 new Vector2(bulbshape.Dimensions.X, bulbshape.Dimensions.Y),
                 new Vector2(bulbshape.Dimensions.X + bulbshape.Dimensions.Width, bulbshape.Dimensions.Y),
                 new Vector2(bulbshape.Dimensions.X, bulbshape.Dimensions.Y + bulbshape.Dimensions.Height),
                 new Vector2(bulbshape.Dimensions.X + bulbshape.Dimensions.Width,
                     bulbshape.Dimensions.Y + bulbshape.Dimensions.Height),
                 0,
-                SortLayers.OBJECT,
-                BlendMode.Additive
+                SortLayers.CORONA,
+                BlendMode.Additive,
+                depthTest: true
             );
 
+        }
+
+        internal static float GetViewConeFade(Vector3 lightForward, Vector3 cameraDirection,
+            Vector2? flareCone)
+        {
+            if (flareCone == null)
+                return 1f;
+
+            if (lightForward.LengthSquared() < 1e-8f || cameraDirection.LengthSquared() < 1e-8f)
+                return 1f;
+
+            var cosAngle = Vector3.Dot(Vector3.Normalize(lightForward), Vector3.Normalize(cameraDirection));
+            // Freelancer stores the flare cone as outer, inner angles.
+            var cosStart = MathF.Cos(flareCone.Value.Y * MathF.PI / 180f);
+            var cosEnd = MathF.Cos(flareCone.Value.X * MathF.PI / 180f);
+            if (MathF.Abs(cosStart - cosEnd) < 1e-6f)
+                return cosAngle >= cosStart ? 1f : 0f;
+
+            return MathHelper.Clamp((cosAngle - cosEnd) / (cosStart - cosEnd), 0f, 1f);
         }
 
         private double timer = 0;
@@ -192,21 +197,64 @@ namespace LibreLancer.Render
             }
         }
 
+        internal static bool ShouldEmitRangeLight(bool forceCull, bool lightOn, bool showLight,
+            float emitRange, bool rangeIntersectsView, bool emitterOccluded = false) =>
+            !forceCull && lightOn && showLight && float.IsFinite(emitRange) && emitRange > 0 &&
+            rangeIntersectsView && !emitterOccluded;
+
         public override bool PrepareRender(ICamera camera, NebulaRenderer? nr, SystemRenderer sys, bool forceCull)
         {
+            this.sys = sys;
+            var showLight = !equip.Animated || !lt_on;
+            var emitRange = equip.EmitRange;
+            var rangeIntersectsView = float.IsFinite(emitRange) && emitRange > 0 &&
+                                      camera.FrustumCheck(new BoundingSphere(pos, emitRange));
+            var emitRangeCandidate = ShouldEmitRangeLight(forceCull, LightOn, showLight, emitRange,
+                rangeIntersectsView);
+
             var visible = (
                 !forceCull &&
                 LightOn &&
                 Vector3.DistanceSquared(camera.Position, pos) < CULL &&
-                camera.FrustumCheck(new BoundingSphere(pos, equip.BulbSize * 3))
+                camera.FrustumCheck(new BoundingSphere(pos, equip.BulbSize * 3)) &&
+                GetViewConeFade(forward, camera.Position - pos, equip.FlareCone) > 0
             );
-            this.sys = sys;
-            var showLight = !equip.Animated || !lt_on;
 
-            if (equip.EmitRange > 0 && showLight && camera.FrustumCheck(new BoundingSphere(pos, equip.EmitRange)))
+            var checkOcclusion = visible || emitRangeCandidate;
+            var emitterOccluded = false;
+            if (checkOcclusion && sys.World.Physics is { } physics)
             {
-                // sys.PointLightDX(pos, equip.EmitRange, new Color4(equip.GlowColor, 1), equip.EmitAttenuation);
+                var toLight = pos - camera.Position;
+                var distance = toLight.Length();
+                if (distance > 0.01f && physics.PointRaycast(
+                        OcclusionOwner?.PhysicsComponent?.Body,
+                        camera.Position,
+                        toLight / distance,
+                        Math.Max(0, distance - Math.Max(0.1f, equip.BulbSize)),
+                        allowDynAsteroids: true,
+                        out _, out _, out _))
+                {
+                    emitterOccluded = true;
+                }
             }
+
+            if (ShouldEmitRangeLight(forceCull, LightOn, showLight, emitRange, rangeIntersectsView,
+                    emitterOccluded))
+            {
+                emittedLight.LightGroup = OcclusionOwner?.RenderComponent?.LightGroup ?? 0;
+                emittedLight.Active = true;
+                emittedLight.Light = new RenderLight
+                {
+                    Kind = LightKind.Point,
+                    Position = pos,
+                    Attenuation = equip.EmitAttenuation,
+                    Color = colorGlow,
+                    Range = emitRange
+                };
+                sys.SystemLighting.AddFrameLight(emittedLight, true);
+            }
+
+            visible &= !emitterOccluded;
 
             if (visible)
             {

@@ -158,8 +158,8 @@ public unsafe class AudioDecoder : Stream
         var origin = SeekOrigin.Begin;
         if (seek == LdSeek.END) origin = SeekOrigin.End;
         if (seek == LdSeek.CUR) origin = SeekOrigin.Current;
-        var end = (int)baseStream.Seek(offset, origin);
-        return end;
+        baseStream.Seek(offset, origin);
+        return 0;
     }
 
     private int StreamTell(ld_stream* stream)

@@ -37,7 +37,8 @@ internal class GLShader : IShader
         public bool ForceUpdate;
     }
 
-    private NativeBuffer uniformMemoryBuffer;
+    private NativeBuffer? uniformMemoryBuffer;
+    private bool disposed;
 
     private int blocksSet = 0;
     private int blocksInteger = 0;
@@ -99,8 +100,10 @@ internal class GLShader : IShader
             : context.SSBO ? SSBO_ENABLED_VERSION : "#version 140\n#define USE_SSBO 0\n";
 
         //compile shaders
-        var vertexHandle = GL.CreateShader (GL.GL_VERTEX_SHADER);
-        var fragmentHandle = GL.CreateShader (GL.GL_FRAGMENT_SHADER);
+        uint vertexHandle = 0, fragmentHandle = 0;
+        try {
+        vertexHandle = GL.CreateShader (GL.GL_VERTEX_SHADER);
+        fragmentHandle = GL.CreateShader (GL.GL_FRAGMENT_SHADER);
         GL.ShaderSource(vertexHandle, version + vertexSource);
         GL.ShaderSource(fragmentHandle, version + fragmentSource);
         GL.CompileShader(vertexHandle);
@@ -141,6 +144,7 @@ internal class GLShader : IShader
         GL.DetachShader(programID, fragmentHandle);
         GL.DeleteShader(vertexHandle);
         GL.DeleteShader(fragmentHandle);
+        vertexHandle = fragmentHandle = 0;
         // Set up uniforms
         int totalSz = 0;
         int blockMax = 0;
@@ -231,11 +235,30 @@ internal class GLShader : IShader
                 }
             }
         }
+        } catch {
+            Dispose();
+            throw;
+        } finally {
+            if (vertexHandle != 0) GL.DeleteShader(vertexHandle);
+            if (fragmentHandle != 0) GL.DeleteShader(fragmentHandle);
+        }
     }
 
 
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        context.ForgetShader(this);
+        if (programID != 0) { GLBind.DeleteProgram(programID); programID = 0; }
+        uniformMemoryBuffer?.Dispose();
+        uniformMemoryBuffer = null;
+        blocksSet = 0;
+    }
+
     public unsafe void SetUniformBlock<T>(int index, ref T data, bool forceUpdate = false, int forceSize = -1) where T : unmanaged
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         if ((blocksSet & 1 << index) == 0)
             return;
         var dst = new Span<byte>((void*)blocks[index].BlockCurrent, blocks[index].SizeInBytes);
@@ -270,6 +293,7 @@ internal class GLShader : IShader
 
     public unsafe void UseProgram()
     {
+        ObjectDisposedException.ThrowIf(disposed, this);
         GLBind.UseProgram(programID);
         for (int i = 0; i < blocks.Length; i++)
         {

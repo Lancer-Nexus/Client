@@ -20,7 +20,7 @@ namespace LibreLancer.Render.Materials
         public string DtSampler;
         public SamplerFlags DtFlags;
         public float Alpha;
-        public float Fade; // TODO: This is unimplemented in shader. Higher values seem to make the effect more intense?
+        public new float Fade; // Passed in AtmosphereParameters; the retail shader behavior is still unknown.
         public float Scale;
 
         public AtmosphereMaterial(ResourceManager library, string dtSampler) : base(library)
@@ -41,7 +41,13 @@ namespace LibreLancer.Render.Materials
         {
             var sh = AllShaders.Atmosphere.Get(VertexLighting ? 1U : 0U);
             SetWorld(sh);
-            var p = new AtmosphereParameters() { Dc = Dc, Ac = Ac, Fade = Fade, Oc = Alpha };
+            var p = new AtmosphereParameters()
+            {
+                Dc = Dc,
+                Ac = Ac,
+                Fade = Fade,
+                Oc = Alpha * OpacityMultiplier
+            };
             if (GetTexture(0, DtSampler) == null)
                 p.Oc = 0;
             sh.SetUniformBlock(3, ref p);
@@ -50,7 +56,7 @@ namespace LibreLancer.Render.Materials
             var normalmat = w;
             Matrix4x4.Invert(normalmat, out normalmat);
             normalmat = Matrix4x4.Transpose(normalmat);
-            SetLights(sh, ref lights, rstate.FrameNumber);
+            SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
             SetWorld(sh, w, normalmat);
 
             rstate.DepthEnabled = true;

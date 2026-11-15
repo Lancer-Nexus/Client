@@ -2,7 +2,8 @@ namespace LibreLancer.Graphics;
 
 public sealed class TextureSlots
 {
-    private Texture?[] slots = new Texture[8];
+    public const int Capacity = 10;
+    private Texture?[] slots = new Texture[Capacity];
     private RenderContext rc;
     internal TextureSlots(RenderContext rc)
     {

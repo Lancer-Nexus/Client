@@ -192,6 +192,14 @@ namespace LibreLancer.Server.Components
             }
         }
 
+        public void DamageRootFromFuse(float hullDamage, GameWorld world)
+        {
+            if (hullDamage > 0)
+            {
+                HandleHullDamage(hullDamage, null, null, world);
+            }
+        }
+
         public void DamageExplosion(float hullDamage, float energyDamage, GameObject? attacker, Vector3 origin, float radius, GameWorld world)
         {
             if (energyDamage <= 0)

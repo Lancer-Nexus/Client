@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using LibreLancer;
 
 namespace LibreLancer.Media;
 
@@ -34,7 +35,7 @@ public class SoundData : IDisposable
 
     public void LoadFile(string filename)
     {
-        using (var file = File.OpenRead(filename))
+        using (var file = SDLIOStream.OpenRead(filename))
         {
             LoadStream(file);
         }

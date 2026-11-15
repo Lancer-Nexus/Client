@@ -1228,6 +1228,20 @@ public partial class CGameSession
                     newObj.AddComponent(new DynamicAsteroidComponent(newObj, objInfo.MaxVelocities.X, objInfo.MaxVelocities.Y, 0, 0, null, null));
                     if(asteroid.Explosion != null)
                         newObj.AddComponent(new CExplosionComponent(newObj, asteroid.Explosion));
+                    if (asteroid.ParticleEffect is { } particleEffect)
+                    {
+                        var effect = particleEffect.GetEffect(Game.ResourceManager);
+                        if (effect != null)
+                        {
+                            var renderer = new ParticleEffectRenderer(effect)
+                            {
+                                LightGroup = newObj.RenderComponent?.LightGroup ?? 0
+                            };
+                            renderer.SetEffectLight(particleEffect.DynamicLightAnimation,
+                                particleEffect.LightRadius, particleEffect.LightTimeScale);
+                            newObj.ExtraRenderers.Add(renderer);
+                        }
+                    }
                 }
                 else
                 {
@@ -1309,6 +1323,10 @@ public partial class CGameSession
                     }
                 }
 
+                if ((objInfo.Flags & ObjectSpawnFlags.Debris) != ObjectSpawnFlags.Debris &&
+                    (objInfo.Flags & ObjectSpawnFlags.Loot) != ObjectSpawnFlags.Loot)
+                    newObj.AddComponent(new WeaponControlComponent(newObj));
+
                 spaceGameplay!.world.AddObject(newObj);
                 newObj.Register(spaceGameplay.world);
                 ApplyPendingTradelaneLanes(newObj);
@@ -1318,8 +1336,6 @@ public partial class CGameSession
                 if ((objInfo.Flags & ObjectSpawnFlags.Debris) == ObjectSpawnFlags.Debris ||
                     (objInfo.Flags & ObjectSpawnFlags.Loot) == ObjectSpawnFlags.Loot)
                     newObj.PhysicsComponent!.Body.SetDamping(0.5f, 0.2f);
-                else
-                    newObj.AddComponent(new WeaponControlComponent(newObj));
 
                 newObj.ResolveReferences();
 
@@ -1345,24 +1361,21 @@ public partial class CGameSession
     {
         ModelResource? src;
         List<SeparablePart>? sep;
-        float[]? lodranges;
 
         if ((obj.Flags & ObjectSpawnFlags.Solar) == ObjectSpawnFlags.Solar)
         {
             var solar = Game.GameData.Items.Archetypes.Get(obj.Loadout.ArchetypeCrc);
             sep = solar?.SeparableParts;
             src = solar?.ModelFile?.LoadFile(Game.ResourceManager);
-            lodranges = solar?.LODRanges;
         }
         else
         {
             var ship = Game.GameData.Items.Ships.Get(obj.Loadout.ArchetypeCrc);
             sep = ship?.SeparableParts;
             src = ship?.ModelFile?.LoadFile(Game.ResourceManager);
-            lodranges = ship?.LODRanges;
         }
 
-        if (src is null || sep is null || lodranges is null)
+        if (src is null || sep is null)
             return null;
 
 #pragma warning disable CS8670
@@ -1383,9 +1396,6 @@ public partial class CGameSession
 
 #pragma warning restore CS8670
 
-        if (go.RenderComponent is ModelRenderer mr)
-            mr.LODRanges = lodranges;
-
         // Child damage cap
         if (sepInfo is { ChildDamageCap: not null } &&
             go.Model.TryGetHardpoint(sepInfo.ChildDamageCapHardpoint, out var capHp))
@@ -1399,6 +1409,7 @@ public partial class CGameSession
     void IClientPlayer.SpawnPlayer(int ID, string system, CrcIdMap[] crcMap, NetObjective objective,
         Vector3 position, Quaternion orientation, uint[] destroyedParts, uint tick)
     {
+        CancelPendingJumpArrivalForOtherSystem(system);
         enterCount++;
         PlayerNetID = ID;
         var previousSystem = PlayerSystem;
@@ -1460,10 +1471,13 @@ public partial class CGameSession
             }
             if (def.ConstEffect != null)
             {
-                var fx = Game.GameData.Items.Effects.Get(def.ConstEffect)?
-                    .GetEffect(Game.ResourceManager);
-                var ren = new ParticleEffectRenderer(fx) { Attachment = go.GetHardpoint(def.HpTrailParent) };
-                go.ExtraRenderers.Add(ren);
+                var effect = Game.GameData.Items.Effects.Get(def.ConstEffect);
+                var fx = effect?.GetEffect(Game.ResourceManager);
+                var renderer = new ParticleEffectRenderer(fx)
+                    { Attachment = go.GetHardpoint(def.HpTrailParent) };
+                renderer.SetEffectLight(effect?.DynamicLightAnimation,
+                    effect?.LightRadius ?? 0, effect?.LightTimeScale ?? 1f);
+                go.ExtraRenderers.Add(renderer);
             }
 
             if (eq is MissileEquip mn)

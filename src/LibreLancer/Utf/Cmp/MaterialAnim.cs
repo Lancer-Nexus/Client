@@ -10,6 +10,7 @@ namespace LibreLancer.Utf.Cmp
 		public int MACount;
 		public int MAFlags;
 		public float[] MADeltas = [];
+		public float[] MAKeys = [];
 
 		public MaterialAnim(IntermediateNode node)
 		{
@@ -30,7 +31,8 @@ namespace LibreLancer.Utf.Cmp
 						MADeltas = leaf.SingleArrayData;
 						break;
 					case "makeys":
-						// TODO: MAKeys
+						// Preserve the retail tuples until their time/transition semantics are verified.
+						MAKeys = leaf.SingleArrayData;
 						break;
 				}
 			}
@@ -93,9 +95,17 @@ namespace LibreLancer.Utf.Cmp
                 float vVelocity = MADeltas[k + 2];
                 float uVelocityScale = MADeltas[k + 3];
                 float vVelocityScale = MADeltas[k + 4];
-                // loop from Beginning
-                float t = totalTime;
-                while (t > duration) t -= duration;
+                // Loop from the beginning without work proportional to total game time.
+                if (!float.IsFinite(duration) || duration <= 0f)
+                    continue;
+                float t = float.IsFinite(totalTime) ? totalTime : 0f;
+                if (t > duration)
+                {
+                    t %= duration;
+                    // Preserve the old endpoint convention: exact multiples evaluate at duration.
+                    if (t == 0f)
+                        t = duration;
+                }
                 // process anim
                 uOffset += t * uVelocity;
                 vOffset += t * vVelocity;

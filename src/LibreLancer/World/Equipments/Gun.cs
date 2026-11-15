@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Numerics;
+using LibreLancer.Data.GameData;
 using LibreLancer.Client.Components;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Resources;
@@ -11,15 +12,18 @@ namespace LibreLancer.World.Equipments;
 public class Gun : AbstractWeapon
 {
     public GunEquipment GunEquipment;
+    private bool fireHardpointsInitialized;
 
     public Gun(
         GameObject parent,
         Hardpoint? attachment,
         GunEquipment equipment,
         EquipmentType type,
-        ResourceManager resources) : base(parent, attachment, equipment, type, resources)
+        ResourceManager resources) : base(parent, attachment, equipment, type, resources,
+            equipment.FlashLightAnimation, equipment.FlashRadius)
     {
         GunEquipment = equipment;
+        CaptureRestPose();
         if (type == EquipmentType.LocalPlayer || type == EquipmentType.RemoteObject)
         {
             AddFlashEffect(GunEquipment.FlashEffect, resources);
@@ -29,6 +33,50 @@ public class Gun : AbstractWeapon
     protected override float TurnRate => GunEquipment.Def.TurnRate;
 
     public override float MaxRange => GunEquipment.Munition.Def.Lifetime * GunEquipment.Def.MuzzleVelocity;
+
+    private Hardpoint[] GetFireHardpoints()
+    {
+        if (Model == null)
+            return [];
+        if (!fireHardpointsInitialized)
+        {
+            hpfires = GetHardpoints()
+                .Where(x => x.Name.StartsWith("hpfire", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            fireHardpointsInitialized = true;
+        }
+        return hpfires;
+    }
+
+    internal bool TryGetMuzzleTransform(out Transform3D transform)
+    {
+        if (Attachment == null || GetFireHardpoints().FirstOrDefault() is not { } fire)
+        {
+            transform = Transform3D.Identity;
+            return false;
+        }
+        transform = fire.Transform * GetTransform();
+        return true;
+    }
+
+    internal bool IsMuzzleAligned(Vector3 point, float toleranceDegrees)
+    {
+        var fireHardpoints = GetFireHardpoints();
+        if (fireHardpoints.Length == 0)
+            return false;
+        var minimumDot = MathF.Cos(MathHelper.DegreesToRadians(toleranceDegrees));
+        foreach (var fire in fireHardpoints)
+        {
+            var transform = fire.Transform * GetTransform();
+            var toTarget = point - transform.Position;
+            if (toTarget.LengthSquared() < float.Epsilon)
+                return false;
+            var normal = Vector3.Transform(-Vector3.UnitZ, transform.Orientation);
+            if (Vector3.Dot(Vector3.Normalize(normal), Vector3.Normalize(toTarget)) < minimumDot)
+                return false;
+        }
+        return true;
+    }
 
     private ProjectileManager projectiles = null!;
     private ProjectileData toSpawn = null!;
@@ -93,7 +141,9 @@ public class Gun : AbstractWeapon
         }
 
         if(didFire)
+        {
             RunMuzzleFlash();
+        }
 
         return didFire;
     }

@@ -34,7 +34,7 @@ public static class ShaderCompiler
                 Console.WriteLine($"Compiling {(defines.Count > 0 ? string.Join(", ", defines) : "default")}.");
 
             var variant = await CompileVariantSPIRV(shader, defines);
-            var reflected = SpvcReflection.ReflectProgram(variant.Vertex, variant.Fragment);
+            var reflected = SpvcReflection.ReflectProgram(variant.Vertex, variant.Fragment, shader.FriendlyName);
             var glCompiled = shader.NoLegacy
                 ? null
                 : GLTranslator.TranslateProgram(shader.FriendlyName, variant.Vertex, variant.Fragment);

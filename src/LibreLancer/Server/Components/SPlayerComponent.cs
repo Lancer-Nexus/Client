@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
 using LibreLancer.Data;
+using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Missions;
@@ -89,7 +90,7 @@ namespace LibreLancer.Server.Components
         public void GetUpdates(GameObject[] objs, FetchedDelta[] deltas)
         {
             if (objs.Length > found.Length)
-                found = new BitArray(found.Length);
+                found = new BitArray(objs.Length);
             found.SetAll(false);
             int foundCount = 0;
 
@@ -304,6 +305,26 @@ namespace LibreLancer.Server.Components
                 if ((Parent.Flags & GameObjectFlags.Exists) != 0)
                     AnimateJettisonBay(world, character.Ship, close: true);
             }, JettisonBayCloseDelay);
+        }
+
+        internal List<BasicCargo> TakeLootableCargoForFuse()
+        {
+            var result = new List<BasicCargo>();
+            var character = Player.Character;
+            if (character == null) return result;
+            var slots = character.Items.Where(x => x.Equipment?.LootAppearance != null &&
+                string.IsNullOrEmpty(x.Hardpoint) && !x.IsMissionItem).ToArray();
+            if (slots.Length == 0) return result;
+            using (var transaction = character.BeginTransaction())
+            {
+                foreach (var slot in slots)
+                {
+                    result.Add(new BasicCargo(slot.Equipment!, slot.Count));
+                    transaction.RemoveCargo(slot, slot.Count);
+                }
+            }
+            Player.UpdateCurrentInventory();
+            return result;
         }
 
         private Hardpoint? GetJettisonBayHardpoint(string? hardpointName)

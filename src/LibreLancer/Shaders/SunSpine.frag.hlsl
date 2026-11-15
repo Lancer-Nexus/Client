@@ -1,5 +1,7 @@
-Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
-SamplerState Sampler : register(s0, TEXTURE_SPACE);
+#include "includes/OutputColor.hlsl"
+
+[[vk::combinedImageSampler]] Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState Sampler : register(s0, TEXTURE_SPACE);
 
 struct Input
 {
@@ -13,6 +15,10 @@ float4 main(Input input) : SV_Target0
 {
     float4 texSample = Texture.Sample(Sampler, input.texCoord);
     float dist = distance(float2(0.5, 0.5), input.texCoord) * 2.;
-    float4 blendColor = lerp(input.innerColor, input.outerColor, dist);
-    return texSample * blendColor;
+    float3 innerColor = LinearizeLegacyInput(input.innerColor.rgb);
+    float3 outerColor = LinearizeLegacyInput(input.outerColor.rgb);
+    float3 blendColor = lerp(innerColor, outerColor, dist);
+    return ToLinearSceneOutput(float4(
+        LinearizeLegacyInput(texSample.rgb) * blendColor,
+        texSample.a * lerp(input.innerColor.a, input.outerColor.a, dist)));
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Text;
+using LibreLancer;
 
 namespace LibreLancer.Data.IO;
 
@@ -160,7 +161,7 @@ public sealed class ZipFileSystem : BaseFileSystemProvider
     }
     public ZipFileSystem(string filename)
     {
-        openStream = () => File.OpenRead(filename);
+        openStream = () => SDLIOStream.OpenRead(filename);
         Refresh();
     }
 

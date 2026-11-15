@@ -381,6 +381,26 @@ public static class GLTranslator
             compiled.Textures.Add(new(samplerName, (int)textureBinding, (int)samplerBinding));
         }
 
+        // DXC may emit already-combined sampled-image resources for HLSL
+        // declarations marked vk::combinedImageSampler. SPIRV-Cross then
+        // returns no separate combined-image-sampler entries above, while the
+        // generated GLSL still exposes the image resource name as its sampler
+        // uniform. Preserve those bindings so GLShader can assign a distinct
+        // texture unit instead of leaving every sampler at the GL default 0.
+        spvc_reflected_resource* sampledImages;
+        nuint numSampledImages;
+        RC(ctx, Spvc.resources_get_resource_list_for_type(res, spvc_resource_type.SampledImage,
+            &sampledImages, &numSampledImages));
+        for (nuint i = 0; i < numSampledImages; i++)
+        {
+            var resource = sampledImages[i];
+            var identifier = Spvc.compiler_get_name(compiler, resource.id);
+            if (compiled.Textures.Any(x => x.Identifier == identifier))
+                continue;
+            var binding = Spvc.compiler_get_decoration(compiler, resource.id, SpvDecoration.SpvDecorationBinding);
+            compiled.Textures.Add(new(identifier, checked((int)binding), checked((int)binding)));
+        }
+
 
         spvc_reflected_resource* uniforms;
         nuint numUniforms;

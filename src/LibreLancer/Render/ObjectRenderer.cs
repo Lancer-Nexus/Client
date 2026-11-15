@@ -10,7 +10,7 @@ namespace LibreLancer.Render
 	{
 		public abstract void Update(double time, Transform3D transform);
 		public abstract void Draw(ICamera camera, CommandBuffer commands, SystemLighting lights, NebulaRenderer nr);
-		public virtual void DepthPrepass(ICamera camera, RenderContext rstate) { }
+		public virtual void DepthPrepass(ICamera camera, CommandBuffer commands, SystemLighting lights, NebulaRenderer nr) { }
 		// Rendering Parameters
         private int _flags =
             (1 << 0) | // Ambient

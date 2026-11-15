@@ -1,9 +1,10 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Items;
+using LibreLancer.Data.Schema;
 using LibreLancer.Render;
 using LibreLancer.Resources;
 using LibreLancer.World.Components;
@@ -15,12 +16,19 @@ public abstract class AbstractWeapon : EquipmentModelObject<Equipment>
     public double CurrentCooldown = 0;
 
     public Vector2 Angles = new(0, 0);
+    private float restRotation;
+    private float restPitch;
 
     protected abstract float TurnRate { get; }
 
     public abstract float MaxRange { get; }
 
     private List<ParticleEffectRenderer> flashFx = [];
+    private readonly LightAnim? muzzleLightAnimation;
+    private readonly float muzzleLightRadius;
+    private readonly Hardpoint[] muzzleLightHardpoints;
+    private readonly DynamicLight[] muzzleLights;
+    private float muzzleLightAge = -1;
 
 
     protected AbstractWeapon(
@@ -28,8 +36,21 @@ public abstract class AbstractWeapon : EquipmentModelObject<Equipment>
         Hardpoint? attachment,
         Equipment equipment,
         EquipmentType type,
-        ResourceManager resources) : base(parent, attachment, equipment, type, resources, true)
+        ResourceManager resources,
+        LightAnim? lightAnimation = null,
+        float lightRadius = 0) : base(parent, attachment, equipment, type, resources, true)
     {
+        muzzleLightAnimation = lightAnimation is { Duration: > 0 } &&
+            float.IsFinite(lightAnimation.Duration) && float.IsFinite(lightRadius) && lightRadius > 0
+            ? lightAnimation
+            : null;
+        muzzleLightRadius = muzzleLightAnimation == null ? 0 : lightRadius;
+        muzzleLightHardpoints = muzzleLightAnimation == null
+            ? []
+            : GetHardpoints()
+                .Where(x => x.Name.StartsWith("hpfire", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+        muzzleLights = muzzleLightHardpoints.Select(_ => new DynamicLight()).ToArray();
     }
 
 
@@ -49,12 +70,18 @@ public abstract class AbstractWeapon : EquipmentModelObject<Equipment>
                 Active = false,
                 Attachment = fire
             };
+            pr.SetEffectLight(fx?.DynamicLightAnimation,
+                fx?.LightRadius ?? 0,
+                fx?.LightTimeScale ?? 1f);
             flashFx.Add(pr);
         }
     }
 
     protected void RunMuzzleFlash()
     {
+        if (muzzleLights.Length > 0)
+            muzzleLightAge = 0;
+
         foreach (var fire in flashFx)
         {
             fire.Active = true;
@@ -69,12 +96,47 @@ public abstract class AbstractWeapon : EquipmentModelObject<Equipment>
         {
             fx.PrepareRender(camera, nr, sys, parentCull);
         }
+
+        if (parentCull || !sys.Settings.RenderWeaponMuzzleLights || muzzleLightAge < 0 || muzzleLightAnimation == null)
+            return;
+
+        var sample = muzzleLightAnimation.Sample(muzzleLightAge);
+        var color = new Color3f(sample.Color) * sample.Intensity;
+        var worldTransform = GetTransform();
+        for (var i = 0; i < muzzleLightHardpoints.Length; i++)
+        {
+            var light = muzzleLights[i];
+            light.LightGroup = Parent.RenderComponent?.LightGroup ?? 0;
+            light.Active = true;
+            light.Light = new RenderLight
+            {
+                Kind = LightKind.PointAttenCurve,
+                Position = (muzzleLightHardpoints[i].Transform * worldTransform).Position,
+                Attenuation = new Vector3(0, -1, 1),
+                Color = color,
+                Range = muzzleLightRadius
+            };
+            sys.SystemLighting.AddWeaponMuzzleLight(light);
+        }
     }
 
     public override void RenderUpdate(double delta)
     {
         base.RenderUpdate(delta);
-        if (flashFx.Count > 0)
+        if (muzzleLightAge >= 0 && muzzleLightAnimation != null)
+        {
+            if (!double.IsFinite(delta) || delta <= 0 ||
+                delta >= muzzleLightAnimation.Duration - muzzleLightAge)
+            {
+                muzzleLightAge = -1;
+            }
+            else
+            {
+                muzzleLightAge += (float)delta;
+            }
+        }
+
+        if (flashFx.Count > 0 && double.IsFinite(delta) && delta > 0)
         {
             var tr = GetTransform();
             foreach (var fx in flashFx)
@@ -165,16 +227,69 @@ public abstract class AbstractWeapon : EquipmentModelObject<Equipment>
 
     public void AimTowards(Vector3 point, double time)
     {
-        var hp = Attachment!;
-        // Parent is the gun itself rotated
-        var br = (hp.TransformNoRotate * Parent.Transform).Matrix();
-        // Inverse Transform
-        Matrix4x4.Invert(br, out var beforeRotate);
-        var local = TransformGL(point, beforeRotate);
-        var localProper = local.Normalized();
-        var x = -localProper.X * (float)Math.PI;
-        var y = localProper.Y * (float)Math.PI;
-        DoRotation(x, y, time);
+        if (TryGetAimAngles(point, out var x, out var y))
+            DoRotation(x, y, time);
+    }
+
+    protected void CaptureRestPose()
+    {
+        restRotation = Attachment?.CurrentRevolution ?? 0;
+        restPitch = GetBarrelConstruct()?.Current ?? 0;
+        Angles = new(restRotation, restPitch);
+    }
+
+    public bool ReturnToRest(double time)
+    {
+        DoRotation(restRotation, restPitch, time);
+        return MathF.Abs(Angles.X - restRotation) < 1e-3f && MathF.Abs(Angles.Y - restPitch) < 1e-3f;
+    }
+
+    internal void RestoreAngles(Vector2 angles)
+    {
+        if (!float.IsFinite(angles.X) || !float.IsFinite(angles.Y))
+            throw new ArgumentOutOfRangeException(nameof(angles));
+        if (Attachment is { Revolute: true } mount)
+            mount.Revolve(MathHelper.Clamp(angles.X, mount.RevolveMin, mount.RevolveMax));
+        var barrel = GetBarrelConstruct();
+        if (barrel != null)
+            barrel.Update(MathHelper.Clamp(angles.Y, barrel.Min, barrel.Max), Quaternion.Identity);
+        Angles = new(Attachment?.CurrentRevolution ?? 0, barrel?.Current ?? 0);
+        Model?.RigidModel.UpdateTransform();
+        NeedUpdateTransform();
+    }
+
+    public bool CanAimAt(Vector3 point)
+    {
+        if (!TryGetAimAngles(point, out var rotation, out var pitch) || Attachment == null)
+            return false;
+        if (Attachment.Revolute && (rotation < Attachment.RevolveMin || rotation > Attachment.RevolveMax))
+            return false;
+        var barrel = GetBarrelConstruct();
+        return barrel == null || (pitch >= barrel.Min && pitch <= barrel.Max);
+    }
+
+    private bool TryGetAimAngles(Vector3 point, out float rotation, out float pitch)
+    {
+        rotation = pitch = 0;
+        if (Attachment == null)
+            return false;
+        var baseTransform = (Attachment.TransformNoRotate * Parent.Transform).Matrix();
+        if (!Matrix4x4.Invert(baseTransform, out var inverse))
+            return false;
+        var local = TransformGL(point, inverse).Normalized();
+        rotation = -local.X * MathF.PI;
+        pitch = local.Y * MathF.PI;
+        return float.IsFinite(rotation) && float.IsFinite(pitch);
+    }
+
+    private LibreLancer.Utf.RevConstruct? GetBarrelConstruct()
+    {
+        if (Model == null)
+            return null;
+        foreach (var part in Model.RigidModel.AllParts)
+            if (part.Construct is LibreLancer.Utf.RevConstruct barrel)
+                return barrel;
+        return null;
     }
 
     private static Vector3 TransformGL(Vector3 position, Matrix4x4 matrix)

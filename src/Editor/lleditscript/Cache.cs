@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using LibreLancer;
 
 namespace lleditscript;
 
@@ -118,7 +119,7 @@ public static class Cache
         var f = Path.Combine(CacheDirectory, CacheID(code)) + ".dll.zst";
         WithMutex(() =>
         {
-            if (File.Exists(f)) result = File.ReadAllBytes(f);
+            if (File.Exists(f)) result = SDLIOStream.ReadAllBytes(f);
         });
 
         return result;
@@ -144,7 +145,7 @@ public static class Cache
             {
                 if(File.Exists(manifestPath))
                 {
-                    using var f = File.OpenRead(manifestPath);
+                    using var f = SDLIOStream.OpenRead(manifestPath);
                     manifest = JsonSerializer.Deserialize<Manifest>(f) ?? throw new InvalidOperationException();
                 }
             }
@@ -171,8 +172,8 @@ public static class Cache
             }
 
             manifest.Items.Add(new ManifestItem(id, totalSize, DateTime.Now));
-            File.WriteAllBytes(p, data);
-            using var m2 = File.Create(manifestPath);
+            SDLIOStream.WriteAllBytes(p, data);
+            using var m2 = SDLIOStream.OpenWrite(manifestPath);
             JsonSerializer.Serialize(m2, manifest);
         });
     }

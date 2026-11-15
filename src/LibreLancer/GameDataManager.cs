@@ -35,6 +35,7 @@ public class GameDataManager
     {
         Items.LoadData(() =>
         {
+            Resources.SurfaceMaps = Items.Ini.SurfaceMaps;
             if (glResource != null && ui != null)
             {
                 glResource.AddPreload(
@@ -45,6 +46,18 @@ public class GameDataManager
                 foreach (var shape in Items.Ini.EffectShapes.Shapes)
                 {
                     glResource.AddShape(shape.Key, shape.Value);
+                }
+
+                if (Items.Ini.Stars != null)
+                {
+                    foreach (var shape in Items.Ini.Stars.TextureFiles.SelectMany(x => x.Shapes))
+                    {
+                        if (!glResource.TryGetShape(shape, out _))
+                        {
+                            glResource.AddShape(shape,
+                                new TextureShape(shape, shape, new RectangleF(0, 0, 1, 1)));
+                        }
+                    }
                 }
 
                 ui.QueueUIThread(() => glResource.Preload());
@@ -149,7 +162,7 @@ public class GameDataManager
 
         var mdl = rm.CreateRigidModel(res is GameResourceManager, res);
         var surpath = Path.ChangeExtension(mdl.Path, ".sur");
-        if (!File.Exists(surpath))
+        if (!Items.VFS.FileExists(surpath))
         {
             return;
         }
@@ -403,7 +416,7 @@ public class GameDataManager
     public string? GetCostumeForNPC(string npc)
     {
         return Items.Ini.SpecificNPCs.Npcs
-            .FirstOrDefault(x => x.Nickname.Equals(npc, StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault(x => string.Equals(x?.Nickname, npc, StringComparison.OrdinalIgnoreCase))
             ?.BaseAppr;
     }
 }

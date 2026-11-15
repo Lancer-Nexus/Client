@@ -188,6 +188,7 @@ public class DrawList2D
             rc.BlendMode = call.BlendMode;
             var swizzle = tex.Format != SurfaceFormat.R8 ? 1 : 0;
             ren.ImgShader.SetUniformBlock(3, ref swizzle);
+            rc.Apply();
             vbo.VertexBuffer?.Draw(PrimitiveTypes.TriangleList, call.BaseVertex, call.StartIndex, call.PrimitiveCount);
             if (call.Clip != null)
             {

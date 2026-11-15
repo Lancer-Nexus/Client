@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -50,12 +50,16 @@ public class ThnSceneObject
             var parent = t.Parent.GetTransform(t.PathLookAt);
             if (t.Orientation)
             {
-                if (t.OrientationRelative)
+                if (t.ParentChildTransform is { } parentChildTransform)
+                {
+                    self.Orientation = (parentChildTransform * parent).Orientation;
+                }
+                else if (t.OrientationRelative)
                 {
                     var qCurrent = parent.Orientation;
                     var diff = qCurrent * Quaternion.Inverse(t.LastRotate);
                     var qChild = self.Orientation;
-                    self.Orientation = qChild * diff;
+                    self.Orientation = diff * qChild;
                     t.LastRotate = qCurrent;
                 }
                 else
@@ -66,7 +70,11 @@ public class ThnSceneObject
 
             if (t.Position)
             {
-                if (t.Offset != Vector3.Zero)
+                if (t.ParentChildTransform is { } parentChildTransform)
+                {
+                    self.Position = (parentChildTransform * parent).Position;
+                }
+                else if (t.Offset != Vector3.Zero)
                 {
                     var off = t.Offset;
                     if (t.EntityRelative)
@@ -101,6 +109,16 @@ public class ThnSceneObject
         Translate = self.Position;
         Rotate = self.Orientation;
         UpdateEngineObjects();
+    }
+
+    public void FinishAnimation(string animationName)
+    {
+        Object?.AnimationComponent?.FinishAnimation(animationName);
+        if (Object?.RenderComponent is CharacterRenderer character && character.Skeleton.ApplyRootMotion)
+        {
+            Update();
+            character.Skeleton.ClearRootMotion();
+        }
     }
 
 
@@ -149,8 +167,12 @@ public class ThnAttachment(ThnAttachParent parent)
     public bool EntityRelative;
     public bool LookAt;
     public bool PathLookAt;
+    public Transform3D? ParentChildTransform;
 
     public ThnAttachParent Parent = parent;
+
+    public static Transform3D CaptureParentChildTransform(Transform3D child, Transform3D parent) =>
+        child * parent.Inverse();
 }
 
 public abstract class ThnAttachParent
@@ -184,13 +206,27 @@ public class ThnPathParent(ThnSceneObject Path)
     }
 }
 
-public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, RigidModelPart? part)
+public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, RigidModelPart? part,
+    bool characterRoot = false, string? characterBoneName = null)
     : ThnAttachParent
 {
     public Transform3D ChildOffset = Transform3D.Identity;
+
+    public static bool IsRootTarget(ThnSceneObject obj, string? targetPart) =>
+        string.Equals(targetPart, "Root", StringComparison.OrdinalIgnoreCase) &&
+        (obj.Object?.RenderComponent is CharacterRenderer || obj.Object?.Model?.RigidModel.Parts == null);
+
     public override Transform3D GetTransform(bool pathLookAt)
     {
-        var tr = obj.GetTransform();
+        if (characterBoneName != null && obj.Object?.RenderComponent is CharacterRenderer character &&
+            character.Skeleton.TryGetBoneTransform(characterBoneName, obj.Object.Transform, out var boneTransform))
+            return boneTransform;
+
+        var useCharacterTransform =
+            obj.Object?.RenderComponent is CharacterRenderer && (characterRoot || hardpoint != null);
+        var tr = useCharacterTransform
+            ? obj.Object!.Transform
+            : obj.GetTransform();
         if (part != null)
         {
             if (obj.HpMount != null)

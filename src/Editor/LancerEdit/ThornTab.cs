@@ -63,7 +63,7 @@ namespace LancerEdit
                 }
                 else if (fileType == FileType.Lua)
                 {
-                    colorTextEdit.SetText(File.ReadAllText(FilePath));
+                    colorTextEdit.SetText(SDLIOStream.ReadAllText(FilePath));
                     IsSourceCode = true;
                 }
                 else
@@ -208,7 +208,7 @@ namespace LancerEdit
             try
             {
                 var compiledBytes = ThornCompiler.Compile(source, "");
-                File.WriteAllBytes(filePath, compiledBytes);
+                SDLIOStream.WriteAllBytes(filePath, compiledBytes);
                 lastError = null;
             }
             catch (ThornCompileException lce)
@@ -224,7 +224,7 @@ namespace LancerEdit
             try
             {
                 var compiledBytes = ThornCompiler.Compile(source, "");
-                File.WriteAllBytes(filePath, compiledBytes);
+                SDLIOStream.WriteAllBytes(filePath, compiledBytes);
                 lastError = null;
             }
             catch (ThornCompileException lce)
@@ -237,7 +237,7 @@ namespace LancerEdit
 
         public void ExportSource(string filePath)
         {
-            File.WriteAllText(filePath, colorTextEdit.GetText());
+            SDLIOStream.WriteAllText(filePath, colorTextEdit.GetText());
             if (Path.GetFullPath(filePath) == Path.GetFullPath(FilePath)) Reload();
         }
 

@@ -1,3 +1,4 @@
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -225,7 +226,7 @@ public class EditableInfocardManager : InfocardManager
         for (int i = 0; i < Dlls.Count; i++)
         {
             if (!toWrite[i]) continue;
-            using (var f = File.Create(Dlls[i].SavePath!)) {
+            using (var f = SDLIOStream.OpenWrite(Dlls[i].SavePath!)) {
                 DllWriter.Write(Dlls[i], f);
             }
         }

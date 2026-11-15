@@ -4,7 +4,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using LibreLancer.Graphics;
 using LibreLancer.Graphics.Vertices;
 using LibreLancer.Utf.Vms;
@@ -186,22 +185,29 @@ namespace LibreLancer.Render
 
             public bool TryAllocate(int length, out int start)
             {
-                var freeItem = list
-                    .Select((x, index) => (x.Start, x.Count, Index: index))
-                    .Where(x => x.Count >= length)
-                    .DefaultIfEmpty()
-                    .MinBy(x => x.Count);
-
-                if (freeItem.Count != 0)
+                var bestIndex = -1;
+                var bestCount = int.MaxValue;
+                for (var i = 0; i < list.Count; i++)
                 {
+                    var candidateCount = list[i].Count;
+                    if (candidateCount >= length && candidateCount < bestCount)
+                    {
+                        bestIndex = i;
+                        bestCount = candidateCount;
+                    }
+                }
+
+                if (bestIndex >= 0 && bestCount != 0)
+                {
+                    var freeItem = list[bestIndex];
                     if (freeItem.Count > length)
                     {
-                        list[freeItem.Index] = new FreeItem()
+                        list[bestIndex] = new FreeItem()
                             { Start = freeItem.Start + length, Count = freeItem.Count - length };
                     }
                     else
                     {
-                        list.RemoveAt(freeItem.Index);
+                        list.RemoveAt(bestIndex);
                     }
 
                     start = freeItem.Start;

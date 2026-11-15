@@ -93,7 +93,7 @@ public partial class UpdateChecks
     void RunUpdaterWindows(string executable)
     {
         //Extract updater exe from archive, as it can't overwrite itself
-        using (var zipStream = File.OpenRead(executable))
+        using (var zipStream = SDLIOStream.OpenRead(executable))
         {
             using (var archive = new ZipArchive(zipStream))
             {
@@ -107,7 +107,7 @@ public partial class UpdateChecks
                     .FirstOrDefault(x => x.Name.Equals("lib/updater.exe", StringComparison.OrdinalIgnoreCase));
                 if (file != null)
                 {
-                    using var updater = File.Create(Path.Combine(baseFolder, "lib/updater.exe"));
+                    using var updater = SDLIOStream.OpenWrite(Path.Combine(baseFolder, "lib/updater.exe"));
                     using var src = file.Entry.Open();
                     src.CopyTo(updater);
                 }
@@ -160,7 +160,7 @@ public partial class UpdateChecks
             return;
         }
 
-        var x = File.ReadAllText(Path.Combine(path, "build.txt")).Split(';',
+        var x = SDLIOStream.ReadAllText(Path.Combine(path, "build.txt")).Split(';',
             StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         if (x.Length != 2)
             return;

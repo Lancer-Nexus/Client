@@ -11,7 +11,7 @@ public sealed class Light : EquipmentObject<LightEquipment>
         : base(parent, attachment, light, type, false, true)
     {
         if (type != EquipmentType.Server)
-            renderer = new LightEquipRenderer(light) { LightOn = !light.DockingLight };
+            renderer = new LightEquipRenderer(light) { LightOn = !light.DockingLight, OcclusionOwner = parent };
     }
 
     public override void RenderUpdate(double delta)

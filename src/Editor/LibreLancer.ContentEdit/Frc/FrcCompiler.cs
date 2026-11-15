@@ -1,3 +1,4 @@
+using LibreLancer;
 using System;
 using System.IO;
 using System.Collections.Generic;
@@ -54,11 +55,11 @@ public static class FrcCompiler
     /// <returns>The decoded text</returns>
     public static string ReadAllText(string path)
     {
-        var x = File.ReadAllText(path).ReplaceLineEndings("\n");
+        var x = SDLIOStream.ReadAllText(path).ReplaceLineEndings("\n");
         if (x.Contains('\uFFFD')) // utf decode failed
         {
             var win1252 = Encoding.GetEncoding(1252);
-            return File.ReadAllText(path, win1252).ReplaceLineEndings("\n");
+            return SDLIOStream.ReadAllText(path, win1252).ReplaceLineEndings("\n");
         }
         return x;
     }

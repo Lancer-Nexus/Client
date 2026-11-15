@@ -9,6 +9,7 @@ using LibreLancer.Net.Protocol;
 using LibreLancer.Render;
 using LibreLancer.Resources;
 using LibreLancer.Sounds;
+using LibreLancer.World.Components;
 
 namespace LibreLancer.World.Equipments;
 
@@ -45,6 +46,15 @@ public class Engine : EquipmentObject<EngineEquipment>
     private bool lastEk = false;
 
     public Thruster[] Thrusters = [];
+
+    internal static float CalculateSParam(bool engineKill, float engineSpeed, float velocity, float maxVelocity)
+    {
+        if (!engineKill)
+            return engineSpeed;
+        if (maxVelocity <= 0)
+            return 0;
+        return Math.Clamp(velocity / maxVelocity, 0, 1);
+    }
 
 
     public Engine(
@@ -195,9 +205,16 @@ public class Engine : EquipmentObject<EngineEquipment>
             killSound.Update();
         }
 
+        var shipPhysics = Parent.GetComponent<ShipPhysicsComponent>();
+        var totalDrag = (shipPhysics?.Ship.LinearDrag ?? 0) + Equipment.Def.LinearDrag;
+        var maxVelocity = Parent.PhysicsComponent is not null && shipPhysics is not null && totalDrag > 0
+            ? Equipment.Def.MaxForce / totalDrag
+            : 0;
+        var velocity = Parent.PhysicsComponent?.Body.LinearVelocity.Length() ?? 0;
+        var sparam = CalculateSParam(EngineKill, Speed, velocity, maxVelocity);
         foreach (var fx in fireFx)
         {
-            fx.SParam = MathHelper.Clamp(Speed, 0, 1);
+            fx.SParam = sparam;
         }
     }
 
@@ -311,13 +328,26 @@ public class Engine : EquipmentObject<EngineEquipment>
 
             if (trailFx != null)
             {
-                fireFx.Add(new ParticleEffectRenderer(trailFx) { Attachment = hp });
+                fireFx.Add(CreateFireRenderer(trailFx, trailEffect, hp));
             }
 
             if (flameFx != null)
             {
-                fireFx.Add(new ParticleEffectRenderer(flameFx) { Index = 1, Attachment = hp });
+                fireFx.Add(CreateFireRenderer(flameFx, Equipment.FlameEffect, hp, 1));
             }
         }
+    }
+
+    private static ParticleEffectRenderer CreateFireRenderer(ParticleEffect effect,
+        ResolvedFx? effectData, Hardpoint hardpoint, int index = 0)
+    {
+        var renderer = new ParticleEffectRenderer(effect)
+        {
+            Index = index,
+            Attachment = hardpoint
+        };
+        renderer.SetEffectLight(effectData?.DynamicLightAnimation,
+            effectData?.LightRadius ?? 0, effectData?.LightTimeScale ?? 1f);
+        return renderer;
     }
 }

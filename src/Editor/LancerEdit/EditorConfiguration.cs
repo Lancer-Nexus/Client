@@ -10,6 +10,7 @@ using System.Text;
 using LibreLancer;
 using LibreLancer.Data;
 using LibreLancer.Data.Ini;
+using LibreLancer.Data.Schema;
 using LibreLancer.Graphics;
 using LibreLancer.Render;
 
@@ -76,8 +77,36 @@ namespace LancerEdit
         public int WindowWidth = 800;
         [Entry("window_height")]
         public int WindowHeight = 600;
+        [Entry("trading_planner_include_jumpholes")]
+        public bool TradingPlannerIncludeJumpholes = true;
+        [Entry("trading_planner_shown_routes")]
+        public int TradingPlannerShownRoutes = 500;
+        [Entry("trading_planner_map_routes")]
+        public int TradingPlannerMapRoutes = 80;
+        [Entry("trading_planner_system_spacing")]
+        public float TradingPlannerSystemSpacing = 40f;
+        [Entry("trading_planner_sector_spacing")]
+        public float TradingPlannerSectorSpacing = 30f;
+        [Entry("trading_planner_system_exclusion")]
+        public string TradingPlannerSystemExclusion = "";
         [Entry("per_pixel_lighting")]
         public bool PerPixelLighting = true;
+        public SurfaceMapProfile SurfaceProfile = SurfaceMapProfile.Full;
+
+        [EntryHandler("surface_profile", MinComponents = 1)]
+        private void SurfaceProfileEntry(Entry entry)
+        {
+            var value = entry.Count == 1 ? entry[0].ToString() : "";
+            if (Enum.TryParse(value, true, out SurfaceMapProfile profile) && Enum.IsDefined(profile))
+            {
+                SurfaceProfile = profile;
+            }
+            else
+            {
+                SurfaceProfile = SurfaceMapProfile.Full;
+                FLLog.Warning("Config", "Invalid surface_profile; using Full");
+            }
+        }
 
         public string AutoLoadPath = "";
 
@@ -171,14 +200,21 @@ namespace LancerEdit
                 .Entry("collada_visible", ColladaVisible)
                 .Entry("window_width", WindowWidth)
                 .Entry("window_height", WindowHeight)
-                .Entry("per_pixel_lighting", PerPixelLighting);
+                .Entry("trading_planner_include_jumpholes", TradingPlannerIncludeJumpholes)
+                .Entry("trading_planner_shown_routes", TradingPlannerShownRoutes)
+                .Entry("trading_planner_map_routes", TradingPlannerMapRoutes)
+                .Entry("trading_planner_system_spacing", TradingPlannerSystemSpacing)
+                .Entry("trading_planner_sector_spacing", TradingPlannerSectorSpacing)
+                .OptionalEntry("trading_planner_system_exclusion", TradingPlannerSystemExclusion)
+                .Entry("per_pixel_lighting", PerPixelLighting)
+                .Entry("surface_profile", SurfaceProfile.ToString().ToLowerInvariant());
             foreach (var fav in Favorites)
                 c.Entry("favorite", Encode(fav.Name), Encode(fav.FullPath));
             if (!string.IsNullOrWhiteSpace(AutoLoadPath))
                 c.Entry("auto_load_path", Encode(AutoLoadPath));
             foreach (var e in CameraPresets)
                 c.Entry("camera_preset", CommentEscaping.Escape(e.Name), e.Preset);
-            using(var file = File.Create(configPath))
+            using(var file = SDLIOStream.OpenWrite(configPath))
                 IniWriter.WriteIni(file, b.Sections);
         }
 
@@ -220,7 +256,7 @@ namespace LancerEdit
             {
                 if (File.Exists(configPath))
                 {
-                    using var strm = File.OpenRead(configPath);
+                    using var strm = SDLIOStream.OpenRead(configPath);
                     var section = IniFile.ParseFile(configPath, strm).FirstOrDefault();
                     EditorConfiguration ec = null;
                     if (section != null)

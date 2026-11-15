@@ -38,6 +38,7 @@ namespace LibreLancer.Server
             sg.Player.Base = ch.Base;
             sg.Player.System = ch.System;
             sg.Player.Position = ch.Position;
+            sg.Player.Rotate = ch.Orientation.GetEulerDegrees();
             sg.Player.Money = ch.Credits;
             sg.Player.Rank = (int)ch.Rank;
             sg.Time = new SaveTime() { Seconds = (float)ch.Time };

@@ -1,3 +1,4 @@
+#include "includes/NormalMap.hlsl"
 #include "includes/Lighting.hlsl"
 #include "includes/Camera.hlsl"
 #include "includes/Transforms.hlsl"
@@ -14,6 +15,9 @@ struct Output
 #endif
     float4 color: TEXCOORD4;
     float4 viewPosition: TEXCOORD5;
+#ifdef PBR_VIEW_VECTOR
+    float3 cameraToSurface: TEXCOORD11;
+#endif
 #ifdef VERTEX_LIGHTING
     float3 diffuseTermFront: TEXCOORD6;
     float3 diffuseTermBack: TEXCOORD7;
@@ -56,15 +60,16 @@ Output main(VSInput input)
     output.position = mul(float4(input.position, 1.0), mul(World, ViewProjection));
     output.worldPosition = mul(float4(input.position, 1.0), World).xyz;
     output.viewPosition = mul(float4(input.position, 1.0), mul(World, View));
+#ifdef PBR_VIEW_VECTOR
+    output.cameraToSurface = CameraPosition - output.worldPosition;
+#endif
 
     float3 n = mul(float4(input.normal, 0), NormalMatrix).xyz;
 
 #ifdef NORMALMAP
     float4 t = float4(input.tangent0, input.tangent1);
-    float3 normalW = normalize(n);
-    float3 tangentW = normalize(mul(NormalMatrix, float4(t.xyz, 0.0)).xyz);
-    float3 bitangentW = cross(normalW, tangentW) * t.w;
-    output.tbn = float3x3(normalW, tangentW, bitangentW);
+    float3 tangentW = mul(float4(t.xyz, 0.0), World).xyz;
+    output.tbn = MakeNormalMapBasis(n, tangentW, t.w * NormalMatrix[3][3], MaterialAnim.zw);
 #else
     output.normal = n;
 #endif
@@ -73,7 +78,10 @@ Output main(VSInput input)
         (input.texCoord1.y + MaterialAnim.y) * MaterialAnim.w
     );
 #ifdef VERTEX_TEXTURE2
-    output.texCoord2 = input.texCoord2;
+    output.texCoord2 = float2(
+        (input.texCoord2.x + MaterialAnim.x) * MaterialAnim.z,
+        (input.texCoord2.y + MaterialAnim.y) * MaterialAnim.w
+    );
 #else
     output.texCoord2 = output.texCoord1;
 #endif

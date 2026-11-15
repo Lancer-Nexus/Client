@@ -43,6 +43,8 @@ namespace LibreLancer.World.Components
 
             foreach (var wp in weapons)
             {
+                if (wp is Gun { GunEquipment.Def.AutoTurret: true })
+                    continue;
                 wp.AimTowards(AimPoint, time);
             }
 
@@ -108,6 +110,8 @@ namespace LibreLancer.World.Components
 
             foreach (var wp in weapons.OfType<Gun>())
             {
+                if (wp.GunEquipment.Def.AutoTurret)
+                    continue;
                 accum += wp.GunEquipment.Def.MuzzleVelocity;
                 count++;
             }
@@ -117,7 +121,8 @@ namespace LibreLancer.World.Components
 
         public float GetGunMaxRange()
         {
-            return weapons.OfType<Gun>().Select(wp => wp.MaxRange).Prepend(0).Max();
+            return weapons.OfType<Gun>().Where(wp => !wp.GunEquipment.Def.AutoTurret)
+                .Select(wp => wp.MaxRange).Prepend(0).Max();
         }
 
         public float GetMissileMaxRange()
@@ -172,6 +177,8 @@ namespace LibreLancer.World.Components
 
             foreach (var wp in weapons.OfType<T>())
             {
+                if (wp is Gun { GunEquipment.Def.AutoTurret: true })
+                    continue;
                 wp.Fire(point, world);
             }
         }

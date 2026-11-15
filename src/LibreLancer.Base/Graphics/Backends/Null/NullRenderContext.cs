@@ -1,16 +1,24 @@
 using System;
 using System.Numerics;
-using LibreLancer.Graphics.Backends.OpenGL;
+using LibreLancer.Graphics;
 using LibreLancer.Graphics.Vertices;
 
 namespace LibreLancer.Graphics.Backends.Null;
 
 internal class NullRenderContext : IRenderContext
 {
+    public void Dispose() { }
+
+    public bool ReadbackIsBottomUp => false;
     public AntialiasMode MaxAntialias => AntialiasMode.SMAAUltra;
     public int MaxAnisotropy => 0;
     public int AnisotropyLevel { get; set; }
     public bool SupportsWireframe => false;
+    public bool SupportsGpuTimerQueries => false;
+    public bool RenderDocMaterialMarkersEnabled => false;
+    public void PushRenderDocMaterialMarker(string label) { }
+    public void PopRenderDocMaterialMarker() { }
+    public IGpuTimerQuery? CreateGpuTimerQuery() => null;
     public void Init(ref GraphicsState requested)
     {
         FLLog.Info("Graphics", "NULL backend requested");
@@ -21,7 +29,7 @@ internal class NullRenderContext : IRenderContext
         requested.CullFaces = CullFaces.Back;
         requested.BlendMode = BlendMode.Normal;
         requested.ScissorEnabled = false;
-        requested.DepthFunction = GL.GL_LEQUAL;
+        requested.DepthFunction = (int)DepthFunction.LessEqual;
         requested.DepthRange = new Vector2(0, 1);
         requested.ColorWrite = true;
         requested.DepthWrite = true;
@@ -71,6 +79,10 @@ internal class NullRenderContext : IRenderContext
     {
     }
 
+    public void ClearDepth(float depth)
+    {
+    }
+
     public void MemoryBarrier()
     {
     }
@@ -99,13 +111,15 @@ internal class NullRenderContext : IRenderContext
         new NullTextureCube(size, format, 1, 256 * 256 * 6);
 
     public IDepthBuffer CreateDepthBuffer(int width, int height, bool stencil) =>
-        new NullDepthBuffer();
+        new NullDepthBuffer(stencil);
 
     public IRenderTarget2D CreateRenderTarget2D(ITexture2D texture, IDepthBuffer? buffer) =>
-        new NullRenderTarget2D(texture.Width, texture.Height);
+        new NullRenderTarget2D(texture.Width, texture.Height, texture.Format,
+            texture.Format == SurfaceFormat.Depth || buffer != null, buffer?.HasStencil ?? false);
 
-    public IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples) =>
-        new NullMultisampleTarget(width, height);
+    public IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples,
+        SurfaceFormat colorFormat = SurfaceFormat.Bgra8) =>
+        new NullMultisampleTarget(width, height, samples);
 
     public IStorageBuffer CreateStorageBuffer(int size, int stride) =>
         new NullStorageBuffer(size, stride);
@@ -145,6 +159,14 @@ internal class NullRenderContext : IRenderContext
 
     }
 
+    public void ReadBackbuffer(Span<Bgra8> pixels, int width, int height)
+    {
+        var required = checked(width * height);
+        if (width <= 0 || height <= 0 || pixels.Length < required)
+            throw new ArgumentException("Invalid backbuffer readback dimensions or destination length");
+        pixels[..required].Clear();
+    }
+
     public Point GetDrawableSize(IntPtr sdlWindow)
     {
         if (SDL3.Supported)
@@ -158,6 +180,9 @@ internal class NullRenderContext : IRenderContext
             return new Point(windowWidth, windowHeight);
         }
     }
+
+    public void AfterGpuWork(Action release) => release();
+    public void CompleteGpuWork() { }
 
     public void QueryFences()
     {
