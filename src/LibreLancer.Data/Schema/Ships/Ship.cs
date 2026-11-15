@@ -49,6 +49,16 @@ public partial class Ship
     public string? MsgIdPrefix;
     [Entry("nudge_force")]
     public float NudgeForce;
+    [Entry("solar_radius")]
+    public float SolarRadius;
+    [Entry("destructible")]
+    public bool Destructible;
+    [Entry("shape_name")]
+    public string? ShapeName;
+    [Entry("distance_render")]
+    public float DistanceRender;
+    [Entry("loadout")]
+    public string? Loadout;
     [Entry("hit_pts")]
     public int Hitpoints;
     [Entry("nanobot_limit")]
