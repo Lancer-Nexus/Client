@@ -18,7 +18,9 @@ The Lancer Nexus Client is the MMO-oriented client fork of [LibreLancer](https:/
 
 The client targets the current .NET version used by the upstream project. Cluster features must remain optional behind configuration or capability negotiation so that standalone development and upstream synchronization continue to work.
 
-Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/renderer-roadmap.md). It records current normal-map, PBR, SMAA and particle-blur support alongside planned post-processing and lighting work.
+Client changes are maintained as patches in `patches/series`. After changing the patch stack, validate a fresh overlay with `python3 scripts/verify-lancer-nexus-overlay.py`; the LancerEdit Release build and NAP tests were verified against `origin/main` with patch 2122.
+
+Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/renderer-roadmap.md). The [graphics implementation plan](docs/graphics-implementation-plan.md) orders the NAP surface-map integration, renderer effects, and complete Vulkan backend work with explicit validation gates. It records current normal-map, PBR, SMAA and particle-blur support alongside planned post-processing and lighting work.
 
 ## Related repositories
 
@@ -28,6 +30,8 @@ Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/r
 
 See `AGENTS.md` for contribution and integration rules. Native Nexus adjustments are maintained in the patch series for `lancerdecode` and `blurgtext`; the build applies and verifies their pinned overlays before compiling. BlurgText disables FreeType SVG hooks only when the system FreeType API lacks them.
 
+The Linux x64 shader toolchain uses DXC 1.8.2502 so it builds on glibc 2.35 hosts. Windows keeps its DXC 1.9.2602 pin. After changing a DXC pin, relocate the cached `obj/dxc.tar.gz` and the DXC binary/libraries under `bin/builddeps` before running `./build.sh ShaderDependencies` to fetch the configured version.
+
 ## Shared Protocol
 
 The shared contracts are checked out in the `Protocol` submodule. Update it before MMO/client builds with:
@@ -36,7 +40,7 @@ The shared contracts are checked out in the `Protocol` submodule. Update it befo
 git submodule update --init --remote --merge Protocol
 ```
 
-CI performs the same update before the existing LibreLancer build. Standalone client builds remain possible when the cluster integration is disabled.
+CI checks out the committed `Protocol` submodule revision recursively so the build uses the version recorded by this repository. Standalone client builds remain possible when the cluster integration is disabled.
 
 Lancer Nexus client changes are carried by the patch series in `patches/series`. The root build orchestrator applies it before building; direct `./build.sh` runs the same idempotent patch applier when the overlay is present. The applier rejects partial or conflicting patch states instead of forcing them.
 
@@ -48,9 +52,13 @@ The Lancer Nexus collector stages Linux client builds with the `lancer` apphost 
 
 `NexusGatewayLogin` reads `client-version.json` from the running client release directory, POSTs `ClientVersionHello` before credentials, then requests placement with the authenticated session. The client connects to the assigned endpoint with the Gateway JoinTicket. A required update displays a prompt and exits with code 42 after acknowledgement. Missing or damaged local version metadata requests repair with exit code 43. The Updater validates signed NAP data packages, including their structure and content hashes, stages them with the client into one release and atomically activates the combined snapshot. The Client acknowledges startup after game data and its first UI state load; the Updater can restore the previous healthy release if that signal times out. On 2026-10-09, the Linux game reached its first UI state with the full game-data container mounted and loose `DATA` absent. Windows game runtime and live rollback behavior remain unverified.
 
-NAP V1 provides the `Nexus.Assets` reader/writer and `nexus-pack` CLI for `pack`, `inspect`, `verify`, overlay `diff` and `compact`. The Client and LLServer mount packages listed in the local `packages/active.json` snapshot after validating each package's path, size and SHA-256. The Updater stages required and selected signed `.nap` packages plus their dependency/override closure beside the client release and activates the combined snapshot. Download CI exercises a signed client `tar.zst` and NAP package from the DownloadServer through Updater hash and structure verification into one activated release. LancerEdit has Data-menu actions to pack a selected folder as NAP, unpack a verified NAP, and export an edited active snapshot. A synthetic Editor-path test verifies that packing a selected `DATA` folder and unpacking it preserves the complete relative file tree and bytes; 28/28 NAP asset tests pass. On 2026-10-09, a Linux LancerEdit GUI roundtrip packed a synthetic folder through the native dialogs, unpacked the resulting NAP through the Data menu, and reproduced all three paths and file contents byte-for-byte; CLI verification passed for all three entries. Windows LancerEdit behavior remains unverified. InterfaceEdit now mounts the verified active NAP snapshot and shares LancerEdit’s persistent writable workspace; focused VFS/workspace tests and Linux Release build pass. A 2026-10-09 Linux GUI smoke opened a synthetic project with an active one-file NAP, displayed mount/workspace status and opened the workspace in Nautilus; GUI save/restart behavior and Windows editor runtime remain unverified; the editor Data menu shows snapshot/workspace status and can open the workspace, and project-load/save failures appear in the editor; see `docs/asset-packages/interfaceedit-plan.md`. The dedicated Ubuntu/Windows NAP test workflow is committed, but its manual dispatch was rejected because GitHub reports Actions disabled for this repository; Windows NAP execution therefore remains unverified. See `docs/asset-packages/implementation-status.md`; package only assets you have rights to distribute.
+NAP V1 provides the `Nexus.Assets` reader/writer and `nexus-pack` CLI for `pack`, `inspect`, `verify`, overlay `diff` and `compact`. The Client and LLServer mount packages listed in the local `packages/active.json` snapshot after validating each package's path, size and SHA-256. The Updater stages required and selected signed `.nap` packages plus their dependency/override closure beside the client release and activates the combined snapshot. Download CI exercises a signed client `tar.zst` and NAP package from the DownloadServer through Updater hash and structure verification into one activated release. LancerEdit has Data-menu actions to pack a selected folder as NAP, unpack a verified NAP, and export an edited active snapshot. A synthetic Editor-path test verifies that packing a selected `DATA` folder and unpacking it preserves the complete relative file tree and bytes; 28/28 NAP asset tests pass. On 2026-10-09, a Linux LancerEdit GUI roundtrip packed a synthetic folder through the native dialogs, unpacked the resulting NAP through the Data menu, and reproduced all three paths and file contents byte-for-byte; CLI verification passed for all three entries. Windows LancerEdit behavior remains unverified. InterfaceEdit NAP mounting was removed during the upstream alignment in patch 2121; it currently uses loose game data. Its earlier mount/workspace GUI smoke applies to the pre-alignment overlay and must be repeated if that integration is restored. LancerEdit retains the NAP workspace, pack, unpack and export tools; see `docs/asset-packages/implementation-status.md`. The dedicated Ubuntu/Windows NAP test workflow is committed, but its manual dispatch was rejected because GitHub reports Actions disabled for this repository; Windows NAP execution therefore remains unverified. See `docs/asset-packages/implementation-status.md`; package only assets you have rights to distribute.
 
 ## Dedicated server runtime status
+
+LLServer can optionally load trusted source-recompiled FLHookCompat managed plugins. This feature is disabled by default and requires an LLServer build with `-p:EnableFlHookCompat=true`, plus `FlHookCompatEnabled: true`, Gateway `LoginUrl`, and `InstanceId` in the clustered server profile. Provision the public-key-only `trust-root.json` and place each assigned plugin under `flhook-plugins/<plugin-id>/` with `manifest-envelope.json`, `plugin.dll`, and optional `configuration.json`. Set `FlHookCompatPluginIds` and `FlHookCompatApprovedCapabilities` explicitly. The current plugin capability is `server.events.subscribe`; events are authenticated local account/character lifecycle and local system changes. Plugins run in-process and must be trusted first-party code.
+
+Optional Coordinator publishing is enabled with `FlHookCompatClusterEventsEnabled: true`; the server must be built with both `EnableClusterIntegration=true` and `EnableFlHookCompat=true`. Configure `CoordinatorQuicEndpoint`, `CoordinatorQuicServerName`, `ClusterAgentNodeId`, `CoordinatorQuicClientCertificate`, and `CoordinatorQuicCaCertificate`. The client certificate must be the Agent's mTLS identity (Client Authentication EKU and one DNS SAN matching `ClusterAgentNodeId`); its password is read from `LANCER_NEXUS_COORDINATOR_QUIC_CLIENT_CERT_PASSWORD`. Events enter a bounded worker queue before they are appended and fsynced to the durable JSONL outbox, then are retried over mTLS/QUIC until Coordinator returns a matching `Stored` or `Duplicate`. The acknowledged epoch/sequence cursor is written atomically to `FlHookCompatEventCursorFile`; the outbox defaults beside the server database and can be moved with `FlHookCompatEventOutboxFile`. The outbox preserves sequenced events across process restarts, fails closed on corrupt or missing pending history, and permits one LLServer process per outbox path. Runtime status sets `FlHookEventCaptureReady=false` and `IsReady=false` if the capture worker fails, its queue reaches 75% of capacity, or the queue overflows. Queue overflow is logged and fails capture closed; an abrupt process exit can lose events still waiting in memory. A maximum of 100,000 pending events and 256 MiB of journal data is enforced; operators must restore Coordinator connectivity before reaching either limit. Coordinator replay for downstream consumers and cluster command APIs remain open.
 
 `LLServer` can optionally publish an atomic JSON runtime snapshot for the host Agent. Set `RuntimeStatusFile`, `InstanceId`, `SystemId`, `InstanceEndpoint`, and `MaxPlayers` in its server configuration. `MaxPlayers` controls the listener limit and must match the Agent's `Agent__Instance__MaxPlayers`. The snapshot reports the actual listener running state and connected peers; it contains no credentials. Optionally set `DrainFlagFile` to a host-local path; while that file exists, the snapshot reports `IsDraining=true`, and the Coordinator stops assigning new sessions while existing sessions remain connected. The host lifecycle controller can enter or leave drain by creating or removing the flag file. Leave these fields unset for standalone deployments. The Agent treats missing or stale snapshots as not ready; LLServer removes the snapshot on a clean stop.
 
@@ -89,6 +97,12 @@ The active series contains six functional Client patches: Gateway and player tra
 
 LLServer accepts `SystemIds` to host a Nexus system group with one database, player limit and endpoint. `SystemId` remains the primary fallback. Jumps within the set stay local; jumps outside use Gateway transfer. `BindAddress` can restrict the UDP listener to a private IPv4 interface, and cluster mode disables the legacy discovery listener. The eight-group baseline is generated by Scripts after collection.
 
+For a deployable Cluster LLServer package, use `./build.sh --nexus-cluster-server LinuxDaily` from the Client checkout in the Lancer-Nexus workspace; this opts into `EnableClusterIntegration` and `EnableFlHookCompat` for LLServer publishing. The flag does not enable plugin execution.
+
+Cluster permission revision synchronization is opt-in at build time with `-p:EnableClusterIntegration=true`. Cluster instances require the per-instance `LANCER_NEXUS_GAME_INSTANCE_KEY` and the internal Redis `LANCER_NEXUS_PERMISSION_REDIS_ENDPOINT=host:port`. LLServer reports `IsReady=false` until it has subscribed to Redis, loaded and activated the current Gateway SQL permission snapshot, and received its revision ACK. Redis carries invalidations only; a disconnected listener makes the instance unready. Standalone builds remain independent of Cluster.
+
+Clustered character creation registers the exact display name and initial SaveGame with Gateway under the active account/session; a Gateway rejection rolls back the local compatibility row. LLServer loads the authoritative Gateway roster, reconstructs missing local cache rows only from validated Gateway snapshots, and deletes through Gateway's history-preserving tombstone before removing a local row. A legacy character without a Gateway snapshot is available only on instances that still have its local SQLite row; missing legacy state is omitted instead of replaced with a default pilot. After selection, LLServer acquires the fenced lease and loads the latest Gateway SaveGame snapshot. If no snapshot exists yet, it imports the matching local SQLite row once as revision 1. LLServer checkpoints the live SaveGame to Gateway every minute, persists explicit Freelancer saves, and writes a transferred SaveGame under the target lease fence after transfer commit. Gateway validates each read and write against the active instance, session, lease token and version. On normal disconnect, LLServer confirms the final Gateway snapshot before releasing the exact session, token and lease version; if persistence or release fails, the lease remains active until expiry. On graceful `StopServer`, LLServer rejects new logins, drains active login work, pauses world simulation, captures each active leased character on the simulation loop, and waits for the final Gateway snapshot write before stopping the loop. Characters already in transfer use the transfer snapshot protocol. A forced process kill cannot run the shutdown checkpoint; local SQLite remains a compatibility/bootstrap cache, not the cluster persistence authority.
+
 ## NPC retirement recovery infrastructure
 
 Patch 1126 adds a durable background retirement outbox under the configured NPC
@@ -112,3 +126,51 @@ The checker requires Python 3 and Git; it does not initialize or fetch submodule
 before writing fingerprints. Use normal patch application for a fresh checkout;
 recording an incomplete overlay fails and preserves the previous marker. Checker
 tests run with `python3 -m unittest discover -s scripts/tests`.
+
+## Shader resource ownership
+
+`Shader` and `ShaderBundle` implement `IDisposable`; creation, use and release
+must occur on the owning render thread. RenderContext tracks every created
+shader, so a forgotten bundle remains owned until `DisposeShaders()` releases
+all remaining programs and uniform buffers. SDL2/SDL3 normal cleanup calls this
+before native context shutdown, including when the application cleanup hook
+throws. This method closes the shader scope; it does not dispose all other
+render resources. See [the shader lifecycle validation](docs/shader-lifecycle.md).
+Headless lifecycle tests also initialize the native text engine; make the native
+libraries produced by the supported build available on the library search path.
+
+## Runtime tangent geometry
+
+The engine now references the existing `extern/SimpleMesh/SimpleMesh` project
+for managed MikkTSpace. Initialize that submodule before building the client;
+its assembly must be included with the runtime files. `VMeshTangentBuilder`
+creates a separate per-draw FVF3/FVF4 buffer from NORMAL+TEX1/TEX2 data and
+preserves source assets. Authored TEX3/TEX4 data remains untouched. Tangent
+geometry is built asynchronously per VMesh draw and cached as a separate GPU
+resource. The opt-in Surface normal-map setting supports authored FVF3/FVF4 and
+generated tangents from VMesh NORMAL+TEX1/TEX2 layouts. See
+[the tangent validation](docs/vmesh-tangents.md).
+
+## Explicit Surface GPU uploads
+
+`SurfaceGpuTextureCache` shares supplemental uploads by library file and node,
+and enforces a 256 MiB logical residency budget per resource manager across
+active and fence-retiring entries. `surface_normal_maps` is opt-in and currently
+applies to authored FVF3/FVF4 and generated VMesh tangents from NORMAL+TEX1/TEX2;
+each draw holds a GPU lease only for its execution. Tangentenvertex-Residencybudget, DFM-Tangenten and retail NAP visual validation
+remain open.
+[Upload and BC5 sampler validation](docs/surface-gpu-upload.md).
+
+## GPU frame retirement
+
+`RenderContext.RetireAfterFrame` batches release callbacks after the current
+frame's last commands. OpenGL waits for a fence, or uses a synchronous fallback
+without sync support. Normal shutdown drains pending releases before shaders
+and native context shutdown. `SurfaceGpuTexture.RetireAfterFrame` marks its scope
+unavailable immediately and delays physical Dispose; later Dispose cannot bypass
+the fence. [Validation and limits](docs/gpu-frame-retirement.md).
+
+
+### Events participant presence
+
+Cluster LLServer instances can report registered event participants who are actively present. Set `EventsUrl` in `llserver.json` and provide `LANCER_NEXUS_EVENTS_INSTANCE_KEY` through the protected service environment. The key must match the Events service key registered for the same `InstanceId` and contain at least 32 UTF-8 bytes. The optional poller is disabled when `EventsUrl` is unset and requires a build with `EnableClusterIntegration=true`. It reads only assignments returned to its authenticated instance and reports `Present` only when the roster's account/character pair matches a live player with a current Gateway lease in the assigned system and no transfer or shutdown freeze. Withdrawals, disqualification and result export remain separate operator/event workflows. Configure a private HTTPS URL; loopback HTTP is allowed only for local development. Never put the Events key in `llserver.json` or logs.

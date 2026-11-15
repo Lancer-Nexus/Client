@@ -64,7 +64,7 @@ See [the Administration permission system guide](../Administration/docs/permissi
 
 ## Nexus baseline system groups
 
-The base Nexus topology uses eight game instances, one per group: BR01-BR06 (`br-01`), BW01-BW10 (`bw-01`), EW01-EW05 (`ew-01`), IW01-IW06 (`iw-01`), KU01-KU06 (`ku-01`), LI01-LI05 (`li-01`), RH01-RH05 (`rh-01`), and `mixed-01` for all remaining registered systems. System nicknames are compared case insensitively and emitted lowercase. Folder names are not always world nicknames: `fp7` contains `fp7_system`; `intro` and `miners` are asset directories, not registered worlds.
+The base Nexus topology uses nine game instances, one per group: BR01-BR22 (`br-01`), BW01-BW71 (`bw-01`), EW01-EW105 (`ew-01`), HI01-HI22 (`hi-01`), IW01-IW13 (`iw-01`), KU01-KU17 (`ku-01`), LI01-LI18 (`li-01`), RH01-RH12 (`rh-01`), and `mixed-01` for all remaining registered systems (fp7_system, no01, st01-st39). System nicknames are compared case insensitively and emitted lowercase. Folder names are not always world nicknames: `fp7` contains `fp7_system`. The canonical inventory and generator belong to Scripts (`config/nexus-baseline.json`, `bin/prepare-nexus-baseline.py`). Current inventory: 132 worlds in 132 system directories (Discovery 4.85.3, commit 065a00a). The raw SYSTEMS/ folder count is 159; case-insensitive deduplication yields 132 unique entries, all registered. Local default UDP ports are 26000-26008 on 127.0.0.1, 200 players per instance. These are prepared configurations, not automatically started production services. The old two-instance E2E topology is separate. Never remap an existing character lease just to adopt the baseline IDs.
 LLServer SystemIds defines owned worlds; SystemId is the primary fallback. Travel within the owned set remains a local system jump; travel to another group uses the fenced Gateway transfer. Runtime status must publish the entire set. The new BindAddress setting binds the game listener privately; cluster servers do not open the legacy discovery listener. Keep these changes patch-only.
 
 ## NPC retirement integration
@@ -123,6 +123,16 @@ LLServer SystemIds defines owned worlds; SystemId is the primary fallback. Trave
   copies or large Ghidra project databases into Git.
 - Project bootstrap and export conventions are documented in
   `/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/README.md`.
+- Use the local REA MCP server as the standard agent workflow for reverse
+  engineering original Freelancer executables, DLLs, and binary-format evidence.
+  Its Ghidra provider is configured from
+  `/home/masterbee/Tools/ghidra_12.1.4_PUBLIC`; REA itself is checked out at
+  `/home/masterbee/Dokumente/GitHub/rea`. After registration, restart Codex so
+  its tools are available. Use the read-only analysis workflows for original
+  binaries and retain the source path, SHA-256, tool/provider version, addresses,
+  and supporting bytes or asset evidence in the project notes. Do not infer an
+  asset-format rule from a decompiler result alone; verify it against the
+  original file and runtime/client behavior. Keep retail inputs read-only.
 
 ## Restart-time ambient NPC recovery
 
@@ -237,6 +247,7 @@ in older audit documents refer to Git history.
   - `--render-nebulae=on|off` → `render_nebulae`.
   - `--render-starsphere=on|off` → `render_starsphere`.
   - `--render-sun-lens-glow=on|off` → `render_sun_lens_glow`.
+  - `--render-sun-lens-flare=on|off` → `render_sun_lens_flare` (retail `[LensFlare]` bead renderer; independent of lens glow).
   - `--render-sun-ambient=on|off` → `render_sun_ambient` (opt-in diffuse tint from locally weighted persistent system-light colors; off by default).
   - `--render-sun-ambient-strength=0..1` → `render_sun_ambient_strength` (finite invariant-culture tint blend; default 0.25; validated in config and adjustable in Effects options).
   - `--render-hdr-exposure=-4..4` → `render_hdr_exposure` (finite EV exposure compensation; default 0)
@@ -258,10 +269,21 @@ in older audit documents refer to Git history.
   - `--render-weapon-muzzle-lights=on|off` → `render_weapon_muzzle_lights` (controls weapon `light_anim` muzzle lights independently of transient effect lights).
   - `--render-antialias=none|smaa-low|smaa-medium|smaa-high|smaa-ultra|msaa-2x|msaa-4x|msaa-8x` → `antialias`.
   - `--render-anisotropy=0|2|4|8|16` → `anisotropy`.
+- Renderer profile capture accepts `--render-profile-capture=on|off|armed`.
+  `armed` enables GPU timing but waits for F9 before recording its 300 frames;
+  in single-player, press F1 to pause the scene and wait for the chase camera to
+  settle first. In this mode F1 is handled even when the game UI has keyboard
+  focus, and F9 refuses to start until the single-player simulation is paused.
+  Keep the pause-menu state consistent across comparisons.
 - `--invulnerable=on|off` applies only to the local player on the embedded
   single-player server. `on` is rejected in Gateway/cluster mode; it is a test
   aid and does not grant invulnerability to remote multiplayer players.
-- Boolean controls accept only `on` or `off`. Surface profile selects the
+- For standalone renderer smoke/profile runs started with `--new-game` or
+  `--load-save`, pass `--invulnerable=on` so player damage does not end the
+  scene capture early. Omit it when testing damage/death behavior; it is not
+  available in Gateway/cluster mode.
+- Boolean renderer controls accept only `on` or `off`; profile capture also
+  accepts `armed`. Surface profile selects the
   material-map quality preset; anti-aliasing and anisotropy remain subject to
   backend and hardware support. Do not document controls without a runtime
   setting and parser entry. The dynamic-light budget accepts only its listed
