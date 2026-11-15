@@ -57,6 +57,20 @@ Dafür nötig (Commit `afff3a4a7`):
 - Audio-Einträge mit `.wav` fallen auf das von Discovery gelieferte `.ogg` zurück.
 - `AttachedSound.Play` stürzt bei fehlender Audiodatei nicht mehr ab.
 
+## NAP-Paket-Beleg (aktiver Snapshot, keine losen Daten)
+
+`hi02-nap-packages.png` / `client-nap-run.log`: Client läuft **ausschließlich aus
+`.nap`-Paketen** über `packages/active.json` (kein `data/`-Verzeichnis).
+
+- 12 Datenklassen mit `nexus-pack pack` gebaut und jede mit `nexus-pack verify`
+  vollständig geprüft (Effects 788, Equipment 4, Material 413, Mission 217,
+  Models 2938, Script 1568, Sounds 1852, Surface 54, System 9, UI 1272,
+  Video 3, World 2984 Einträge; ~4,99 GB).
+- Resource-DLLs aus `Data/NAP/Runtime` lose im App-Verzeichnis (müssen ladbar sein).
+- Ergebnis: `Finished loading game data`, `UI: Interface loaded`,
+  `Entering system Hi02`, **0 Errors, 0 Crashes, 5 benigne Warnungen**,
+  FPS ≈ 180, Szene gerendert.
+
 ## Reproduktion
 
 Staging aus `Data/SDK` + `Data/NAP` in ein Client-`data` (case-gefaltet,
