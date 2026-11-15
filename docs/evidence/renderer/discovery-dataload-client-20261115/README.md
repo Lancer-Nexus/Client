@@ -28,12 +28,12 @@ Spielerschiff, HUD/Targets, Kampf-Laser und das Debug-Overlay (FPS ~180).
 ## Befunde
 
 - Der Client lädt die neue Basis vollständig und betritt ein Discovery-System.
-- Nach den additiven Schema-Feldern (Commit `4fc9887eb`) sinken die
-  Ini-Warnungen im Client von 143 auf 9 (nur Perf-Hinweise, Sonnen-Sphäre,
-  Datenduplikate und ein Pilot-GunBlock), 0 Exceptions.
+- Nach den additiven Schema-Feldern (Commit `4fc9887eb`) und dem Sph-Fix
+  (Commit `2e3904b35`) sinken die Warnungen im Client von 143 auf 6 (nur
+  Perf-Hinweise, Datenduplikate und ein Pilot-GunBlock), 0 Exceptions.
 - Ohne `--invulnerable=on` stirbt der Spieler in Hi02 („You are dead") — erwartbar.
-- Warnung `Sph: data/solar/suns/sun.sph does not contain all 6 sides`
-  (Starsphere-Asset, nicht konfigurationsbedingt).
+- `solar/suns/sun.sph` hat nur eine Seite (`M0`) und wird jetzt als
+  Ein-Material-Kugel gerendert; die frühere „6 Seiten"-Warnung entfällt.
 - **Robustheitsfix** (Commit `1b167b6c9`): nicht auflösbare Mission-NPCs
   (unbekanntes `ShipArch` oder Loadout aus Discovery-Daten) werden mit Warnung
   übersprungen statt mit `NullReferenceException` in `NPCManager.DoSpawn` zu
