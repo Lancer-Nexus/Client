@@ -51,6 +51,27 @@ def verify(root):
         return reference
 
     targets = {}
+
+    def add_patch_paths(paths, patch):
+        for line in patch.read_text().splitlines():
+            if line.startswith("diff --git "):
+                parts = shlex.split(line)
+                candidates = [parts[3]]
+            elif line.startswith(("--- ", "+++ ")):
+                parts = shlex.split(line)
+                candidates = [parts[1]]
+            else:
+                continue
+            for path in candidates:
+                if path == "/dev/null":
+                    continue
+                if not path.startswith(("a/", "b/")):
+                    raise ValueError(f"Unsupported patch path in {patch.name}")
+                path = PurePosixPath(path[2:])
+                if path.is_absolute() or ".." in path.parts or not path.parts:
+                    raise ValueError(f"Unsafe patch path in {patch.name}")
+                paths.add(path.as_posix())
+
     for line in (root / "patches/series").read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -58,7 +79,9 @@ def verify(root):
         if target not in ("client", "protocol", "lancerdecode", "blurgtext"):
             raise ValueError(f"Unknown patch target: {target}")
         patch = root / "patches" / filename
-        targets.setdefault(target, []).append((patch, patch_paths(patch)))
+        paths = set()
+        add_patch_paths(paths, patch)
+        targets.setdefault(target, []).append((patch, paths))
 
     mismatches = []
     checked = 0
