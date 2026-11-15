@@ -935,3 +935,7 @@ jump-gate route.
 | 2952 | Verify skinned DFM UV1 MaterialAnim with a real SDL_GPU NAP draw |
 
 | 2953 | Audit retail CMP MaterialAnim MAKeys data and correct the renderer TODO |
+
+| 2961 | Sync Gateway session refresh and current Nexus system inventory |
+
+| 2962 | Preserve retail CMP MaterialAnim MAKeys during parsing |
