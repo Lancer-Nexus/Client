@@ -82,6 +82,19 @@ public class FreelancerData
     public NavmapIni? Navmap = null!; //Extension
     public NPCShipIni? NPCShips;
     public PilotsIni Pilots = null!;
+
+    // Discovery renamed several retail snake_case files to CamelCase without
+    // underscores (pilots_story.ini -> PilotsStory.ini). The VFS is
+    // case-insensitive but not underscore-insensitive, so prefer the Discovery
+    // name and fall back to the retail one.
+    private string? DataFile(string discovery, string retail)
+    {
+        var preferred = Freelancer.DataPath + discovery;
+        if (VFS.FileExists(preferred))
+            return preferred;
+        var fallback = Freelancer.DataPath + retail;
+        return VFS.FileExists(fallback) ? fallback : null;
+    }
     public StateGraphDb StateGraphDb = null!;
     public KeymapIni Keymap = null!;
     public KeyListIni KeyList = null!;
@@ -181,9 +194,10 @@ public class FreelancerData
         Run(() =>
         {
             SpecificNPCs = new SpecificNPCIni();
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\specific_npc.ini"))
+            var specificNpc = DataFile("MISSIONS\\SpecificNpc.ini", "MISSIONS\\specific_npc.ini");
+            if (specificNpc != null)
             {
-                SpecificNPCs.AddFile(Freelancer.DataPath + "MISSIONS\\specific_npc.ini", VFS, stringPool);
+                SpecificNPCs.AddFile(specificNpc, VFS, stringPool);
             }
         });
         Run(() =>
@@ -200,13 +214,15 @@ public class FreelancerData
         Run(() =>
         {
             Pilots = new PilotsIni();
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_population.ini"))
+            var population = DataFile("MISSIONS\\PilotsPopulation.ini", "MISSIONS\\pilots_population.ini");
+            if (population != null)
             {
-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_population.ini", VFS, stringPool);
+                Pilots.AddFile(population, VFS, stringPool);
             }
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_story.ini"))
+            var story = DataFile("MISSIONS\\PilotsStory.ini", "MISSIONS\\pilots_story.ini");
+            if (story != null)
             {
-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_story.ini", VFS, stringPool);
+                Pilots.AddFile(story, VFS, stringPool);
             }
         });
         //Graphs
@@ -316,9 +332,10 @@ public class FreelancerData
         });
         Run(() =>
         {
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\voice_properties.ini"))
+            var voice = DataFile("MISSIONS\\VoiceProperties.ini", "MISSIONS\\voice_properties.ini");
+            if (voice != null)
             {
-                MsnVoiceProps.AddIni(Freelancer.DataPath + "MISSIONS\\voice_properties.ini", VFS, stringPool);
+                MsnVoiceProps.AddIni(voice, VFS, stringPool);
             }
         });
         Run(() =>
@@ -399,7 +416,11 @@ public class FreelancerData
         Run(() =>
         {
             FactionProps = new FactionPropIni();
-            FactionProps.AddFile(Freelancer.DataPath + "missions\\faction_prop.ini", VFS, stringPool);
+            var factionProp = DataFile("missions\\FactionProp.ini", "missions\\faction_prop.ini");
+            if (factionProp != null)
+            {
+                FactionProps.AddFile(factionProp, VFS, stringPool);
+            }
         });
         Run(() =>
         {
