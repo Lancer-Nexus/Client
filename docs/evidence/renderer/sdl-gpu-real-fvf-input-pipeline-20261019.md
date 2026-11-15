@@ -28,21 +28,21 @@ hardware compatibility claim.
 
 Release build (`net10.0`, .NET SDK/runtime rooted at `/opt/dotnet-10`):
 
-```text
+```plaintext
 dotnet build src/lancer/lancer.csproj -c Release --no-restore -p:UseSharedCompilation=false
 Build succeeded. 0 errors.
 ```
 
 Focused vertex-layout tests:
 
-```text
+```plaintext
 dotnet test src/LibreLancer.Tests/LibreLancer.Tests.csproj --no-restore -p:UseSharedCompilation=false --filter FullyQualifiedName~SDL3GpuVertexInputLayoutTests
 Passed: 3, Failed: 0, Skipped: 0.
 ```
 
 Production pipeline audit on the available Vulkan/Intel Haswell SDL_GPU driver:
 
-```text
+```plaintext
 SDL_GPU_DRIVER=vulkan dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-production-pipeline-audit
 SDL_GPU production pipeline audit passed: 25 bundles, 3487 pipelines created and released.
 ```
@@ -53,7 +53,7 @@ The other 21 bundles still use reflected packed audit inputs.
 
 Production PBR draw and pixel readback on the same driver:
 
-```text
+```plaintext
 SDL_GPU_DRIVER=vulkan dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
 Using production Freelancer FVF input declaration: stride=32, attributes=3.
 Presented SDL_GPU BC5 normal-mapped scene through an RGBA16F target and depth-tested pass at 640x360; center pixel (226, 214, 230, 255), production PBR pixel (148, 78, 0, 255), visible-shadow pixel (54, 33, 9, 255), and shadowed PBR pixel (0, 0, 0, 255) passed.

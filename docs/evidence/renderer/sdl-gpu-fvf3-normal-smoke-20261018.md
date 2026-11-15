@@ -2,7 +2,7 @@
 
 ## Lauf
 
-```text
+```plaintext
 DOTNET_ROOT=/opt/dotnet-10 /opt/dotnet-10/dotnet build src/lancer/lancer.csproj -c Release --no-restore -p:UseSharedCompilation=false
 DOTNET_ROOT=/opt/dotnet-10 /opt/dotnet-10/dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
 ```

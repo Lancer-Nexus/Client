@@ -174,9 +174,10 @@ OpenGL als `GL_COMPRESSED_RED_RGTC1_EXT`, also als lineare Einkanaltextur.
 
 Der Test verwendet `uv=0` und `pbr_uv=0`. Roughness/Metallic können nun
 unabhängig von Normalmap und Tangentenbasis UV0 oder UV1 verwenden; fehlt
-`pbr_uv`, bleibt das bisherige gemeinsame Verhalten erhalten. Der UV1-Pfad mit
-nichtidentischer `MaterialAnim` ist noch nicht in einem Retail-GPU-Draw
-abgenommen.
+`pbr_uv`, bleibt das bisherige gemeinsame Verhalten erhalten. Der UV1-Pfad mit nichtidentischer `MaterialAnim` ist inzwischen im echten
+SDL_GPU-Draw mit NAP-Geometrie und Retail-Texturen geprüft; der UV1-Kanal wird
+dabei diagnostisch erzwungen. Die originalen CMP-`MAKeys` und die Retail-
+Zeit-/Loop-Auswertung bleiben offen; siehe [Inventar](evidence/renderer/cmp-materialanim-ma-keys-audit-20261101.md).
 
 ## LancerEdit Model Viewer: PBR-Cubemap-Prototyp
 

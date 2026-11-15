@@ -16,7 +16,7 @@
 
 Result:
 
-```text
+```plaintext
 OpenGL Texture2D.GetData passed mip-level, region, offset/count, bounds, and pixel checks.
 ```
 

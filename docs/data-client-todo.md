@@ -51,17 +51,26 @@ Quelle: [Data/TODO-asteroiden.md](../../Data/TODO-asteroiden.md)
 - [x] Codepfad für Feldwerte, Billboards, Band und Exclusion-Zonen von Schema
   über `GameItemDb` bis Renderer/Komponente geprüft. `fill_dist`,
   `empty_cube_frequency`, Farben, Billboard-`start_dist` und
-  `fade_dist_percent` werden verwendet; `Band.render_parts`/`fade` werden
-  gespeichert, aber nicht gerendert. `ExclusionBand`, mehrere Band-/Billboard-
-  Felder sowie die Exclusion-Steuerflags sind derzeit nicht oder nur teilweise
+  `fade_dist_percent` werden verwendet. Retail nutzt `Band.render_parts` und
+  `Band.fade` beim Aufbau der Ringgeometrie; der Client bildet
+  `render_parts` nun als zusammenhängende Draw-Bereiche des festen
+  20-seitigen Zylinders ab, verwendet aber `fade` noch nicht. Retail speichert
+  `ExclusionBand` als separates zonengebundenes Objekt und rendert es über
+  dieselbe Bandroutine, sobald dessen Partbereich an der Reihe ist. Der Client
+  überträgt Exclusion-Bänder nun zonengebunden ins Laufzeitmodell und zeichnet
+  sie mit dem vorhandenen Zylinderpfad. `render_parts` partitioniert die festen
+  Zylinderseiten bereits; Retail-Segmentauflösung, Frame-Partauswahl und `fade`
+  sind weiter nicht nachgebildet. Mehrere Band-/Billboard-Felder
+  sowie weitere Exclusion-Steuerwerte sind nicht oder nur teilweise
   angebunden. Details stehen im [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung).
 - [x] Retail-Statikabgleich der Exclusion-Zonen in `common.dll`: der Feldparser
   verknüpft Universe-Zonen und übernimmt getrennte Einstellungen für
   Billboards, dynamische Asteroiden, Billboard-Anzahl und Würfelhäufigkeit.
   Der Retail-Manager besitzt getrennte Abfragen für Billboard-, dynamische,
   Client- und Common-Asteroiden. Zonen-`empty_cube_frequency` wird inzwischen
-  für sichtbare und physische Würfel angewendet, wenn alle überlappenden Zonen
-  denselben Wert setzen; Zonen ohne Wert sperren Würfel weiterhin.
+  für sichtbare und physische Würfel nach Retail-Priorität angewendet:
+  überlappende Zonen werden in Ladefolge ausgewertet, ein fehlender Wert sperrt
+  sofort und spätere gültige Treffer überschreiben den vorherigen Wert.
   `exclude_dynamic_asteroids` wird für Sphere-/Ellipsoid-Zonen innerhalb der
   Retail-Grenze von 100 Einheiten zur Zonenfläche berücksichtigt. Der Client-
   Asteroid-Aufruf (Kategorie 0) und Billboard-Aufruf (Kategorie 2) sind statisch
@@ -80,10 +89,11 @@ Quelle: [Data/TODO-asteroiden.md](../../Data/TODO-asteroiden.md)
   Common-Asteroid-Würfel wenden den letzten passenden zonalen Dichtewert an;
   negative Werte schließen den Würfel aus. Die Auswahl nutzt einen stabilen
   Positionshash als deterministische Näherung, die Retail-Zufallsfolge ist
-  nicht bekannt. Die Client-Asteroid-Grenze basiert im Retail-Loader auf
-  Feldgrößen-/Skalenwerten, ihre genaue Formel bleibt offen. Weitere indirekte
-  Aufrufstellen, überlappende `empty_cube_frequency`-Priorität und sichtbare
-  Laufzeitparität sind ebenfalls offen. [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
+  nicht bekannt. Der Retail-Manager startet mit einem Client-Asteroiden-
+  Cutoff von 1.000 Einheiten; ob der aktive Ladepfad diesen Wert überschreibt,
+  ist noch offen. Weitere indirekte
+  Aufrufstellen und sichtbare Laufzeitparität sind weiterhin offen.
+  [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
 - [x] Retail-Laufzeitbaseline für BR01 Cornwall aufgenommen: ein isolierter
   Debug-Client mit temporär missionsfreiem Startsave betrat das Zentrum des
   Asteroidenfelds und zeigte Asteroiden in der Szene. Log, Warnungen und
@@ -139,12 +149,16 @@ Quelle: [Data/TODO-asteroiden.md](../../Data/TODO-asteroiden.md)
   Build bestehen; ein frischer NAP-Start erreicht `FP7_system` ohne die früheren
   `particle_effect`-Parsewarnungen. Ein sichtbarer Asteroidenfeld-Laufzeittest
   bleibt offen. `explosion_impulse` wird weiterhin nicht übernommen.
-- [x] Retail-Binärpfad für `particle_effect` identifiziert: Ghidra findet in
-  `Freelancer.exe` den Parser `FUN_00408cd0` bei `0x00408cd0`; er liest den
-  Effektwert, bildet eine ID und speichert sie im Objekt. Das belegt das Parsen,
-  aber noch nicht, wann oder ob dieser Effekt abgespielt wird. Für
-  `explosion_impulse` fand die Literalsuche in den installierten EXE/DLLs keinen
-  direkten Treffer; das allein beweist nicht, dass der Schlüssel ignoriert wird.
+- [x] Retail-Binärpfad für `particle_effect` genauer verfolgt: `Freelancer.exe`
+  liest den Wert in `FUN_00408cd0`, wandelt ihn mit `CreateID` um und speichert
+  die ID bei Objekt-Offset `+0x54`; ein Byte bei `+0x58` markiert den geparsten
+  Wert. `FUN_00408d20` erkennt anschließend `Archetype::CliDynamicAsteroid`
+  und kopiert beide Felder in die Objektkopie. Das bestätigt Parsing und
+  Weitergabe, aber keinen Effektaufruf bei Beschädigung oder Zerstörung.
+  Für `explosion_impulse` fand die Literalsuche in den installierten EXE/DLLs
+  keinen direkten Treffer; das allein beweist nicht, dass der Schlüssel
+  ignoriert wird. Details und Evidence-IDs:
+  [Retail-Asteroiden-Partikelspur](evidence/renderer/dynamic-asteroid-particle-retail-static-20261030.md).
 - [ ] Minenexplosion und Zerstörung dynamischer Asteroiden im Originalspiel
   gezielt beobachten und mit dem Client vergleichen. Der `particle_effect`-
   Eintrag wird jetzt bis zum Renderer ausgeführt; Retail-Parität und sichtbarer
@@ -156,10 +170,11 @@ Quelle: [Data/TODO-asteroiden.md](../../Data/TODO-asteroiden.md)
   zum Clientpfad geprüft. Weder Retail-DATA noch SDK-System-/Asteroiden-INIs
   referenzieren `solar/asteroids/Shapes.ini`; auch ihre 15 Shape-Namen werden
   außerhalb der Datei nicht verwendet. Der aktuelle Datenbestand aktiviert
-  diesen Fehler daher nicht. Würde eine Konfiguration diese Shapes verwenden,
-  kann der fehlende Textureintrag im Billboard-Renderer zu einer
-  Nullreferenz führen. Die Retail-Laufzeitbaseline BR01 benutzt
-  `RockShapes.ini` und prüft diesen Sonderfall nicht.
+  diesen Fehler daher nicht. Der Billboard-Renderer überspringt nun das Feld,
+  wenn die konfigurierte Textur fehlt, und protokolliert dafür einmalig eine
+  Warnung statt einer Nullreferenz. Die Retail-Laufzeitbaseline BR01 benutzt
+  `RockShapes.ini`; der Sonderfall konnte dort nicht visuell reproduziert
+  werden.
 - [ ] Falls Data eine aktive Konfiguration für `Shapes.ini` ergänzt, den
   betroffenen Client-Lauf reproduzieren. Textur ersetzen oder SDK-Verweis
   ändern bleibt eine Entscheidung und Änderung im Data-Repository.
@@ -474,3 +489,171 @@ dupliziert:
 - [Musik](../../Data/TODO-musik.md)
 - [Solar und Nebel](../../Data/TODO-solar.md)
 - [Video](../../Data/TODO-video.md)
+
+### SDL3 für Datenzugriffe und Audio
+
+- [x] Lose Dateien des Verzeichnis-VFS über `SDL_IOStream` öffnen, wenn SDL3
+  verfügbar ist; Werkzeuge und Umgebungen ohne SDL3 behalten den normalen
+  `FileStream`-Fallback. NAP-/ZIP-/LRPK-Anbieter liefern weiterhin normale
+  seekbare .NET-Streams und funktionieren unabhängig vom SDL-Fensterbackend.
+- [x] Datei-basierte SDL3-IO-Abdeckung abgeglichen: lose Verzeichnisdateien,
+  ZIP-/LRPK-Containerdateien und mehrere standalone Data-Leser öffnen über
+  `SDLIOStream`; Seek und Lebensdauer bleiben an der gemeinsamen .NET-Stream-
+  Grenze. `Nexus.Assets` akzeptiert einen optionalen Stream-Provider; Client,
+  LancerEdit und NAP-Diagnosen reichen `SDLIOStream.OpenRead` bis zum
+  chunkweisen NAP-Payload-Lesen durch, während Server und Packaging-CLI ihren
+  `FileStream`-Standard behalten. Der aktive Manifest- und NAP-Payloadpfad
+  wurde mit einem verifizierten QA-Paket geprüft. Das Client-Keymap-Format liest
+  und schreibt jetzt ebenfalls über `SDLIOStream`, mit `FileStream`-Fallback
+  außerhalb von SDL3 und unveränderter UTF-8-/Truncate-Semantik. Der synthetische
+  Vergleich zeigt bei großen
+  sequentiellen Reads Gleichstand, bei zufälligen Reads aber Nachteile für
+  SDLIOStream; weitere Umstellungen brauchen daher einen konkreten Verbraucher.
+  Spielstanddateien (`FlCodec`) lesen und schreiben sowie dateibasierte INI-
+  Ausgaben (`IniWriter.WriteIniFile`) verwenden nun ebenfalls SDL_IOStream mit
+  dem gleichen .NET-Fallback.
+  Die Client-Spielstand-Loads, der THN-Decompiler und Interface-XML-Leser nutzen
+  nun ebenfalls die SDL3-IO-Brücke; bytebasierte APIs puffern ihre Daten wie
+  zuvor vollständig im Speicher.
+  Die Linux-Fontconfig-Schrift und macOS-Monospace-Schrift werden ebenfalls
+  mit `SDLIOStream.ReadAllBytes` geladen.
+  Die synchronen Dateiimporte/-exporte von LancerEdit, ContentEdit und
+  InterfaceEdit nutzen SDLIOStream für Editor-Konfigurationen, UTF-/THN-/Text-
+  dateien, Audio-/Texturimporte und LRPK-/Modell-/UI-Ressourcen. Die FRC-
+  Textdekodierung behält ihren Windows-1252-Fallback über eine
+  Encoding-Variante von `SDLIOStream.ReadAllText`. Screenshot-PNGs und
+  Renderer-Profil-CSV werden ebenfalls
+  synchron über SDLIOStream geschrieben. Asynchrone Updater-Downloads,
+  asynchrone Tiefen-Readbacks und atomare `CreateNew`-Statusdateien behalten
+  ihre .NET-Stream-Pfade, da SDLIOStream dafür keine gleichwertigen
+  asynchronen beziehungsweise exklusiven Erstellungsmodi bereitstellt.
+  Screenshotordner werden unter SDL3 über `SDL_GetUserFolder(Pictures)`
+  bestimmt; ohne SDL3 greift weiterhin `Environment.SpecialFolder.MyPictures`.
+  Zentrale Client-Ordnerprüfungen und -erstellungen (Screenshots,
+  Spielstände und Capture-Ausgaben) nutzen nun `SDL_GetPathInfo` und
+  `SDL_CreateDirectory`; fehlende SDL3-Dateisystem-APIs fallen auf .NET zurück.
+  Das portable Client-Basisverzeichnis nutzt `SDL_GetBasePath` und fällt ohne
+  SDL3 auf den bisherigen Prozesspfad zurück. Paket-/Runtime-Dateien bleiben
+  an `AppContext.BaseDirectory` gebunden.
+  Das `lleditscript`-Werkzeug nutzt SDLIOStream nun auch für Skripte,
+  Assemblies und seinen synchronen Kompiliercache; die Renderer-Diagnose lädt
+  direkte DFM-/VMesh-Dateien über denselben Streampfad. SDL_GPU-Smoke-Captures
+  werden ebenfalls über SDLIOStream ausgegeben. Datei-Existenzprüfungen des
+  losen VFS sowie der Spielkonfiguration und Keymap verwenden unter SDL3 nun
+  `SDL_GetPathInfo`; ohne SDL3 oder bei älteren Laufzeitbibliotheken greifen sie
+  auf .NET zurück. Die flache Datei- und Verzeichnisauflistung des losen VFS
+  verwendet nun `SDL_EnumerateDirectory` mit `SDL_GetPathInfo` zur
+  Unterscheidung der Einträge; ältere SDL3-Laufzeiten und Umgebungen ohne SDL3
+  fallen auf .NET zurück. Der rekursive case-insensitive Cache nutzt nun die
+  SDL3-Auflistungshelfer; `File.GetAttributes` bleibt gezielt für die
+  Reparse-Point-Entscheidung zuständig. Savegame-Auflistung
+  und -Löschung laufen ebenfalls über SDL3 mit .NET-Fallback; die `.sur`-
+  Existenzprüfung verwendet das VFS statt des Host-Dateisystems.
+- [x] SDL3-Verzeichnisauflistung und .NET-Fallback mit gemischtem Inhalt,
+  leerem Ordner, Dateitypen und case-insensitiven VFS-Pfaden im Linux-Release-
+  Client geprüft. Beide Pfade lieferten dieselben erwarteten Einträge; der
+  SDL3-Lauf verwendete `SDLIOStream`, der Fallback `FileStream`. Das bestätigt
+  keine native case-insensitive Dateisystemsemantik und prüft nicht den
+  rekursiven `SysFolder`-Cache. [Laufzeitprotokoll](evidence/renderer/sdl3-directory-enumeration-smoke-20261101.md)
+- [ ] SDL3-Verzeichnisauflistung auf einem nativen case-insensitiven
+  Dateisystem abnehmen. Die rekursive `SysFolder`-Auflistung und das Stoppen an
+  Verzeichnis-Reparse-Points wurden auf Linux mit dem fokussierten Testlauf
+  geprüft; siehe [Ergebnis](evidence/renderer/sdl3-recursive-sysfolder-20261101.md).
+- [x] SDL3-Audio-Machbarkeit für `AudioManager` untersucht: Decoder-Streaming,
+  Loop-Replay, Mehrquellenmix sowie Stream-Gain/Mute sind als SDL3-Proben
+  bestätigt. Die produktive SDL3-Routen-, Loop-, Spatial- und Musikstream-
+  Integration ist in den folgenden Punkten dokumentiert.
+- [x] `auto` bewahrt OpenAL, wenn dessen aktives Gerät HRTF meldet, statt auf
+  die SDL3-Stereo-Pan-Abmischung umzuschalten. Ein explizites
+  `librelancer_audio_backend=sdl3` bleibt möglich und meldet die nicht
+  reproduzierte HRTF-Filterung. Die Backend-Entscheidung ist per Unit-Test
+  abgedeckt; die Loopback-Messung bestätigt, dass der angeforderte OpenAL-HRTF-
+  Modus aktiv war. Ein echter Kopfhörer-/Hardwarelauf bleibt offen.
+- [x] Produktive SDL3-Audiointegration für Mono-/Stereo-SFX und räumliche
+  Loop-SFX ergänzt, einschließlich 3D-Abstandsdämpfung, Richtwirkung,
+  Stereo-Panning und Doppler-Pitch. Loops werden chunkweise nachgespeist;
+  räumliche Stereoquellen werden vor der 3D-Positionierung zu Mono gefaltet.
+  `auto` bevorzugt SDL3 hinter
+  `librelancer_audio_backend=auto|sdl3|openal`; nicht unterstützte Formate
+  fallen auf OpenAL zurück. Bei fehlendem OpenAL bleiben unterstützte SDL3-
+  SFX und Loop-SFX verfügbar.
+- [x] `MusicPlayer` streamt decodierte Musik über begrenzte SDL3-PCM-Queues.
+  Looping, Crossfade, Stop und natürliches Streamende verwenden denselben
+  Lebenszyklus wie der OpenAL-Pfad. SDL3 wird in `auto` bevorzugt; OpenAL bleibt
+  bei verfügbaren Quellen Fallback.
+- [x] SDL3 prüft regelmäßig das Wiedergabegerät und die gebundenen Streams.
+  SDL3 dokumentiert die automatische Migration geöffneter Standardgeräte, wenn
+  sich der Systemausgang ändert. Bei erkanntem Verlust öffnet der Client das
+  Standardgerät zusätzlich erneut und bindet aktive Streams daran. Ein realer
+  Gerätewechsel-/Verlustlauf und hörbare Kontinuität sind noch abzunehmen; die
+  SDL3-Zusage und lokale Prüflogik sind unter
+  [SDL3-Audioevidenz](evidence/renderer/sdl3-data-audio-feasibility-20261101.md#system-default-device-migration)
+  zusammengefasst.
+- [x] Deterministischen SDL3-Geräte-Rebind mit laufendem SFX-Loop und
+  Musikstream auf SDL-Dummy geprüft. Beide Streams blieben nach Öffnen einer
+  neuen logischen Default-Device-Instanz aktiv und mit gefüllter Queue gebunden;
+  der Prozess endete mit Exitcode 0. Das prüft den Wiederanlaufpfad, simuliert
+  aber keinen physischen Geräteverlust. [Messprotokoll](evidence/renderer/sdl3-data-audio-device-rebind-20261101.log)
+- [x] Die SDL3-Stimmenbegrenzung verwendet dieselbe Prioritätsregel wie der
+  OpenAL-Pfad: Bei 125 belegten SDL3-Stimmen darf ein neuer Sound nur eine
+  Stimme mit niedrigerer Priorität verdrängen; gleiche Priorität behält die
+  laufende Stimme. Wenn OpenAL verfügbar ist, kann die verdrängte Instanz über
+  den vorhandenen Fallback weiterlaufen.
+- [ ] SDL3 schrittweise als vollständiges produktives Backend für `AudioManager`
+  integrieren. Für Playlistwechsel im echten Spiel, Quellenpriorisierung und
+  reale Gerätewechsel/-verluste fehlt weiterhin Laufzeitabnahme. Der SDL-Dummy-
+  Rebind-Smoke prüft jetzt zusätzlich aktive SFX- und Musikstreams; der
+  Systemausgang war beim Hardwarelauf stummgeschaltet, daher steht der hörende
+  Vergleich weiter aus.
+- [ ] Vor einer Ablösung mindestens räumliche Stereo-Abmischung sowie Loop-
+  Kontinuität im Spiel, Listener- und Quellenbewegung, Pitch/Doppler-Parität,
+  Kategorien und Lautstärke, begrenzte Quellen samt Priorisierung, gestreamte
+  Musik mit Playlistwechsel, Stop/Dispose sowie Geräteverlust und Gerätewechsel
+  abnehmen. Decoder und NAP-Streaming sollen weiter chunkweise arbeiten; keine
+  vollständigen Musikdateien puffern.
+- [x] Audio-Backendwahl (`auto|sdl3|openal`) und SDL3-Initialisierungsdiagnose
+  samt verfügbarer SDL-Audiotreiber dokumentieren.
+- [x] Synthetische räumliche Mono-Panningprobe mit OpenAL Soft 1.23.1
+  Basic Stereo abgeglichen. Die frühere SDL3-Kurve wich bei 45° um 14,87 dB
+  ab; die korrigierte Pairwise-Stereoberechnung liegt bis 45° sowie an acht
+  rückwärtigen/erhöhten/abgesenkten Positionen innerhalb von 0,01 dB. Bei
+  hart seitlichen Quellen erreicht SDL3 exakt Null im leisen Kanal, während
+  OpenAL nahe der Messgrenze bleibt; daraus folgt keine endliche dB-Parität.
+  [Frontmessung](evidence/renderer/sdl3-openal-pan-aligned-20261101.log),
+  [3D-Positionen](evidence/renderer/sdl3-openal-pan-3d-20261101.log),
+  [Quellvergleich](evidence/renderer/sdl3-openal-pan-source-20261101.md).
+- [x] Vier gemeinsame Drehungen von Quelle und Listener (Gieren, Nicken,
+  Rollen und kombiniert) gegen OpenAL Basic geprüft. Der Laufzeittest
+  bricht bei mehr als 0,05 dB Kanalbalance-Abweichung ab.
+  [Messprotokoll](evidence/renderer/sdl3-openal-pan-listener-20261101.log).
+- [x] Sechs konstante radiale Doppler-Konstellationen mit synthetischem
+  440-Hz-Ton geprüft: berechneter Pitch gegen OpenAL-Loopback und tatsächlich
+  erfassten SDL3-Postmix. Größte beobachtete Abweichung zur Vorhersage:
+  etwa 0,002 Hz bei OpenAL und 0,007 Hz bei SDL3. Acht Unit-Testfälle
+  sichern zusätzlich radiale, transversale und gemeinsame Bewegung ab.
+  [Messprotokoll](evidence/renderer/sdl3-postmix-doppler-20261101.log).
+- [x] Die SDL3-Loopqueue berücksichtigt den aktiven Doppler-Pitch. Der
+  produktive AudioManager-Smoke bestätigt bei Geschwindigkeitswechseln eine
+  Vergrößerung von 16.384 auf 121.784 Byte, fortgesetztes Queue-Nachfüllen,
+  Geräte-Rebind und sauberes Stoppen. Drei Regressionstests sichern
+  Zeitfenster und Speichergrenzen der Queue-Zielgröße ab.
+  [Messprotokoll](evidence/renderer/sdl3-audiomanager-doppler-loop-20261101.log).
+- [x] SDL3-Stimmengrenze im produktiven AudioManager mit 125 laufenden
+  Loops geprüft: gleiche Priorität erhält keinen SDL3-Slot, höhere Priorität
+  verdrängt genau eine bestehende SDL3-Stimme. Der OpenAL-Fallback bleibt
+  verfügbar; dies belegt keine globale Begrenzung über beide Backends.
+  [Laufzeitprotokoll](evidence/renderer/sdl3-voice-priority-20261101.log).
+- [ ] Kontinuierliche Listener-/Quellenbewegung und Loop-Kontinuität im
+  tatsächlichen Spiel hörend abnehmen. Konstante Geschwindigkeiten und
+  beobachtete Queue-Füllstände beweisen keine klickfreie Audioausgabe.
+- [ ] Identische PCM-, Loop- und Streamfixtures vollständig für Kategorien,
+  Lautstärke, Quellenpriorisierung und Playlistwechsel vergleichen; danach
+  Wiedergabe im echten Client und physische Gerätewechsel/-verluste abnehmen.
+  HRTF bleibt ein eigenständiger OpenAL-Filterpfad; die SDL3-Kanalbalance
+  ersetzt keine HRTF-Filterung. Die automatische Backendwahl bewahrt OpenAL
+  bei aktivem HRTF. Die historischen
+  [Messungen vor der Korrektur](evidence/renderer/sdl3-openal-spatial-pan-sweep-20261101.md)
+  bleiben als Ausgangsbefund erhalten.
+
+Auch die lokale `client-version.json` vor dem Gateway-Login wird über
+SDL_IOStream mit .NET-Fallback gelesen.

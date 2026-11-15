@@ -132,10 +132,17 @@ für jede Implementierung.
   keine der dokumentierten HD-Abweichungen ab.
 - [x] Asteroiden-HD-Felder im Code abgeglichen: `fill_dist`,
   `empty_cube_frequency`, Feldfarben, Billboard-`start_dist` und
-  `fade_dist_percent` erreichen Laufzeitverbraucher. `Band.render_parts` und
-  `Band.fade` werden geparst und zwischengespeichert, aber vom Renderer nicht
-  verwendet. Weitere ungeverbrauchte Felder und das Exclusion-Verhalten sind
-  im nachfolgenden Befund festgehalten; visuelle Abnahme bleibt offen.
+  `fade_dist_percent` erreichen Laufzeitverbraucher. Retail nutzt
+  `Band.render_parts` und `Band.fade` beim Geometrieaufbau; der Client-
+  Renderer nutzt `render_parts` inzwischen zur Aufteilung der Zylinderseiten,
+  verwendet `fade` aber noch nicht. Retail legt `ExclusionBand` als separates
+  zonengebundenes Objekt ab und rendert es über dieselbe Bandroutine, sobald
+  dessen Partbereich an der Reihe ist. Der Client überträgt und zeichnet
+  Exclusion-Bänder jetzt zonengebunden, verwendet dafür aber den festen
+  Zylinderpfad ohne Retail-Geometrieauflösung oder Frame-Partdispatch.
+  `fade` bleibt ungenutzt. Weitere
+  ungeverbrauchte Felder und das Exclusion-Verhalten stehen im nachfolgenden
+  Befund; visuelle Abnahme bleibt offen.
 - [x] Parser-Inventar für `Data/SDK/solar/SolarArch.ini` erstellt: alle 28
   unterschiedlichen Schlüssel in `[Solar]` besitzen einen `[Entry]`- oder
   `[EntryHandler]`-Eintrag in `Schema/Archetype.cs`; unbekannte Schlüssel wurden
@@ -169,6 +176,23 @@ Exclusion-Zone aus, ohne `ExcludeBillboards` abzufragen; Billboards prüfen die
 Zonen nicht. Die dynamische Asteroidenkomponente verhindert Spawns in jeder
 Exclusion-Zone, ohne `ExcludeDynamicAsteroids` abzufragen. Das beschreibt das
 Implementierungsverhalten, nicht die beabsichtigte Freelancer-Semantik.
+
+**Asteroidenfeld-Fortschreibung (2026-10-30):** Die Implementierungslücken aus
+obigem Stand wurden teilweise geschlossen. `ExclusionBand` wird jetzt als
+zonengebundenes Laufzeitband aus `GameItemDb` übertragen und über den gemeinsamen
+Rendererpfad gezeichnet; `Band.Zone` wird dabei berücksichtigt. `RenderParts`
+partitioniert die feste 20-seitige Client-Geometrie in zusammenhängende
+Draw-Bereiche (1–10), die weiterhin alle pro Frame gezeichnet werden. Retail-
+Segmentauflösung und Frame-Partauswahl fehlen; `Fade` bleibt ungenutzt. Die
+Exclusion-Steuerwerte werden inzwischen angewendet: zonale
+`empty_cube_frequency` steuert sichtbare und physische Würfel, `exclude_billboards`
+und zonale Billboard-Dichte steuern Billboard-Kandidaten, und
+`exclude_dynamic_asteroids` gilt für Kugel-/Ellipsoid-Zonen innerhalb der Retail-
+Grenze von 100 Einheiten zur Zonengrenze. `AsteroidBillboards.AmbientIntensity`
+bleibt trotz Schemafeld und SDK-Belegung ohne Runtime-Verbraucher. Der statische
+Retail-Abgleich und die offenen Laufzeit-/Paritätsgrenzen stehen in den
+[Bandbefunden](evidence/renderer/asteroid-band-retail-static-20261030.md) und im
+[Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
 
 **HD-Asteroiden-INI-Pfade (2026-10-12):** Ein read-only Abgleich aller
 `[Asteroids] file`-Einträge in `Data/SDK/universe/systems/**/*.ini` fand 210
@@ -271,8 +295,18 @@ referenzierte `LensGlow`-Form, Farbe, Radius und deren
 `glow_fade_in_seconds`/`glow_fade_out_seconds`. `SunRenderer` zeichnet den
 additiven Lens-Glow und blendet ihn beim Eintritt in beziehungsweise Austritt
 aus dem Kamerafrustum ein oder aus. Dieser Fade berücksichtigt keine
-Geometrie-Occlusion. `lens_flare` und die Stern-Intensitäts-/Zonen-Fades werden
-weiterhin nur geparst; der visuelle Abgleich mit dem Originalspiel bleibt offen.
+Geometrie-Occlusion. `lens_flare` wird jetzt als eigener screen-space Draw-Pfad
+verarbeitet. Die Stern-Intensitäts-/Zonen-Fades bleiben geparst; der visuelle
+Abgleich des Lens-Flares mit dem Originalspiel bleibt offen.
+
+**Retail-Lens-Flare-Audit (2026-10-20):** Die NAP-Referenz enthält 38 Sterne,
+7 referenzierte `[LensFlare]`-Profile und 61 `bead`-Einträge. Die
+Binäranalyse des Retail-Renderers bestätigt Bead-Reihenfolge, Radius-Clamp,
+Position entlang des Sun-to-center-Strahls sowie den Center-Fade. Der Client
+übernimmt die Werte in `Sun` und rendert sie mit einem unabhängigen
+`render_sun_lens_flare`-Schalter. Der genaue Visibility-Eingang des Retail-
+Renderers und der visuelle Abgleich der Atlaskacheln bleiben offen. Details:
+[Retail-Lens-Flare-Audit](evidence/renderer/lens-flare-retail-audit-20261020.md).
 
 **Schlüssel-zu-Laufzeit-Abgleich SolarArch/StarArch (2026-10-12):** Die
 HD-`SolarArch.ini` enthält 321 `[Solar]`-Abschnitte mit 28 unterschiedlichen
@@ -297,10 +331,10 @@ Laufzeitmodell übertragen: `ids_name`, `ids_info`, `mass`, `explosion_arch`,
 Solar-Schemas; ihre Deklaration allein belegt daher keine Unterstützung für
 Solararchetypen.
 
-Für Sterne übernimmt `GameItemDb.InitStars()` 6 der 11 Schlüssel:
+Für Sterne übernimmt `GameItemDb.InitStars()` 7 der 11 Schlüssel:
 `nickname`, `radius`, `star_glow`, `star_center`, `spines` und die Referenz
-`lens_glow`. `SunRenderer` zeichnet Radius, Glow, Center, Spines und den
-Lens-Glow. Die fünf Schlüssel `lens_flare`, `intensity_fade_in`,
+`lens_glow` und `lens_flare`. `SunRenderer` zeichnet Radius, Glow, Center,
+Spines, Lens-Glow und Lens-Flare. Die vier Schlüssel `intensity_fade_in`,
 `intensity_fade_out`, `zone_occlusion_fade_in` und `zone_occlusion_fade_out`
 werden geparst, aber nicht im Client-Spielpfad verwendet. Die Fade-Zeiten des
 separaten `[LensGlow]`-Abschnitts sind angebunden, aber noch nicht visuell gegen
@@ -584,3 +618,51 @@ hat passende Tests oder einen dokumentierten manuellen Laufzeitnachweis.
 - Änderungen an Reihenfolge oder Abnahmebedingungen werden in diesem Plan
   festgehalten. Einzelne TODO-Checkboxen werden erst nach belegter Prüfung
   aktualisiert.
+
+### SDL3-Plattformdienste: Datenzugriff und Audio
+
+SDL3 ist bereits Fenster-/Renderplattform und wird für lose Dateien des
+Verzeichnis-VFS, die darunterliegenden ZIP-/LRPK-Dateien und mehrere
+dateibasierte Data-Leser als `SDL_IOStream` verwendet. Die .NET-Stream-
+Schnittstelle bleibt die gemeinsame Grenze für Decoder und Parser. `Nexus.Assets`
+bleibt SDL-unabhängig und nimmt optional einen Stream-Provider entgegen; Client,
+LancerEdit und NAP-Diagnosen geben dort `SDLIOStream.OpenRead` für Manifest,
+Paket und Payload an, während Server und Packaging-CLI den `FileStream`-
+Standard verwenden. Ein verifizierter
+QA-Paketlauf bestätigte den SDLIOStream bis zum NAP-Payload. Ein synthetischer
+Warm-Cache-Vergleich zeigt nahezu gleiche sequentielle Durchsatzwerte, aber
+langsamere zufällige Reads mit SDLIOStream; die Zahlen belegen keine allgemeine
+Leistungssteigerung. Lose-VFS-, Spielkonfigurations- und Keymap-Dateiprüfungen
+nutzen unter SDL3 ebenfalls `SDL_GetPathInfo`, mit .NET-Fallback. Die flache
+Verzeichnisauflistung und case-insensitive Pfadauflösung im losen VFS rufen nun
+`SDL_EnumerateDirectory` auf; die rekursive Cacheerstellung bleibt wegen der
+Reparse-Point-Semantik bei .NET. Linux-Release-Smokes bestätigten gemischte und
+leere Verzeichnisse, Datei-/Ordnerklassifikation, case-insensitive VFS-Pfade
+und den expliziten .NET-Fallback. Ein natives case-insensitives Dateisystem und
+die Reparse-Point-Behandlung des rekursiven Caches bleiben offen. Siehe
+[SDL3 Daten-/Audio-Machbarkeit](evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+
+`AudioManager` nutzt SDL3 nun standardmäßig für Mono-/Stereo-Einmaleffekte und
+Loop-SFX, einschließlich räumlicher Abstandsdämpfung, Richtwirkung,
+Stereo-Panning und Doppler-Pitch. Schleifen werden fortlaufend in begrenzten
+PCM-Blöcken und mit pitchabhängigem Puffervorlauf nachgespeist. Räumliche
+Stereoquellen werden vor der Positionierung zu Mono gefaltet. Der Startparameter
+`librelancer_audio_backend=auto|sdl3|openal` steuert die Wahl. Decodierte
+Musikstreams laufen mit begrenzten PCM-Queues über SDL3; Loop, Crossfade, Stop
+und Streamende sind integriert. OpenAL bleibt Fallback, wenn verfügbar.
+Nicht unterstützte SFX-Formate fallen auf OpenAL zurück. Der `AudioManager`-
+Pfad wurde mit synthetischem
+PCM auf SDL Dummy und SDL ALSA/PipeWire ausgeführt; OpenAL war deaktiviert und
+die Diagnose bestätigte in beiden Läufen die SDL3-Route.
+`BuildLL` baut SDL3 mit dynamischem ALSA-Treiber, wenn Header und
+`libasound.so.2` vorhanden sind. Der Systemausgang war beim Gerätelauf stumm,
+deshalb fehlt der hörende Vergleich. Für vollständige Parität fehlen
+Abnahme der räumlichen Abmischung und Playlistwechsel im echten Spiel,
+Quellenpriorisierung sowie die Laufzeitabnahme von Gerätewechsel und
+Fehlerbehandlung. SDL3 versucht bei erkanntem Geräte- oder Streamverlust das
+Standardgerät wieder zu öffnen und aktive Streams neu zu binden; ein kontrollierter
+Dummy-Treiber-Smoke bestätigte den Rebind aktiver Loop- und Musikstreams, nicht
+jedoch physischen Hotplug. Ein isolierter OpenAL-Soft-Basismodusvergleich
+findet zusätzlich eine Panning-Abweichung von 7,91 dB bei 30° und 14,87 dB bei
+45°; die Ursache und hörbare Auswirkung müssen noch geklärt werden. Siehe
+[SDL3 TODO](data-client-todo.md#sdl3-für-datenzugriffe-und-audio).

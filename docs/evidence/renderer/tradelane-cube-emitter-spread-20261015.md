@@ -8,23 +8,18 @@ Der Effekt `tradelanedonutshooter` enthält einen `FxCubeEmitter`, der über `Fx
 
 ## Eingrenzte Clientabweichung
 
-`FxCubeEmitter.SetParticle` verwendete bisher `RandomInCone`, dessen Implementierung sofort `Vector3.UnitY` zurückgab. Die darunterliegende zufällige Spread-Berechnung war auskommentiert. Dadurch wurden die NAP-Min-/MaxSpread-Werte für Würfelemittoren ignoriert und deren Partikel alle in derselben lokalen Richtung gestartet.
+`FxCubeEmitter.SetParticle` verwendete bisher `RandomInCone`, dessen Implementierung sofort `Vector3.UnitY` zurückgab. Dadurch wurden die NAP-Min-/MaxSpread-Werte ignoriert. Außerdem setzte der Würfelemittor keine Partikelnormale; diese wird im allgemeinen Partikelpfad nachträglich aus der Geschwindigkeit angenähert. Bei diesem ALE-Effekt muss die Streurichtung der lokalen Emissionsachse entsprechen, damit nachfolgende Air-Field-Interaktionen dieselbe Partikelausrichtung wie im Original erhalten.
 
-Der Client besaß bereits eine frühere zufällige `RandomCube`-Berechnung, die Min-/MaxSpread auswertet, wurde aber nicht mehr aufgerufen. Patch 2102 aktiviert diesen vorhandenen Pfad und korrigiert seine Winkelgrenzen auf `z ∈ [cos(maxSpread/2), cos(minSpread/2)]`. Die frühere lineare Obergrenze `1 - minSpread/2` konnte bei positivem Minimum unter der Untergrenze liegen; dann wurden keine gültigen Winkel aus dem beabsichtigten Bereich gezogen. Die Halbwinkel-Konvention des vorhandenen Codes bleibt erhalten. Eine Retail-/Client-Bildabnahme der kompletten Trade-Lane-Sequenz bleibt offen.
+Patch 2102 ersetzt die konstante Richtung durch eine gleichmäßig flächenverteilte Streuung im Kegel um lokale `+Z`, mit Winkel zwischen MinSpread und MaxSpread. Er weist die Richtung vor dem Transform außerdem als Partikelnormale zu. Der Node-Transform überführt Richtung und Position anschließend in denselben Effekt-Raum. Die Kugelkappenverteilung nutzt `z ∈ [cos(maxSpread), cos(minSpread)]`, sodass sie den ALE-Winkelbereich um `+Y` ohne zusätzliche Halbierung einhält. Eine Retail-/Client-Bildabnahme der kompletten Trade-Lane-Sequenz bleibt offen.
+
+## Upstream-Abgleich
+
+Der abgeglichene Upstream-Stand `c113747` (11.10.2026) enthält weiterhin `return Vector3.UnitY` in `FxCubeEmitter.RandomInCone`; die alten zufälligen Zeilen sind auskommentiert. Er liefert daher für diesen Cube-Emitter keine brauchbare Referenz für den Retaileffekt. Der aktive Cone-Emitter im selben Upstream-Stand berechnet dagegen den Spread um `+Y` mit `UnitX` als Kippachse und zufälligem Azimut. Patch 2102 übernimmt diese konsistente ALE-Konvention für den Trade-Lane-Cube-Emitter.
 
 ## Prüfumfang
 
 - NAP-INI- und ALE-Dateivorkommen sowie die konkreten Emissionswerte wurden direkt gelesen.
-- Knotenauflösung wurde mit LibreLancers `AleFile`-Parser geprüft.
-- `LibreLancer.csproj` wurde mit .NET 10 im Release-Modus gebaut: 0 Fehler,
-  177 Warnungen. Die Warnungen stammen aus dem bestehenden Projektbestand.
-- Die vollständige Client-Patchserie rekonstruiert einschließlich Patch 2102
-  jetzt 614 Dateien unverändert zum angewendeten Overlay.
-- Ein synchroner visueller Eintritts-/Fahrt-/Austrittvergleich wurde nicht durchgeführt; Screenshot-Aufruf in der GNOME-Sitzung endet mit `AccessDenied`.
-- Ein LancerEdit-Start mit `--data` auf die isolierte NAP-Testinstallation lud
-  alle 53 Systeme und meldete `Finished loading game data`; die Testinstallation
-  bezog ihre 13 Archive aus denselben zuvor verifizierten NAP-Paketen und hatte
-  kein loses `DATA`-Verzeichnis. Der Editor blieb im GUI-Lauf aktiv, jedoch
-  verweigert die GNOME-Sitzung den Screenshot-Aufruf (`AccessDenied`). Damit
-  sind Paket-Mount und Datenladen bestätigt, nicht das Öffnen oder die sichtbare
-  Darstellung der ALE-Vorschau. Der Bildvergleich bleibt offen.
+- Die betreffende ALE-Datei enthält drei Effekte; `tradelanedonutshooter_Cube.emt` ist ein `FxCubeEmitter`, Width/Height/Depth jeweils 5, MinSpread 0° und MaxSpread 15°.
+- Der korrigierte Debug-Build von `LibreLancer.csproj` endete mit 0 Fehlern und 120 Warnungen aus dem bestehenden Bestand.
+- Der Patch lässt sich rückwärts gegen den angewendeten Emitter-Overlay prüfen und ist syntaktisch gültig.
+- Ein synchroner visueller Eintritts-/Fahrt-/Austrittvergleich mit Freelancer wurde noch nicht aufgenommen; die visuelle Gleichheit bleibt offen.

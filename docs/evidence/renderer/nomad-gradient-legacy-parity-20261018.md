@@ -13,6 +13,14 @@ Patch `2388-nomad-gradient-legacy-parity.patch` stellt die HLSL-Abbildung auf
 das belegte Verhalten zurück. Damit wird der Nomad-Gradient im Backface-Bereich
 am ersten Sample begrenzt, statt über den halben Gradient zu laufen.
 
+Beim Abgleich des Materialpfads mit dem historischen Renderer wurde außerdem
+festgestellt, dass die HLSL-Portierung `NtSampler` an den Gradient-Slot band,
+während der Legacy-Renderer den MAT-`BtSampler` verwendete. `NomadMaterial`
+bindet jetzt `BtSampler` mit seinen Flags vorrangig; `NtSampler` und der
+historische `NomadRGB1_NomadAlpha1`-Fallback bleiben verfügbar, wenn BT fehlt.
+`NomadMaterialTests` decken die drei Auswahlfälle ab. Das korrigiert die
+Quellcode-Parität, belegt jedoch noch keine visuelle Übereinstimmung im Spiel.
+
 Die Überprüfung belegt Quellcode-Parität und erfolgreiche Shader-Kompilierung,
 nicht die visuelle Übereinstimmung mit dem Retail-Spiel. Ein fester
 Nomad-Schiff-A/B-Lauf mit verifiziertem Retail-NAP und einer Hardware-GPU bleibt

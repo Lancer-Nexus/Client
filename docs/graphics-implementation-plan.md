@@ -301,17 +301,24 @@ Speichern und Katalogumfang. P1 ist für Parser, Profilwahl und GPU-Bindung
 umgesetzt; Retail-Abdeckung, Eviction unter Last und Speicher-/GPU-Messungen
 bleiben offen.
 
-- [ ] `SurfaceMapsIni` mit `[Texture]`, `[NormalMap]`, `[CubeMap]` sowie
-  `[Data] surface_maps`-Ladeliste implementieren. Profilabhängig nur die
-  vorgesehenen INIs einlesen. Groß-/Kleinschreibung, doppelte Einträge,
-  unbekannte Schlüssel und begrenzte endliche Faktoren prüfen.
-- [ ] Textur-/Materialzuordnung indexieren. Mehrdeutige Diffuse-Namen
-  diagnostizieren; optional Bibliotheks-/Materialidentität ergänzen.
-  Für kompatible Dubletten gilt die dokumentierte letzte Zuordnung.
-- [ ] Bibliotheken über denselben NAP-VFS wie bestehende Assets öffnen.
-  Erst beim benötigten Material laden; Residency-Budget, Referenzzählung,
-  Eviction und Freigabe nach GPU-Fence vorsehen. Nicht alle Basisbibliotheken
-  beim Start in GPU-Speicher übernehmen.
+- [x] `SurfaceMapsIni` mit `[Texture]`, `[NormalMap]`, `[CubeMap]` sowie
+  `[Data] surface_maps`-Ladeliste implementieren. Profile wählen die
+  vorgesehenen INIs; relative Pfade, Groß-/Kleinschreibung, doppelte Einträge,
+  unbekannte Schlüssel und begrenzte endliche Faktoren werden geprüft und
+  fehlerhafte Abschnitte diagnostiziert. Parser-, Profil- und NAP-VFS-Smokes
+  bestehen.
+- [x] Textur-/Materialzuordnung indexieren. `SurfaceMapsIni` verwendet
+  case-insensitive Wörterbücher; doppelte Diffuse-Namen werden diagnostiziert,
+  und die letzte Zuordnung gewinnt. `SurfaceMaterialResolver` ergänzt nur
+  fehlende MAT-Zuordnungen; optionale Bibliotheks-/Materialidentität bleibt
+  eine mögliche Erweiterung.
+- [x] Bibliotheken über denselben NAP-VFS wie bestehende Assets öffnen und
+  Texturpayloads erst bei Bedarf aus dem UTF lesen. Der CPU-Cache ist auf
+  64 MiB begrenzt und verwendet Leases sowie LRU-Eviction; der renderthread-
+  gebundene GPU-Cache ist standardmäßig auf 256 MiB begrenzt, pinnt aktive
+  Leases und gibt Evictions erst nach dem Frame-Fence frei. Synthetische
+  Budget-/Lease-/Fence-Regressionen bestehen. Retail-Speicher- und
+  Eviction-Verhalten unter Szenenlast bleiben Abnahmeaufgaben.
 - [x] Im Editor Materialzuordnung, aufgelöste Karten, UV-Auswahl, Stärke und
   Profil anzeigen. Ergänzende Normal-/Roughness-/Metallic-Zuordnungen können
   bearbeitet, über vorhandene Texturknoten validiert und in einer separaten
@@ -332,9 +339,10 @@ bleiben offen.
 - [x] Der Normalmap-Tangentenrahmen übernimmt die signierte U-/V-Skalierung
   aus `MaterialAnim` in FVF- und Skinned-Shadern. Animierte Kachelung verändert
   damit auch die Normalensteigung; negative Skalierungen spiegeln die jeweilige
-  Tangentenachse. Offset und UV-Kanalwahl bleiben unverändert. Echte UV1-
-  VMesh-/DFM-GPU-Draws mit nichtidentischer Animation und ihre Bildabnahme sind
-  weiterhin offen.
+  Tangentenachse. Offset und UV-Kanalwahl bleiben unverändert. VMesh und DFM
+  sind nun mit echten UV1-GPU-Draws und nichtidentischer Animationsuniform
+  visuell nachgewiesen; die originalen Animationsschlüssel und ihre Spielzeit-
+  Auswertung bleiben offen.
 - [x] Echte LI_ELITE-Roughness- und Metallic-BC4-Karten einzeln und zusammen
   im Retail-VMesh/PBR-Pfad gegen dieselben skalaren Materialfaktoren prüfen.
   ATI1 wird als lineares RGTC1 geladen; beide Shader lesen den R-Kanal ohne
@@ -342,14 +350,30 @@ bleiben offen.
 - [x] Ergänzende Roughness-/Metallic-Maps über `pbr_uv=0|1` unabhängig von
   Normalmap und Tangentenbasis auswählen. Fehlt `pbr_uv`, wird rückwärts-
   kompatibel `uv` verwendet; MAT-`Rt`/`Mt` behalten ihre eigenen Flags.
-- [ ] Den UV1-Pfad mit nichtidentischer `MaterialAnim` in echten VMesh-/DFM-
-  GPU-Draws visuell abnehmen; die Shader berücksichtigen die signierte
-  Animationsskalierung des Tangentenrahmens jetzt in FVF und Skinning.
-- [ ] Tangenten mit konsistenter Händigkeit aus Position, Normale, Index und
-  gewählten UVs erzeugen. Gespiegelte UVs, Naht-/Hartkantensplits und
-  degenerierte Dreiecke abdecken. Zusätzliche Vertices dürfen 16-Bit-Indizes
-  nicht überlaufen; Meshes bei Bedarf aufteilen. Bereits vorhandene gültige
-  Tangenten weiterverwenden.
+- [x] VMesh-UV1 mit nichtidentischer `MaterialAnim` im echten SDL_GPU-Draw
+  abnehmen: `rh_gunship` nutzt seine NAP-UV1-Geometrie sowie authentische
+  Normal-/BC4-PBR-Karten; Identitäts- und injizierte nichtidentische
+  Animationsuniform ergeben 2.398 abweichende Pixel. Der QA-Pfad erzwingt UV1,
+  da das vorhandene Kartenprofil UV0 auswählt. [Bilder, Messwerte und Grenzen](evidence/renderer/vmesh-uv1-animation-20261101/README.md).
+- [x] Skinned-DFM-UV1 im echten `PBR_Skinned`-GPU-Draw abnehmen:
+  `ku_kym_body_gen.dfm` enthält UV1 in allen LODs; sein NAP-Testmaterial nutzt
+  UV1-Tangenten sowie UV1-Normal-/BC4-PBR-Karten. Die Identitäts- und
+  injizierte Animationsuniform unterscheiden sich in 15.530 Pixeln. Der Smoke
+  liest und speichert jetzt den tatsächlichen DFM-Materialdraw statt nur des
+  synthetischen CPU-Kontroll-Dreiecks. [Bilder, Messwerte und Grenzen](evidence/renderer/dfm-uv1-animation-20261101/README.md).
+- [x] Retail-CMP-`MAKeys` verlustfrei als Float-Tupel einlesen. Der Scan fand
+  gültige Zählungen und Datenlängen in 511/511 CMP-Dateien (77 Animationen,
+  davon 14 mit `MAKeys`). DFM-Dateien selbst enthalten keinen
+  `MaterialAnim`-Rootknoten. [Inventar und Grenzen](evidence/renderer/cmp-materialanim-ma-keys-audit-20261101.md).
+- [ ] `MAKeys`-Übergänge und den vollständigen Spielzeit-/Loop-Ablauf aus dem
+  Retail-Verhalten ableiten, implementieren und visuell gegen Retail prüfen.
+- [x] Tangenten mit konsistenter Händigkeit aus Position, Normale, Index und
+  gewählten UVs erzeugen. Gespiegelte UVs und Naht-/Hartkantensplits werden in
+  den VMesh-/DFM-Buildern pro Ecke verarbeitet; geometrisch degenerierte
+  Dreiecke und UVs liefern endliche, orthogonale Fallback-Tangenten. MikkTSpace-
+  Händigkeit und Fallbacks sind durch fokussierte Regressionen abgedeckt. VMesh
+  referenziert höchstens 65.535 Ecken pro Mesh; der Grenztest weist Indizes bis
+  65.534 ohne Überlauf nach. Meshes mit TEX3/TEX4 behalten ihre Tangenten.
 - [x] DFM-Tangenten je FaceGroup/UV erzeugen und im Basic-Skinned-Pfad anbinden;
   List/Strip-Winding, per-Corner-Seams und Originalgeometrie erhalten.
 - [x] DFM-Vertexlayout und Skinned-TBN-Math: 9/9 isolierte GPU-Readbacks.
@@ -408,10 +432,14 @@ bleiben offen.
   den kleineren Blockdaten. `RgtcTests` und `SurfaceGpuTextureTests` bestehen
   16/16 Fälle für Kanalbelegung, Randblöcke, beschädigte Eingaben und
   Fallback-Budget. Lokale Intel/Mesa-Hardware meldet OpenGL 4.6 sowie beide
-  Kompressionsfamilien; ein Lauf auf einem Gerät ohne RGTC oder ein erzwungener
-  OpenGL-Fallback bleibt deshalb noch offen.
-- [ ] Den tatsächlichen GL-Upload bei deaktivierter RGTC-Capability per
-  erzwungenem Fallback oder geeigneter Zielhardware visuell/readback prüfen.
+  Kompressionsfamilien. Der erzwungene Fallback-Readback belegt jetzt den
+  tatsächlichen Upload- und Samplingpfad bei logisch deaktiviertem RGTC; ein
+  physisches Gerät ohne RGTC bleibt als zusätzliche Plattformabnahme offen.
+- [x] Den tatsächlichen GL-Upload bei deaktivierter RGTC-Capability per
+  erzwungenem Fallback und Backbuffer-Readback prüfen: alle 15 Pixel einer
+  synthetischen 5×3-BC5-Textur stimmen mit der CPU-Expansion überein. Der
+  Nachweis verwendet Mesa Intel Iris Xe mit `librelancer_norgtc=1` und keinen
+  NAP-Container. [Laufzeitnachweis](evidence/renderer/rgtc-opengl-forced-fallback-20261101/README.md).
 
 ### P3 – Cubemaps und PBR
 
@@ -565,42 +593,72 @@ Bildqualität oder GPU-Kosten im Spiel. Belege und Grenzen stehen im
 
 ### P5/P6 – Vulkan über SDL_GPU
 
-- [ ] Backendneutrale Vertex-/Wrap-/Depth-Aufzählungen, Screenshot-/Readback-
-  Schnittstelle und backendabhängige SDL-Fenstererzeugung einführen.
-  - [x] `DepthFunction` verwendet neutrale Enum-Werte; OpenGL bildet `Less` und
-    `LessEqual` auf eigene Vergleichsoperatoren ab und wendet Laufzeitänderungen
-    in `ApplyState` an. Drei fokussierte Mappings-/Validierungstests bestehen.
-    `VertexElementType` und `WrapMode` sind nun ebenfalls backendneutral und
-    werden explizit in GL-Werte übersetzt; einschließlich der Sampler-Cache-
-    Initialisierung bestehen insgesamt dreizehn Regressionstests.
-    Screenshot-/Readback ist jetzt backendneutral: SDL2/SDL3 lesen den Backbuffer über `RenderContext.ReadBackbuffer`; OpenGL sichert und restauriert das Read-Framebuffer-Binding, Null liefert einen definierten leeren Frame. Der SDL-Fenster-/Swapchain-Vertrag bleibt offen.
-- [ ] SDL3-Mindestversion und native Bereitstellung pro Plattform festlegen;
-  SDL2/GLES/Null-Pfade erhalten. Geräte-/Formatfähigkeiten beim Start prüfen
-  und eine nicht verfügbare Auswahl verständlich auf einen gültigen Backend
-  zurückführen. Ein leeres, minimiertes Swapchain-Ziel ist ein Normalfall.
-- [ ] Shader-Bündel versionieren und pro Variante eine logische Slot-zu-
-  Backend-Bindungstabelle erstellen. SPIR-V-Sets und DXIL/MSL-Bindungen je
-  Stufe lückenlos verdichten, bevor weitere Formatübersetzungen stattfinden.
-  GL-Namen/Slots bleiben in der Kompatibilitätstabelle erhalten. Uniform-
-  Anzahl und Blockgrößen gegen die gewählte SDL-Version prüfen.
-- [ ] Storage-Teilbereiche für Bones/Partikel/Beams über geprüfte Start-/
-  Längenparameter in bestehenden Uniforms abbilden. Partikel-/Beam-Draws
-  mit `first_vertex=0` und explizitem Basisindex implementieren.
-- [ ] Aufzeichnenden Renderpfad mit Upload-Versionen implementieren:
-  immutable Zustands-/Uniform-Snapshots, Transfer-Puffer, Ressourcen-Cycling
-  und Frame-Fences. Uploads vor ihren abhängigen Draws ausführen; ein
-  späterer Glyphen-/Texturupload darf frühere Draws nicht rückwirkend ändern.
-  Passgrenzen für Copy/Clear/Blit/Targetwechsel korrekt erhalten.
-- [ ] Pipeline-/Sampler-Caches nach Shader, Vertexlayout, Blend, Tiefe,
-  Stencil, Cull, Fill, Depth-Bias, Primitive, MSAA und Zielformat erstellen.
-  Cache-Aufbau, Invalidierung und vorgewärmte Varianten messen.
-- [ ] Texturen inkl. BC4/BC5/Cube, Buffer/Streams, async Readback, MSAA-Resolve,
-  SMAA-Stencil, 2D/Text, Nebel, Partikel, Beams, DFM, Sterne/Planeten,
-  Asteroiden, Navmap, ImGui und sämtliche Editor-Vorschauen implementieren.
+- [x] Backendneutrale Vertex-/Wrap-/Depth-Aufzählungen, Readback-Schnittstelle
+  und SDL-Fenster-/Swapchain-Vertrag implementieren. SDL2, SDL3/OpenGL und Null
+  bleiben verfügbar; SDL3 kann bei angefordertem SDL_GPU/Vulkan den Context
+  erstellen und fällt bei Initialisierungsfehlern auf OpenGL zurück. Der Pfad
+  behandelt fehlende Swapchain-Bilder und Minimierung. Live-Smokes decken
+  Renderer2D/Text, Readback, Resize, HDR/Bloom/SSAO/SMAA und Lifecycle auf
+  Lavapipe sowie einem SDL3/OpenGL-Treiber ab. Retail-Szenen und Hardware-/
+  Plattformparität bleiben Teil der Abnahme.
+- [ ] SDL3-Version und native Bereitstellung je Zielplattform vervollständigen.
+  Linux x64 und Windows x64 sind auf SDL 3.2.0 gebündelt; Wayland, weitere
+  Linux-Architekturen, macOS und direkte Windows-Laufzeitabnahme bleiben offen.
+  SDL2/GLES/Null-Pfade erhalten; Geräte-/Formatfähigkeiten und Fallbacks pro
+  unterstütztem Ziel prüfen.
+- [x] Shader-Bündel versionieren und logische Bindungen je Variante abbilden.
+  Das Produktionsinventar umfasst v6-Metadaten mit Uniform-Blöcken,
+  Ressourcentypen und getrennten Samplerslots; 3.496 Varianten in 27 Game-
+  Bundles wurden auditiert. Der aktive Renderer-Treiber ist Vulkan/SPIR-V;
+  DXIL/MSL bleiben ungeprüft.
+- [x] Storage-Teilbereiche mit Start/Länge erhalten. SDL-Bindungen ohne Offset
+  werden durch versionierte temporäre Teilbereichspuffer abgebildet. Das
+  Verhalten ist auf Ressourcenebene implementiert; repräsentative Bones-,
+  Partikel- und Beam-Szenen brauchen noch Retail-Laufzeitabnahme.
+- [x] Upload-Versionen, Transfer-Puffer, Ressourcen-Cycling und Frame-Fences
+  implementieren. Passgrenzen und verzögerte Freigabe sind im Context vorhanden
+  und durch Build-/Smoke-Nachweise gedeckt; Stressläufe mit vollständigen
+  Retail-Szenen und Fehler-Injektion bleiben offen.
+- [x] Pipeline-/Sampler-Caches nach Shadern, Vertexlayout, Renderzustand,
+  Zielformat und Samplezahl implementieren. Sampler-Schlüssel verwenden die
+  effektive Anisotropie; Aufbau/Invalidierung unter breit angelegtem
+  Szenenwechsel und systematische Cache-Leistungsmessung stehen aus.
+- [ ] Ressourcen und Szenenabdeckung vervollständigen. SDL_GPU deckt Texturen
+  (inkl. BC1-BC5/Cube), Buffer/Streams, Readback, MSAA-Resolve, SMAA sowie
+  Renderer2D/Text ab. DFM, Nebel, Partikel, Beams, Sterne/Planeten, Asteroiden,
+  Navmap, ImGui und Editor-Vorschauen benötigen jeweils echte Szenenabnahme;
+  unpaired image/sampler, schreibbare Storage-Images, Tiefen-Readback,
+  Timerqueries und weitere optionale Fähigkeiten sind eingeschränkt/offen.
 - [ ] Gegen GL vergleichen: Culling, Clip-/Depth-Konvention, Alpha-Test,
   Transparenzsortierung, Textorientierung und sRGB. Resize, Alt-Tab,
   Vollbildwechsel, wiederholte Vorschauen und Gerätefehler testen.
+  - [x] Gemeinsame Renderer2D-Solid-/Textur- und Readback-Stichproben stimmen
+    auf X11 bei 96×64 zwischen SDL3/OpenGL (Mesa Intel und NVIDIA) und SDL_GPU/
+    Vulkan überein; bei 128×80 stimmen die Texturquadranten. Der Resized-Frame
+    ist wegen GL-LDR/MSAA gegenüber Vulkan-HDR/Bloom/SSAO/SMAA kein vollständiger
+    A/B. Ein NVIDIA-Offscreen-Lauf wich bei 128×80 ab, der X11-Lauf auf derselben
+    GPU bestand. Siehe [SDL3 Backend-Stichprobenvergleich]
+    (evidence/renderer/sdl3-gl-context-probe-comparison-20261101.md).
+  - [ ] Produktionsszenen und gemeinsame LDR/HDR-Einstellungen für echten
+    Bildvergleich abnehmen; der synthetische Context-Smoke deckt keine
+    Retail-Materialien, Transparenz, Partikel/Beams oder sRGB-Parität ab.
+  - [x] Gemeinsamen LDR/SMAA-Low-Context-Probelauf für OpenGL reparieren.
+    `GLRenderContext` initialisiert die Drawable-Höhe vor dem ersten Swap; der
+    SMAA-Nachbarschaftspass berücksichtigt die backendabhängige UV-Orientierung.
+    Ein neuer matched-LDR-Smoke wählt Low/Medium/High/Ultra explizit. Alle vier
+    OpenGL-Presets auf Mesa/Intel bestehen initiale und resized Readbacks; Vulkan
+    besteht alle vier nach einem Retry für zwei intermittierende X11-Resize-Timeouts.
+    Die Tests prüfen Zielausgabe, Texturquadranten, Rich-Text und SMAA-Subpasses,
+    aber keine Edge-Qualität an realen Szenen. Der separate Minimize/Restore-Schritt
+    bleibt offen. Siehe [SMAA-Qualitätsmatrix]
+    (evidence/renderer/smaa-quality-modes-20261101/README.md),
+    [OpenGL-SMAA-Fix](evidence/renderer/smaa-opengl-presentation-fix-20261101.md)
+    und frühere [Eingabetextur-Protokolle](evidence/renderer/sdl3-matched-ldr-gl-input-20261101.log).
 - [ ] Linux Vulkan auf verfügbarer Zielhardware und Windows Vulkan prüfen.
+  - [x] Matched-LDR-SDL_GPU-Smoke mit erzwungener NVIDIA-ICD auf dem RTX-5060-Host: SMAA Low/Medium/High/Ultra bestanden initial und nach Resize. Der NVIDIA-Adapter wurde über den gesetzten ICD/PRIME-Pfad ausgewählt; die App meldete nur `vulkan`. Der synthetische Context-Smoke ersetzt keine Produktionsszene oder vollständige Clientabnahme.
+  - [x] Kanonischen Eingabebild-Hash der synthetischen SMAA-Diagonalkante zwischen OpenGL und Vulkan verglichen; beide liefern an 96×64 und 128×80 dieselben Pixel im Edge-Bereich. Die backendabhängige UV-Orientierung wird jetzt in Edge-Erkennung, Weight-Berechnung und Nachbarschaftsblendung konsistent angewendet. Die vier Presets bestehen matched-LDR-Smokes initial und nach Resize; der Edge-Band-Zähler beträgt auf beiden Backends jeweils 46.
+  - [ ] Exakte finale Edge-Region-Hashes und einzelne Zeilenintensitäten sind noch leicht verschieden. Retail-Szenen, Treibervergleich und visuelle Abnahme bleiben offen; Vulkan-Resize-Timeouts sind beim Wiederholen verschwunden. Minimize/Restore wurde in diesen Läufen übersprungen.
+  - [ ] Nativen Windows-Vulkan-Pfad und Produktionsszenen/GL-Parität prüfen.
   SDL_GPU-D3D12/Metal gesondert abnehmen, bevor diese Treiber freigegeben
   werden; ein Linux-Erfolg ist dafür kein Nachweis.
 
@@ -616,11 +674,25 @@ im Shader erhalten werden. Copy- und Render-Pässe folgen den Grenzen von
 - [x] Erste integrierte gerichtete Schattenstufe: optionaler `render_shadows`-Pass mit 1024²-Depth-Map, Sichtfrustum-Lichtkamera, opaken aktiven Model-Castern und 3×3-PCF-Receivern in Basic/PBR. CLI: `--render-shadows=on|off`; Standard aus. Der Release-Build umfasst die Shader-Varianten und separat erfasste Offscreen-Caster; NAP-Laufzeit-/Bildabnahme, GLES und Kaskaden fehlen weiterhin.
 - [ ] Soft Particles auf festen NAP-Szenen visuell abnehmen: Der optionale
   `render_soft_particles`-Pfad erzeugt eine samplebare Szenen-Depth-Map,
-  übergibt Tiefe und `render_soft_particle_distance` an Partikel- und Beamshader
+  übergibt Tiefe und `render_soft_particle_distance` an Partikelquads und ALE-
+  Beamstreifen (`ParticleMaterial`/`ParticleBeamMaterial`)
   und fällt bei fehlgeschlagener Depth-Target-Allokation auf harte Kanten zurück.
-  Shader-Sampling und der kombinierte HDR-Optionslauf sind vorhanden; ein
-  isolierter Ein/Aus-Bildvergleich für Partikel und Beams, Letterbox-Viewports,
-  transparente Überlagerungen sowie die GPU-Kosten fehlen noch.
+  Der Qualitätsschalter ist standardmäßig aus.
+  Prozedurale Waffen-Beams (`BeamSpear`/`BeamBolt`) laufen über
+  `BeamsBuffer`/`ProjectileMaterial`; Patch 2613 bindet auch dort Szenentiefe und
+  Fade-Parameter ein. Der Release-Build ist erfolgreich. Der gezielte NAP-Capture zeigt die Strahlen bis zur Planetenkante. Eine visuelle
+  Fade-Abnahme bleibt offen: Bei Distanz 2 ist ON/OFF nahezu gleich; bei 20 ist
+  der Strahl nahe dem Schnitt dunkler, aber der Live-A/B ist wegen veränderlicher
+  NPCs und Partikel nicht kontrolliert genug.
+  Shader-Sampling und der kombinierte HDR-Optionslauf sind vorhanden. Ein
+  deterministischer OFF/ON-Smoke zeichnet die Atmosphäre-Burn-Partikel nahe
+  Atka auf. Ein Distanz-Sweep (0,05 / 2 / 20) bestätigt eine sichtbare lokale
+  Reglerwirkung, kalibriert wegen abweichender Weltpopulationen aber keine
+  genaue Fade-Kurve. Eine NAP-Laseraufnahme hat keinen ausreichend isolierten
+  Projektil- oder ALE-Beamvergleich geliefert; dieser Pfad bleibt offen.
+  Kontrollierte Vergleiche für Letterbox-Viewports und transparente
+  Überlagerungen sowie GPU-Kosten fehlen ebenfalls. Siehe
+  [Atka atmosphere-burn A/B](evidence/renderer/soft-particle-atka-burn-ab-20261026/README.md).
 - [ ] Volumetrischen Nebel und Lichtstrahlen ergänzen; lineare Tiefe,
   Transparenz und bestehende Freelancer-Nebelparameter erhalten.
 - [ ] Gerichtete Schatten zuerst mit Kaskaden/PCF, anschließend zusätzliche

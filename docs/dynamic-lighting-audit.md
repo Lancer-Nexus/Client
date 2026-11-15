@@ -223,6 +223,38 @@ Prüfsummen der verglichenen Quellen:
 ## Offene Abnahme
 
 Es gibt noch keine festgelegten Referenzwerte für Reichweite, Abklingzeit oder
-Maximalbudget pro Qualitätstufe. Diese Werte müssen anhand vorhandener Effekte
-und reproduzierbarer Szenen bestimmt werden. Derzeit liegt lokal kein fertiges
-NAP-Paket für den vorgeschriebenen In-Game-Lauf vor.
+Maximalbudget pro Qualitätstufe. Die Explosion-Lichtkurve und der Effektpfad
+wurden inzwischen mit unveränderten Retail-Effekten in zwei NAP-only M01A-Läufen
+mit dem Effektlicht-Schalter an/aus ausgeführt. Diese bewegten Aufnahmen belegen
+den Laufzeitpfad, kalibrieren aber noch nicht den Lichtbeitrag. Die Artefakte,
+Manifestprüfung und Grenzen stehen unter
+[`Retail explosion transient-light run`](evidence/renderer/retail-explosion-transient-light-20261020/README.md).
+
+### Waffen-Mündungslichter: Retail-Abgleich (2026-10-20)
+
+Die Retail-Eingaben unter `Data/NAP/.runtime-test-stage/package-inputs-20261016/`
+enthalten 513 Gun-/Launcher-Konfigurationen. Davon referenzieren 454 die Kurve
+`l_gun01_flash`; alle Referenzen lösen sich gegen `Effects/fx/Lightanim.ini` auf.
+442 Konfigurationen setzen zugleich einen positiven `flash_radius`. Die Kurve
+hat zwei Frames bei 0,0 und 0,3 Sekunden und fällt von Intensität 1 auf 0.
+
+Ein UTF/CMP-Abgleich über dieselben NAP-eigenen Modelldateien fand für alle
+442 Kombinationen aus Kurve und Radius mindestens ein passendes Waffenmodell
+mit `hpfire`-Hardpoints. Die Daten decken 51 eindeutige Modellpfade ab. Der
+Laufzeitcode löst
+`Gun.light_anim` in `GameItemDb` auf und registriert beim Schuss pro
+`hpfire`-Hardpoint eine Lichtquelle. Damit ist die Retail-Datenabdeckung für den
+großen Teil der Waffen bestätigt. Ein aktueller Release-ON/OFF-Lauf in Hi02
+zeigt im Debug-Overlay 0 akzeptierte Quellen bei deaktiviertem Schalter und 3
+bei aktiviertem Schalter. Die Aufnahmen liegen unter
+`Data/docs/evidence/renderer/weapon-muzzle-lights-20261020/`. Wegen der bewegten
+Szene, leicht abweichender Kamera und llvmpipe-Software-Rendering ist der
+Lichtbeitrag noch nicht pixelgenau kalibriert; eine Abnahme in der festen
+FP7-Testszene auf Hardware bleibt offen.
+
+Das Debug-Overlay weist jetzt zusätzlich die im aktuellen Frame noch im
+Transient-Budget enthaltenen Waffen-Mündungslichter aus. Der Zähler wird nach
+Prioritätsverdrängung berechnet; er zählt daher weder abgelehnte noch später
+verdrängte Quellen als akzeptiert. So lässt sich ein zukünftiger gleicher
+ON/OFF-Lauf von einer Szene unterscheiden, in der kein Mündungslicht das
+Lichtbudget erreicht.

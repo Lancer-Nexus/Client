@@ -27,7 +27,9 @@ exportiert der Client CSV mit CPU-Framezeiten, Frameintervall, Auflösung,
 Renderer, asynchronen GPU-Passproben und einer JSON-Spalte mit den beim ersten
 Profilframe aktiven Renderoptionen. Diese Anfangswerte gelten als Profilmetadaten;
 bei während der Aufnahme live umgeschalteten Optionen muss die Änderung separat
-protokolliert oder mit getrennten Aufnahmen verglichen werden. Der Ausgabepfad steht im Client-Log
+protokolliert oder mit getrennten Aufnahmen verglichen werden. Die CSV-Spalte
+`dropped_simulation_ticks_total` zeichnet kumulative verworfene Simulationsschritte
+pro Frame auf; ein Anstieg markiert überlastete Samples. Der Ausgabepfad steht im Client-Log
 unter `Profile`; unter Linux liegt die Datei in
 `$XDG_DATA_HOME/LancerNexus/profiles/` (bei leerem `XDG_DATA_HOME` im
 Standarddatenverzeichnis). Der Profilmodus gilt nur für diesen Start, beendet
@@ -38,7 +40,28 @@ die Aufnahme nach dem Export und blendet die Debug-Oberfläche nicht ein.
 - Frameintervall p50/p95/p99 und FPS-Verteilung, getrennt vom CPU Update+Draw.
 - Asynchrone GPU-Zeit je Renderpass inklusive Sample-Alter; Passzeiten nicht als Gesamt-GPU-Zeit aufsummieren, falls sie sich überlappen.
 - Auflösung, sichtbare Objekte, aktive Lichter/Partikel und Renderoptionen je Profil.
+- Transparenzbefehle je Frame, aufgeschlüsselt in Material-, Fade-, Override-
+  und Billboard-Befehle. Die Zähler beschreiben eingereihte Arbeit, nicht
+  ausgeführte GPU-Draws; zusammen mit GPU-Zeit des Transparent-Passes und
+  VertexBuffer-Drawcalls helfen sie, dichte transparente Szenen einzugrenzen.
 - Simulation-overload- und Slow-update-Meldungen getrennt vom Renderprofil erfassen.
+  Der kumulative Zähler `dropped_simulation_ticks_total` erlaubt die Zuordnung
+  direkt zu einzelnen Renderframes. Der [NAP-only-Lauf mit Zähler](profile-overload-counter-20261019/README.md)
+  bestätigt 300 CSV-Zeilen und kennzeichnet einen Overload-Anstieg von 472 Takten.
 - Wiederholungen und Streuung berichten; keine einzelne Messung als FPS-Garantie ausgeben.
 
 Intro, Kampf/Explosion, Nebel, Asteroiden, Basis, Planet und DFM bleiben eigene Szenenprofile. Erst wenn diese Profile auf dem RTX-System vorliegen, lassen sich sinnvolle FPS-Ziele und gezielte Optimierungen festlegen.
+
+
+## Full-quality OpenGL captures (2026-10-19)
+
+Two Release `19edc4a` NAP-only captures explicitly enabled the current render
+options on Intel HD 4600 at 1280×720. An exploratory run disabled normal/PBR
+maps and IBL. In the last 150 of 300 frames, the full-on runs measured 40.04
+and 52.80 FPS median; maps-off measured 47.56 FPS. The moving M01A/FP7 scene
+and simulation load varied between runs and the result ordering reverses, so
+this cannot isolate the cost of maps. Full-on runs reached 355–467 dropped
+simulation ticks. Asynchronous GPU timer outliers are not frame-aligned totals.
+These verify combined-option startup/rendering on this iGPU, not a stable
+performance baseline. Full CSVs and NAP provenance: [Full-quality profiles]
+(full-quality-capture-20261019/README.md).
