@@ -104,3 +104,24 @@ SDL_VIDEODRIVER=x11 GDK_BACKEND=x11 GTK_USE_PORTAL=0 DISPLAY=:0 \
 ```
 
 Aufnahme mit `import -window root <png>`.
+## Assets in LI09 vollständig aufgelöst (2026-11-15, Teil 7)
+
+Zwei Ursachen für die „fehlenden Texturen" waren keine Datenlücken, sondern
+Auflösungsfehler:
+
+1. **Text-IDs:** Die LI09-Namen liegen in `Discovery.dll`, nicht in den
+   Retail-DLLs. `[Resources]` in `librelancer.ini` listet die DLL jetzt mit;
+   `Strings: Not Found` fällt von 34 auf 0, HUD/Ziel/Kontaktliste zeigen
+   „Battleship Gettysburg", System LI09, Entfernungen.
+2. **Materialien/Texturen:** Das Paket legt
+   `solar/planets/<planet>/<planet>.mat` und
+   `solar/planets/detailmaps/*.txm` flach unter `solar/planets/` ab. Der
+   Client fragte die Retail-Struktur ab und meldete pro Sitzung 70 `.mat` und
+   85 `.txm` als fehlend. `GameItemDb.DataPath` fällt jetzt auf die flache
+   Variante zurück (`Client 90df060da`).
+
+**Beleg** (`client-assets-resolved.log`, `li09-materials-resolved.png`):
+`Entering system LI09`, `Spawning self`, **0 × „not found"** (vorher 172),
+Debug-Overlay 376,8 MiB geladene Texturen. Töne: `Data/NAP/Sounds` enthielt
+80 Waffen-/Effekt-Sounds nur als FLAC (kein Decoder im Client); `Data
+f09fa3f` ergänzt `tools/transcode_audio_flac.py` und die WAV-Geschwister.
