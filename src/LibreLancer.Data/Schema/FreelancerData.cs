@@ -209,6 +209,8 @@ public class FreelancerData
         Run(() =>
         {
             Universe = new UniverseIni(Freelancer.UniversePath!, this, stringPool);
+            FLLog.Debug("Universe",
+                $"path={Freelancer.UniversePath}; backing={VFS.GetBackingFileName(Freelancer.UniversePath!)}; bases={Universe.Bases.Count}; systems={Universe.Systems.Count}");
         });
         //Pilots
         Run(() =>

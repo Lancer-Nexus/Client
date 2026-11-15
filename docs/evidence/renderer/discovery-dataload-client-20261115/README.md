@@ -71,6 +71,28 @@ Dafür nötig (Commit `afff3a4a7`):
   `Entering system Hi02`, **0 Errors, 0 Crashes, 5 benigne Warnungen**,
   FPS ≈ 180, Szene gerendert.
 
+## Full-Stack-E2E (Client → Gateway → Coordinator → LLServer)
+
+`e2e-full-stack-li09-base.png`, `e2e-full-stack-li09-space.png` (+ Logs):
+ein echter Clientlauf gegen MySQL 8.4, Redis, Gateway, Coordinator und einen
+LLServer mit den Clean-Discovery-Daten.
+
+- Login über das Gateway (`Client: Login success`), Charakterauswahl gegen die
+  echte Instanz (`opening id 4`, Snapshot `revision=7`).
+- Basisaufenthalt (`music_losangeles`), Start ins All
+  (`Client: Spawning in LI09`, `Entering system LI09`, `Spawning self`).
+- Overlay im Spiel: `LANCER NEXUS | CONNECTED — INSTANCE li01,
+  SERVER 127.0.0.2:25443, SYSTEM LI09, PING 0ms, FPS 177`.
+
+Zwei dafür nötige Korrekturen:
+
+- Die Instanz besitzt `SystemIds = ["li01","LI09"]` (der Discovery-Neustart liegt
+  in LI09); sonst lehnt das Gateway die Charakterauswahl ab.
+- Im `bin`-Ausgabeverzeichnis lag ein **alter NAP-Paket-Snapshot**
+  (`packages/active.json`), der die losen Daten überstimmte (198 statt 465
+  Basen, 53 statt 132 Systeme) und `LI09_07_Base` unauffindbar machte. Nach dem
+  Entfernen lädt der Client `bases=465; systems=132` aus `Data/SDK`+`Data/NAP`.
+
 ## Reproduktion
 
 Staging aus `Data/SDK` + `Data/NAP` in ein Client-`data` (case-gefaltet,
