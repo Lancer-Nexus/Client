@@ -20,6 +20,9 @@ public enum ShipType
     Transport,
     Capital,
     Mining,
+    // Discovery-specific ship types (INI values use upper snake case).
+    MISSION_SATELLITE,
+    WEAPONS_PLATFORM,
 }
 
 [ParsedSection]
