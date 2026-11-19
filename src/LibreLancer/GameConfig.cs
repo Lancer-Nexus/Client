@@ -187,20 +187,83 @@ namespace LibreLancer
         {
             Saved?.Invoke(this);
 
-            using var writer = new StreamWriter(filePath());
-            writer.WriteLine("[Librelancer]");
-            writer.WriteLine($"freelancer_path = {FreelancerPath}");
-            writer.WriteLine($"res_width = {BufferWidth}");
-            writer.WriteLine($"res_height = {BufferHeight}");
-            writer.WriteLine($"uuid = {UUID:D}");
-            writer.WriteLine($"cluster_gateway_url = {ClusterGatewayUrl}");
-            writer.WriteLine($"cluster_target_system = {ClusterTargetSystem}");
-            writer.WriteLine($"cluster_region = {ClusterRegion}");
-            writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
-            writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
-            writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
-            writer.WriteLine();
-            Settings.Write(writer);
+            // A save must never destroy values it was not given. When the in-memory
+            // value is empty (config re-created after a failed read, settings applied
+            // from a screen that does not carry cluster fields), keep what the file
+            // already had instead of writing an empty line.
+            var previous = ReadExistingValues();
+            string Keep(string key, string current) =>
+                !string.IsNullOrWhiteSpace(current)
+                    ? current
+                    : previous.TryGetValue(key, out var existing) ? existing : current;
+
+            var target = filePath();
+            var temp = target + ".tmp";
+            using (var writer = new StreamWriter(temp))
+            {
+                writer.WriteLine("[Librelancer]");
+                writer.WriteLine($"freelancer_path = {Keep("freelancer_path", FreelancerPath)}");
+                writer.WriteLine($"res_width = {BufferWidth}");
+                writer.WriteLine($"res_height = {BufferHeight}");
+                writer.WriteLine($"uuid = {UUID:D}");
+                writer.WriteLine($"cluster_gateway_url = {Keep("cluster_gateway_url", ClusterGatewayUrl)}");
+                writer.WriteLine($"cluster_target_system = {Keep("cluster_target_system", ClusterTargetSystem)}");
+                writer.WriteLine($"cluster_region = {Keep("cluster_region", ClusterRegion)}");
+                writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
+                writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
+                writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
+                writer.WriteLine();
+                Settings.Write(writer);
+            }
+
+            File.Move(temp, target, true);
+        }
+
+        private Dictionary<string, string> ReadExistingValues()
+        {
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string path;
+            try
+            {
+                path = filePath();
+            }
+            catch
+            {
+                return values;
+            }
+
+            if (!File.Exists(path))
+            {
+                return values;
+            }
+
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(path);
+            }
+            catch
+            {
+                return values;
+            }
+
+            foreach (var line in lines)
+            {
+                var separator = line.IndexOf('=');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var key = line[..separator].Trim();
+                var value = line[(separator + 1)..].Trim();
+                if (key.Length != 0 && value.Length != 0)
+                {
+                    values[key] = value;
+                }
+            }
+
+            return values;
         }
 
         private static string DefaultConfigPath()

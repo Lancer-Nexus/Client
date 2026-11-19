@@ -420,6 +420,15 @@ namespace LibreLancer.Utf.Mat
                 bm.Library = res;
                 if (type.Contains("Ot") || bm.Glass || isHudMaterial)
                     bm.AlphaEnabled = true;
+                if (((Oc.HasValue && Oc.Value < 1f) || bm.AlphaEnabled) &&
+                    Environment.GetEnvironmentVariable("LL_LOG_MATERIAL_ALPHA") == "1")
+                {
+                    var ocText = Oc.HasValue
+                        ? Oc.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        : "none";
+                    FLLog.Debug("Material",
+                        $"{Name} type={type} oc={ocText} alpha={bm.AlphaEnabled} glass={bm.Glass} two={bm.DoubleSided}");
+                }
                 if (type.Contains("Two"))
                     bm.DoubleSided = true;
                 if (type.Contains("Et"))
