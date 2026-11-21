@@ -24,6 +24,13 @@ public static class ParseHelpers
     public static bool ComponentCheck(int c, Section s, Entry e, int min = -1)
     {
         if (min == -1) min = c;
+        // Mod data contains "key = " lines; an empty value is not an error, the
+        // field simply stays unset.
+        if (e.Count == 0)
+        {
+            FLLog.Debug("Ini", "Empty value for " + e.Name + IniDiagnostic.FormatLine(s.File, e.Line, s));
+            return false;
+        }
         if (e.Count > c)
             FLLog.Warning("Ini", "Too many components for " + e.Name + IniDiagnostic.FormatLine(s.File, e.Line, s));
         if (e.Count >= min)

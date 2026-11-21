@@ -1891,7 +1891,8 @@ public class GameItemDb
             if (!string.IsNullOrWhiteSpace(source.Zone) &&
                 !sys.ZoneDict.TryGetValue(source.Zone, out bandZone))
             {
-                FLLog.Error("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
+                // Discovery references a band zone it does not ship; the band still loads.
+                FLLog.Warning("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
                 return null;
             }
 
