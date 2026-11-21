@@ -24,6 +24,14 @@ public static class IniDiagnostic
 
     public static void UnknownEntry(Entry e, Section s)
     {
+        // Mod data carries malformed keys such as ":gap"; they cannot match any
+        // field, so do not report them as schema gaps.
+        if (e.Name.StartsWith(':'))
+        {
+            FLLog.Debug("Ini", "Ignoring malformed entry " + e.Name + FormatLine(s.File, e.Line, s));
+            return;
+        }
+
         FLLog.Warning("Ini", "Unknown entry " + e.Name + FormatLine(s.File, e.Line, s));
     }
 
