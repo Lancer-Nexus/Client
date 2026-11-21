@@ -577,6 +577,15 @@ namespace LibreLancer
                             state.ui.Event("IncorrectPassword");
                     });
                 }
+                catch (AccountAlreadyInSessionException error)
+                {
+                    FLLog.Error("Gateway", error.Message);
+                    state.Game.QueueUIThread(() =>
+                    {
+                        if (netClient == client)
+                            state.ui.Event("AccountInUse");
+                    });
+                }
                 catch (ClientVersionMetadataException)
                 {
                     state.Game.QueueUIThread(() =>

@@ -37,6 +37,13 @@ public sealed record NexusGatewayLoginResult(
 public sealed record NexusGatewayRefreshResult(
     string AccessToken, string RefreshToken, Guid SessionId, DateTime ExpiresAtUtc);
 
+/// <summary>
+/// The account already holds a live Gateway session on another instance. Only one
+/// instance per account may run, so the login is rejected with HTTP 409.
+/// </summary>
+public sealed class AccountAlreadyInSessionException()
+    : Exception("This account is already signed in on another instance. Close that client and try again.");
+
 public sealed class NexusGatewayLogin : IDisposable
 {
     private readonly HttpClient http;
@@ -87,6 +94,8 @@ public sealed class NexusGatewayLogin : IDisposable
             new GatewayCredentials(email, password, decision.HandshakeToken), cancellationToken);
         if (loginResponse.StatusCode == HttpStatusCode.Unauthorized)
             throw new UnauthorizedAccessException("Gateway credentials were rejected.");
+        if (loginResponse.StatusCode == HttpStatusCode.Conflict)
+            throw new AccountAlreadyInSessionException();
         if (!loginResponse.IsSuccessStatusCode)
             throw new HttpRequestException($"Gateway login failed with HTTP {(int)loginResponse.StatusCode}.");
         var login = await loginResponse.Content.ReadFromJsonAsync<GatewayLoginResponse>(
