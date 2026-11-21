@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.IO;
 using LibreLancer.Data.Schema;
+using LibreLancer.Data.Text;
 using LibreLancer.Graphics;
 using LibreLancer.Fx;
 using LibreLancer.Graphics.Vertices;
@@ -1381,7 +1382,8 @@ internal static class MainClass
             if (arg.StartsWith("--email", StringComparison.Ordinal) ||
                 arg.StartsWith("--password", StringComparison.Ordinal) ||
                 arg.StartsWith("--credentials-file", StringComparison.Ordinal) ||
-                arg.StartsWith("--character", StringComparison.Ordinal))
+                arg.StartsWith("--character", StringComparison.Ordinal) ||
+                arg.StartsWith("--language", StringComparison.Ordinal))
             {
                 Console.Error.WriteLine("Automated login options are available in Debug builds only.");
                 Environment.ExitCode = 2;
@@ -1401,6 +1403,14 @@ internal static class MainClass
         {
             Func<string>? filePath = configPath is null ? null : () => configPath;
             var cfg = GameConfig.Create(true, filePath);
+            var languageArgument = startupArgs.FirstOrDefault(a =>
+                a.StartsWith("--language=", StringComparison.Ordinal));
+            if (languageArgument != null)
+            {
+                cfg.TextLanguage = languageArgument["--language=".Length..].Trim();
+            }
+            JsonTextResources.RequestedLanguage =
+                string.IsNullOrWhiteSpace(cfg.TextLanguage) ? null : cfg.TextLanguage;
             renderOverrides.Apply(cfg);
             if ((startNewGame || loadSavePath is not null) &&
                 !string.IsNullOrWhiteSpace(cfg.ClusterGatewayUrl))
@@ -2080,6 +2090,10 @@ internal static class MainClass
             {
                 if (character is not null) { error = "--character may be supplied only once."; return false; }
                 character = arg[12..];
+            }
+            else if (arg.StartsWith("--language=", StringComparison.Ordinal))
+            {
+                // Consumed by the main argument parser; ignored here.
             }
             else if (arg.StartsWith("--", StringComparison.Ordinal))
             {

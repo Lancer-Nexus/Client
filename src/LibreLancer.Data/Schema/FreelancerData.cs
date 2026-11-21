@@ -29,6 +29,7 @@ using LibreLancer.Data.Schema.Pilots;
 using LibreLancer.Data.Schema.RandomMissions;
 using LibreLancer.Data.Schema.Voices;
 using LibreLancer.Data.Schema.Storyline;
+using LibreLancer.Data.Text;
 
 namespace LibreLancer.Data.Schema;
 
@@ -155,6 +156,9 @@ public class FreelancerData
 
         var stringPool = new IniStringPool();
 
+        // Extracted JSON texts overlay the DLL strings; a partial language keeps
+        // the untranslated entries from the fallback language and the DLLs.
+        JsonTextResources.Apply(VFS, Freelancer.Resources);
         Infocards = new InfocardManager(Freelancer.Resources);
 
         List<Action> tasks = [];

@@ -27,6 +27,9 @@ namespace LibreLancer
 		public int BufferHeight = 768;
         [Entry("uuid")]
 		public Guid UUID = Guid.Empty;
+        [Entry("text_language")]
+        public string TextLanguage = "";
+
         [Entry("cluster_gateway_url")]
         public string ClusterGatewayUrl = "";
         [Entry("cluster_target_system")]
@@ -206,6 +209,7 @@ namespace LibreLancer
                 writer.WriteLine($"res_width = {BufferWidth}");
                 writer.WriteLine($"res_height = {BufferHeight}");
                 writer.WriteLine($"uuid = {UUID:D}");
+                writer.WriteLine($"text_language = {Keep("text_language", TextLanguage)}");
                 writer.WriteLine($"cluster_gateway_url = {Keep("cluster_gateway_url", ClusterGatewayUrl)}");
                 writer.WriteLine($"cluster_target_system = {Keep("cluster_target_system", ClusterTargetSystem)}");
                 writer.WriteLine($"cluster_region = {Keep("cluster_region", ClusterRegion)}");
