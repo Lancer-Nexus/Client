@@ -155,10 +155,10 @@ public static class SectionParser
                 }
                 break;
             case SupportedType.Float:
-                tw.AppendLine("if (ParseHelpers.ComponentCheck(1, section, entry))");
+                tw.AppendLine("if (ParseHelpers.ScalarFloatCheck(section, entry))");
                 using (tw.Block())
                 {
-                    SetValue("entry[0].ToSingle()");
+                    SetValue("ParseHelpers.ScalarFloat(entry)");
                     ErrorChecking(tw, index, requiredBlock);
                 }
 

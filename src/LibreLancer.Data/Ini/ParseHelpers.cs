@@ -32,6 +32,39 @@ public static class ParseHelpers
         return false;
     }
 
+
+    /// <summary>
+    /// Discovery writes some scalar values with a decimal comma ("0,5"). The INI
+    /// reader splits on ',' and hands two integer-looking components to a single
+    /// float field, which used to be truncated to 0. Recognise that shape and
+    /// join it back instead of warning about extra components.
+    /// </summary>
+    public static bool IsDecimalCommaPair(Entry e) =>
+        e.Count == 2 && LooksLikeInteger(e[0]) && LooksLikeInteger(e[1]);
+
+    private static bool LooksLikeInteger(ValueBase? value)
+    {
+        var text = value?.ToString();
+        return !string.IsNullOrEmpty(text) &&
+               int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign,
+                   System.Globalization.CultureInfo.InvariantCulture, out _);
+    }
+
+    public static float ScalarFloat(Entry e)
+    {
+        if (IsDecimalCommaPair(e))
+        {
+            var whole = e[0].ToString();
+            var fraction = e[1].ToString();
+            return float.Parse($"{whole}.{fraction}", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        return e[0].ToSingle();
+    }
+
+    public static bool ScalarFloatCheck(Section s, Entry e) =>
+        IsDecimalCommaPair(e) || ComponentCheck(1, s, e);
+
     private static bool HasIgnoreCase(string[] array, string value) => array.Any(t => t.Equals(value, StringComparison.OrdinalIgnoreCase));
 
     public static IEnumerable<Section> Chunk(string[] delimiters, Section parent)
