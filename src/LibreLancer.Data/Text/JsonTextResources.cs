@@ -178,7 +178,14 @@ public static class JsonTextResources
                 continue;
             }
 
-            target[id] = entry.Value.GetString() ?? "";
+            // An empty value means "not translated yet"; keep the fallback or DLL text.
+            var text = entry.Value.GetString();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            target[id] = text;
             applied++;
         }
 
