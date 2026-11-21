@@ -274,6 +274,15 @@ public class GameDataManager
         return audio;
     }
 
+    // Only the file name is renamed; directories keep their spelling.
+    private static string ReplaceFileNameSpaces(string path)
+    {
+        var separator = path.LastIndexOfAny(new[] { '\\', '/' });
+        return separator < 0
+            ? path.Replace(' ', '_')
+            : path[..(separator + 1)] + path[(separator + 1)..].Replace(' ', '_');
+    }
+
     public Stream? GetAudioStream(string id)
     {
         var audio = Items.Ini.Audio.Entries.FirstOrDefault((arg) =>
@@ -286,13 +295,25 @@ public class GameDataManager
             {
                 return Items.VFS.Open(path);
             }
-            // Discovery ships most retail .wav assets converted to .ogg.
+            // Discovery ships most retail .wav assets converted to .ogg, and renames the
+            // spaced retail names to underscores (audio\sounds\fx\med explo 1.wav is
+            // med_explo_1.ogg). Try the extension and the file name separately.
+            var candidates = new List<string>();
             if (path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(path[..^4] + ".ogg");
+            if (path.Contains(' '))
             {
-                var ogg = path[..^4] + ".ogg";
-                if (Items.VFS.FileExists(ogg))
+                var underscored = ReplaceFileNameSpaces(path);
+                candidates.Add(underscored);
+                if (underscored.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                    candidates.Add(underscored[..^4] + ".ogg");
+            }
+            foreach (var candidate in candidates)
+            {
+                if (Items.VFS.FileExists(candidate))
                 {
-                    return Items.VFS.Open(ogg);
+                    FLLog.Debug("GameData", $"Audio file {path} resolved to {candidate}");
+                    return Items.VFS.Open(candidate);
                 }
             }
 
