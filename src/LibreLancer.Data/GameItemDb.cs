@@ -510,7 +510,9 @@ public class GameItemDb
                     }
                     if (npc == null)
                     {
-                        FLLog.Error("MRoom", $"Unable to create fixed npc '{n.Npc}' for {b.Nickname}_{room.Nickname}");
+                        // 11 of 1559 room fixtures in Discovery reference an npc it never
+                        // defines; the room still works without that fixture.
+                        FLLog.Warning("MRoom", $"Room fixture npc '{n.Npc}' is not defined, skipping it for {b.Nickname}_{room.Nickname}");
                         continue;
                     }
                     npc.Placement = new(n.StandMarker, ResolveThn(n.Script), n.Action ?? "");
@@ -2005,7 +2007,9 @@ public class GameItemDb
             {
                 if (!sys.ZoneDict.TryGetValue(lz.Zone, out z.Zone))
                 {
-                    FLLog.Error("System", "Loot zone " + lz.Zone + " zone does not exist in " + sys.Nickname);
+                    // Discovery points a few loot zones at zones it does not ship; the
+                    // remaining entries still work, so this is a data notice.
+                    FLLog.Warning("System", "Loot zone " + lz.Zone + " zone does not exist in " + sys.Nickname);
                 }
             }
         }
