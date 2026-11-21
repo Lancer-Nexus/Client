@@ -39,16 +39,22 @@ namespace LibreLancer.Thn.Events
                 return;
             }
 
+            // A cutscene target can lack the particle renderer the script expects
+            // (imported THN files reference effects the data does not bring). Skipping
+            // the animation keeps the scene running instead of crashing the client.
             if (Duration <= float.Epsilon)
             {
                 if (obj.Engine != null)
                 {
                     obj.Engine.Speed = SParam;
                 }
+                else if (obj.Object?.RenderComponent is ParticleEffectRenderer ren)
+                {
+                    ren.SParam = SParam;
+                }
                 else
                 {
-                    var ren = ((ParticleEffectRenderer?)obj.Object!.RenderComponent);
-                    ren?.SParam = SParam;
+                    FLLog.Warning("Thn", $"PSys target {Targets[0]} has no particle renderer");
                 }
             }
             else
@@ -59,10 +65,14 @@ namespace LibreLancer.Thn.Events
                 {
                     startValue = obj.Engine.Speed;
                 }
+                else if (obj.Object?.RenderComponent is ParticleEffectRenderer ren)
+                {
+                    startValue = ren.SParam;
+                }
                 else
                 {
-                    var ren = ((ParticleEffectRenderer)obj.Object?.RenderComponent!);
-                    startValue = ren.SParam;
+                    FLLog.Warning("Thn", $"PSys target {Targets[0]} has no particle renderer");
+                    return;
                 }
 
                 instance.AddProcessor(new SParamAnimation(obj, this, startValue));
