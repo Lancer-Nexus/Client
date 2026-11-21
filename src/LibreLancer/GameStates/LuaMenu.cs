@@ -503,6 +503,10 @@ namespace LibreLancer
                         return;
                     }
 
+                    ClientSession.Record(
+                        new Uri(state.Game.Config.ClusterGatewayUrl, UriKind.Absolute),
+                        login.AccessToken!);
+
                     var roster = await gateway.ListCharactersAsync(login.AccessToken!, login.AccountId!.Value,
                         login.SessionId!.Value, cancellation);
                     CharacterRosterEntryV1? selected = null;

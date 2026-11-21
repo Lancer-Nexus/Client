@@ -1456,6 +1456,9 @@ internal static class MainClass
             game.DebugCharacterName = character;
 #endif
             game.Run();
+            // The gateway keeps the account locked while a session is live, so the
+            // login is given back when the client exits normally.
+            LibreLancer.Net.ClientSession.TryRevoke(TimeSpan.FromSeconds(3));
         }, () => game?.Crashed());
     }
 
