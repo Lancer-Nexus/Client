@@ -87,7 +87,11 @@ public static class JsonTextResources
         string? fallbackLanguage = null;
         if (!string.Equals(language, defaultLanguage, StringComparison.OrdinalIgnoreCase))
         {
-            if (!entries.Any(e => string.Equals(e.Language, language, StringComparison.OrdinalIgnoreCase)))
+            // A language is available when at least one listed resource file exists
+            // for it; the manifest itself always describes the extracted language.
+            var available = entries.Any(e =>
+                vfs.FileExists($"{DirectoryName}/{language}/{FilePart(e.File)}"));
+            if (!available)
             {
                 FLLog.Warning("Text", $"No JSON texts for '{language}'; using '{defaultLanguage}'");
                 language = defaultLanguage;
@@ -110,9 +114,7 @@ public static class JsonTextResources
             var target = resources[entry.Order];
             // manifest 'file' is relative to the texts root and already carries the
             // language directory; the requested language is applied separately.
-            var fileName = entry.File.Contains('/')
-                ? entry.File[(entry.File.LastIndexOf('/') + 1)..]
-                : entry.File;
+            var fileName = FilePart(entry.File);
             if (fallbackLanguage != null)
             {
                 var fallbackCounts = ApplyFile(vfs, fallbackLanguage, fileName, target);
@@ -130,6 +132,11 @@ public static class JsonTextResources
             (fallbackLanguage != null ? $", fallback '{fallbackLanguage}'" : "") + ")");
         return new Result(strings, infocards, language, fallbackLanguage);
     }
+
+    private static string FilePart(string manifestPath) =>
+        manifestPath.Contains('/')
+            ? manifestPath[(manifestPath.LastIndexOf('/') + 1)..]
+            : manifestPath;
 
     private static Counts ApplyFile(FileSystem vfs, string language, string file, ResourceDll target)
     {
