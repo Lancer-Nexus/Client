@@ -42,7 +42,7 @@ namespace LibreLancer.Fx
             if (count < 2)
                 return;
             // draw
-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
+            var node_tr = instance.NodeTransforms[node.NodeIdx];
             var res = instance.Resources;
             TextureHandler.Update(Texture, res);
             var frame = GetFrame((float) instance.GlobalTime, sparam, ref instance.Buffer[nodeIdx, 0]);

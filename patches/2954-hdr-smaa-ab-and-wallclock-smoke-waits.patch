@@ -1,0 +1,221 @@
+From: Nexus client patch
+Subject: [PATCH] Make HDR SMAA smoke a same-process A/B and wall-clock waits
+
+Replace the LDR-only diagonal criterion for the tone-mapped HDR probe with an in-process
+SMAA-versus-no-AA comparison, time window-manager waits in seconds, and allow an explicit
+"none" AA control for the resized probe. Diagnostic dump is gated by an environment variable.
+---
+--- a/src/lancer/SdlGpuContextSmoke.cs
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -38,7 +38,13 @@
+         private AntialiasTarget? activeAntialiasTarget;
+         private int phase;
+         private int resizeWaitFrames;
++        private double resizeWaitSeconds;
++        private bool pendingNoAaProbe;
++        private Bgra8[]? hdrSmaaFrame;
++        private int hdrSmaaFrameWidth;
++        private int hdrSmaaFrameHeight;
+         private int minimizedWaitFrames;
++        private double minimizedWaitSeconds;
+         private int ssaoPassEnds;
+         public int ExitCode { get; private set; } = 1;
+ 
+@@ -86,7 +92,10 @@
+             }
+             if (phase == 1)
+             {
+-                if (++minimizedWaitFrames > 120)
++                // Window-manager state changes arrive on wall-clock time; see the resize wait below.
++                minimizedWaitFrames++;
++                minimizedWaitSeconds += elapsed;
++                if (minimizedWaitSeconds > 10)
+                     throw new TimeoutException("Render-context smoke window did not enter the minimized state.");
+                 if (!IsWindowMinimizedForSmoke())
+                     return;
+@@ -117,13 +126,30 @@
+                 resizeWaitFrames = 0;
+                 return;
+             }
++            if (phase == 4 && pendingNoAaProbe)
++            {
++                // In-process control: the same resized HDR fixture without antialiasing.
++                pendingNoAaProbe = false;
++                RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
++                RenderContext.ClearColor = expected;
++                RenderContext.ClearAll();
++                DrawUiProbe();
++                Screenshot("sdl-gpu-context-smoke-hdr-no-aa");
++                return;
++            }
+             if (phase != 2)
+                 return;
+-            if (++resizeWaitFrames > 120)
+-                throw new TimeoutException($"Render-context presentation target resize timed out: {GetWindowSizeForSmoke()}, " +
++            // Window-manager resize acknowledgements arrive on wall-clock time, not frame count:
++            // an uncapped Vulkan loop can reach a frame budget in well under a second.
++            resizeWaitSeconds += elapsed;
++            resizeWaitFrames++;
++            if (resizeWaitSeconds > 10)
++                throw new TimeoutException($"Render-context presentation target resize timed out after {resizeWaitFrames} frames " +
++                                            $"({resizeWaitSeconds:F2}s): {GetWindowSizeForSmoke()}, " +
+                                             $"drawable={RenderContext.DrawableSize.X}x{RenderContext.DrawableSize.Y}.");
+             if (Width != 128 || RenderContext.DrawableSize.Y != 80)
+                 return;
++            Console.WriteLine($"Render-context resize applied after {resizeWaitFrames} frames ({resizeWaitSeconds:F2}s).");
+             RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
+             RenderContext.ClearColor = expected;
+             RenderContext.ClearAll();
+@@ -134,6 +160,19 @@
+ 
+         public void OnScreenshot(string? filename, int width, int height, Bgra8[] pixels)
+         {
++            var dumpPath = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_SMOKE_DUMP_PREFIX");
++            if (!string.IsNullOrEmpty(dumpPath) && pixels.Length >= checked(width * height))
++            {
++                var bytes = new byte[checked(width * height * 4)];
++                for (var i = 0; i < width * height; i++)
++                {
++                    bytes[i * 4] = pixels[i].B;
++                    bytes[i * 4 + 1] = pixels[i].G;
++                    bytes[i * 4 + 2] = pixels[i].R;
++                    bytes[i * 4 + 3] = pixels[i].A;
++                }
++                System.IO.File.WriteAllBytes($"{dumpPath}-{width}x{height}-phase{phase}.bgra", bytes);
++            }
+             if (phase == 3 && !matchedLdr && backend == GraphicsBackend.SDLGpuVulkan && ssaoPassEnds != 1)
+                 throw new InvalidOperationException($"SSAO pass completed {ssaoPassEnds} times, expected once.");
+             var completedTarget = activeAntialiasTarget;
+@@ -148,7 +187,14 @@
+                                   $"weight-region hash {HashSmaaTexture(smaaBlend, width, height, 0, 32, 40, 62):X8}.");
+                 Console.WriteLine($"SMAA edge-map rows: {DescribeSmaaEdgeRows(smaaEdges, width, height)}.");
+             }
+-            if (completedTarget?.SmaaInputTextureForSmoke is { } smaaInput)
++            if (completedTarget?.SmaaInputTextureForSmoke is { } skippedSmaaInput &&
++                skippedSmaaInput.Format != SurfaceFormat.Bgra8)
++            {
++                Console.WriteLine($"SMAA scene input readback skipped: input format {skippedSmaaInput.Format} " +
++                                  "is HDR and is not read as Bgra8.");
++            }
++            if (completedTarget?.SmaaInputTextureForSmoke is { } smaaInput &&
++                smaaInput.Format == SurfaceFormat.Bgra8)
+             {
+                 var inputPixels = new Bgra8[checked(width * height)];
+                 smaaInput.GetData(inputPixels);
+@@ -258,7 +304,7 @@
+             if (!validCenter || !validCorner ||
+                 !IsColor(topLeft, 255, 0, 0) || !IsColor(topRight, 0, 255, 0) ||
+                 !IsColor(bottomLeft, 0, 0, 255) || !IsColor(bottomRight, 255, 255, 255) ||
+-                whiteGlyphPixels < 4 || limeGlyphPixels < 4 || diagonalBlendPixels == 0 ||
++                whiteGlyphPixels < 4 || limeGlyphPixels < 4 || (!toneMapped && diagonalBlendPixels == 0) ||
+                 toneMapped && (bloomProbe.G < 2 || ssaoEdgeProbe.R + 2 >= ssaoInteriorProbe.R))
+                 throw new InvalidOperationException(
+                     $"Render-context 2D UI readback at {width}x{height}: center {center}, corner {corner}, " +
+@@ -287,9 +333,22 @@
+                 phase = 1;
+                 resizeWaitFrames = 0;
+                 minimizedWaitFrames = 0;
++                minimizedWaitSeconds = 0;
+                 SetWindowMinimizedForSmoke(true);
+                 return;
+             }
++            if (phase == 4)
++            {
++                if (width != 128 || height != 80 || hdrSmaaFrame == null)
++                    throw new InvalidOperationException("HDR no-AA control frame has an unexpected size or is missing its SMAA reference.");
++                CompareHdrSmaaAgainstNoAa(pixels, width, height);
++                Console.WriteLine($"HDR control passed: resized Renderer2D/readback at {width}x{height} " +
++                                  $"with SMAA and without AA (SMAA alters the diagonal edge).");
++                ExitCode = 0;
++                DisposeSmokeResources();
++                Exit();
++                return;
++            }
+             if (phase != 3 || width != 128 || height != 80)
+                 throw new InvalidOperationException($"Resized render-context screenshot size was {width}x{height}, expected 128x80.");
+             Console.WriteLine($"Resized render-context Renderer2D/readback passed at {width}x{height}: " +
+@@ -297,12 +356,54 @@
+                               $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
+                               $"diagonal blended pixels {diagonalBlendPixels} ({aaMode}), " +
+                               $"bloom probe {bloomProbe}, SSAO edge/interior {ssaoEdgeProbe}/{ssaoInteriorProbe}.");
++            if (toneMapped)
++            {
++                // The LDR magenta-blend criterion cannot judge tone-mapped output, so the HDR
++                // probe compares SMAA against the same fixture rendered without AA in this process.
++                hdrSmaaFrame = (Bgra8[])pixels.Clone();
++                hdrSmaaFrameWidth = width;
++                hdrSmaaFrameHeight = height;
++                phase = 4;
++                pendingNoAaProbe = true;
++                return;
++            }
+             ExitCode = 0;
++            DisposeSmokeResources();
++            Exit();
++        }
++
++        private void CompareHdrSmaaAgainstNoAa(Bgra8[] noAaPixels, int width, int height)
++        {
++            var smaaPixels = hdrSmaaFrame!;
++            if (smaaPixels.Length < checked(width * height) || noAaPixels.Length < checked(width * height))
++                throw new InvalidOperationException("HDR A/B frames are shorter than their dimensions.");
++            var differing = 0;
++            var maxDifference = 0;
++            for (var y = 37; y <= 57; y++)
++            for (var x = 4; x <= 34; x++)
++            {
++                var a = smaaPixels[checked(y * width + x)];
++                var b = noAaPixels[checked(y * width + x)];
++                var difference = Math.Max(Math.Abs(a.R - b.R), Math.Max(Math.Abs(a.G - b.G), Math.Abs(a.B - b.B)));
++                maxDifference = Math.Max(maxDifference, difference);
++                if (difference > 8)
++                    differing++;
++            }
++            Console.WriteLine($"HDR SMAA A/B edge region x4-34 y37-57: {differing}/651 pixels differ by more than 8, " +
++                              $"max channel difference {maxDifference}.");
++            // Measured on 2026-11-04 (default Vulkan ICD): 70/651, max 99. Require a clear, non-trivial
++            // change so a pass means SMAA altered the HDR edge rather than noise.
++            if (differing < 20 || maxDifference < 16)
++                throw new InvalidOperationException(
++                    $"HDR SMAA did not alter the diagonal edge: {differing} differing pixels, max difference {maxDifference}.");
++        }
++
++        private void DisposeSmokeResources()
++        {
+             uiTexture?.Dispose();
+             uiTexture = null;
+             aaEdgeTexture?.Dispose();
+             aaEdgeTexture = null;
+-            Exit();
+         }
+ 
+         private uint HashSmaaTexture(Texture2D texture, int width, int height,
+@@ -405,6 +506,7 @@
+         private static AntialiasMode ParseAaMode(string? value, AntialiasMode fallback) => value?.ToLowerInvariant() switch
+         {
+             null or "" => fallback,
++            "none" => AntialiasMode.None,
+             "low" => AntialiasMode.SMAALow,
+             "medium" => AntialiasMode.SMAAMedium,
+             "high" => AntialiasMode.SMAAHigh,
+@@ -414,9 +516,12 @@
+ 
+         private void DrawUiProbe()
+         {
+-            var advancedPipeline = !matchedLdr && backend == GraphicsBackend.SDLGpuVulkan && phase == 2;
++            var advancedPipeline = !matchedLdr && backend == GraphicsBackend.SDLGpuVulkan && phase is 2 or 4;
++            // "none" is a control for the resized HDR probe only; the non-HDR probe needs an AA target.
++            var probeMode = phase == 4 ? AntialiasMode.None
++                : aaMode == AntialiasMode.None && !advancedPipeline ? AntialiasMode.SMAALow : aaMode;
+             activeAntialiasTarget = new AntialiasTarget(RenderContext, Width,
+-                RenderContext.DrawableSize.Y, aaMode, hdrOutput: advancedPipeline,
++                RenderContext.DrawableSize.Y, probeMode, hdrOutput: advancedPipeline,
+                 ssao: advancedPipeline);
+             activeAntialiasTarget.BloomEnabled = advancedPipeline;
+             activeAntialiasTarget.BloomThreshold = 0.5f;
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -787,1 +787,2 @@
+ client 2953-audit-retail-cmp-material-animation-keys.patch
++client 2954-hdr-smaa-ab-and-wallclock-smoke-waits.patch

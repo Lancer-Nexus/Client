@@ -1,4 +1,5 @@
 using LibreLancer;
+using LibreLancer.Data.IO;
 using LibreLancer.Render.Materials;
 using LibreLancer.Resources;
 using LibreLancer.Utf.Mat;
@@ -8,12 +9,15 @@ namespace LibreLancer.Tests;
 
 public class GlowmapEmissionTests
 {
+    private static ServerResourceManager Resources() => new(null, new FileSystem());
+
     [Fact]
     public void GlowmapWithoutEmissionColorDefaultsToWhiteMask()
     {
-        var material = new Material((ResourceManager)null!) { Type = "DcDtEt", EtName = "glow" };
+        var resources = Resources();
+        var material = new Material(resources) { Type = "DcDtEt", EtName = "glow" };
 
-        material.Initialize(null!);
+        material.Initialize(resources);
 
         Assert.Equal(Color4.White, Assert.IsType<BasicMaterial>(material.Render).Ec);
     }
@@ -22,9 +26,10 @@ public class GlowmapEmissionTests
     public void ExplicitEmissionColorIsPreservedForGlowmapMask()
     {
         var emission = new Color4(0.25f, 0.5f, 0.75f, 1f);
-        var material = new Material((ResourceManager)null!) { Type = "DcDtEcEt", EtName = "glow", Ec = emission };
+        var resources = Resources();
+        var material = new Material(resources) { Type = "DcDtEcEt", EtName = "glow", Ec = emission };
 
-        material.Initialize(null!);
+        material.Initialize(resources);
 
         Assert.Equal(emission, Assert.IsType<BasicMaterial>(material.Render).Ec);
     }

@@ -25,7 +25,7 @@ internal class MacOSPlatform : IPlatform
 
     public byte[] GetMonospaceBytes()
     {
-        return File.ReadAllBytes("/System/Library/Fonts/Monaco.ttf");
+        return SDLIOStream.ReadAllBytes("/System/Library/Fonts/Monaco.ttf");
     }
 
     public PlatformEvents SubscribeEvents(IUIThread mainThread)

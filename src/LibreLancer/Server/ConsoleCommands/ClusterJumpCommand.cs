@@ -54,6 +54,19 @@ public sealed class ClusterJumpCommand : IConsoleCommand
             return;
         }
 
+        if (player.Base is not null)
+        {
+            player.RpcClient.OnConsoleMessage($"Launching and requesting cluster jump to {targetSystem.Nickname}.");
+            player.LaunchFromBase(() => player.JumpTo(targetSystem.Nickname, arrivalGate, []));
+            return;
+        }
+
+        if (player.Space is null)
+        {
+            player.RpcClient.OnConsoleMessage("Cluster jump requires a player ship in space.");
+            return;
+        }
+
         player.JumpTo(targetSystem.Nickname, arrivalGate, []);
         player.RpcClient.OnConsoleMessage($"Cluster jump to {targetSystem.Nickname} requested via {sourceGate.Nickname}.");
     }

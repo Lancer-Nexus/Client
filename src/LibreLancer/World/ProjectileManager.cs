@@ -14,9 +14,11 @@ using LibreLancer.Fx;
 using LibreLancer.Media;
 using LibreLancer.Net;
 using LibreLancer.Net.Protocol;
+using LibreLancer.Render;
 using LibreLancer.Resources;
 using LibreLancer.Sounds;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 
 namespace LibreLancer.World
 {
@@ -95,7 +97,7 @@ namespace LibreLancer.World
 
             foreach (var kv in _instances)
             {
-                if (!kv.Value.Playing)
+                if (kv.Value is not { Playing: true })
                 {
                     toRemove.Add(kv.Key);
                 }
@@ -130,8 +132,8 @@ namespace LibreLancer.World
 
                 if (gunDef.Munition.Def.ConstEffect != null)
                 {
-                    pdata.TravelEffect = res.Items.Effects.Get(gunDef.Munition.Def.ConstEffect)?
-                        .GetEffect(world.Renderer.ResourceManager);
+                    pdata.TravelFx = res.Items.Effects.Get(gunDef.Munition.Def.ConstEffect);
+                    pdata.TravelEffect = pdata.TravelFx?.GetEffect(world.Renderer.ResourceManager);
                 }
             }
 
@@ -164,16 +166,21 @@ namespace LibreLancer.World
 
         public ProjectileSpawn[] GetSpawnQueue()
         {
-            var result = spawns.GroupBy(x => x.NetId)
+            var result = BuildSpawnQueue(spawns);
+            spawns.Clear();
+            return result;
+        }
+
+        internal static ProjectileSpawn[] BuildSpawnQueue(IEnumerable<(ObjNetId NetId, int Index, Vector3 Target)> queuedSpawns)
+        {
+            var result = queuedSpawns.GroupBy(x => x.NetId)
                 .Select(x =>
                 {
                     var spawn = new ProjectileSpawn();
                     bool first = true;
                     List<Vector3>? targets = null;
 
-                    // OtherTargets is consumed by ascending gun bit on the
-                    // client, so targets must be packed in weapon-index order.
-                    foreach (var v in x.OrderBy(v => v.Index))
+                    foreach (var v in x.GroupBy(v => v.Index).Select(g => g.First()).OrderBy(v => v.Index))
                     {
                         if (first)
                         {
@@ -199,7 +206,6 @@ namespace LibreLancer.World
                         : targets.ToArray();
                     return spawn;
                 }).ToArray();
-            spawns.Clear();
             return result;
         }
 
@@ -241,14 +247,14 @@ namespace LibreLancer.World
             return fireRequest;
         }
 
-        public void QueueFire(GameObject owner, WeaponComponent component, Vector3 target)
+        public void QueueFire(GameObject owner, AbstractWeapon component, Vector3 target)
         {
             if (!owner.TryGetComponent<WeaponControlComponent>(out var wc))
             {
                 return;
             }
 
-            var wpIdx = Array.IndexOf(wc.NetOrderWeapons!, component);
+            var wpIdx = Array.IndexOf(wc.AllWeapons, component);
             if (wpIdx == -1)
             {
                 return;
@@ -277,7 +283,12 @@ namespace LibreLancer.World
             if (!_instances.TryGetValue(soundId, out SoundInstance? inst))
             {
                 inst = snd.GetInstance(soundName, 0, -1, -1, position);
-                _instances[soundId] = inst!;
+                // A missing sound asset yields a null instance; storing it would
+                // crash the update loop on kv.Value.Playing.
+                if (inst != null)
+                {
+                    _instances[soundId] = inst;
+                }
             }
 
             if (inst != null)
@@ -331,6 +342,7 @@ namespace LibreLancer.World
         public float Velocity;
         public float Lifetime;
         public ResolvedFx? HitEffect;
+        public ResolvedFx? TravelFx;
         public ParticleEffect? TravelEffect;
     }
 
@@ -338,6 +350,7 @@ namespace LibreLancer.World
     {
         public ProjectileData Data;
         public ParticleEffectInstance? Effect;
+        public DynamicLight? TravelEffectLight;
         public GameObject Owner;
         public bool Alive;
         public float Time;

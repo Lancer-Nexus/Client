@@ -1,0 +1,233 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-msaa-smoke-20261101.md b/docs/evidence/renderer/sdl-gpu-msaa-smoke-20261101.md
+new file mode 100644
+index 0000000..90fcef0
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-msaa-smoke-20261101.md
+@@ -0,0 +1,35 @@
++# SDL_GPU multisample resolve smoke (2026-11-01)
++
++## Runtime setup
++
++The host did not have a system SDL3 runtime. SDL 3.5.0 at revision `bd9f6ca`
++was built under `/tmp/lancer-sdl3-runtime` with its Vulkan GPU driver and X11
++video backend enabled. The smoke used that temporary library through
++`LD_LIBRARY_PATH`; no SDL runtime files were added to the repository.
++
++## Result
++
++Command:
++
++```sh
++SDL_VIDEODRIVER=x11 LD_LIBRARY_PATH=/tmp/lancer-sdl3-runtime-build \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-msaa-smoke
++```
++
++The selected SDL_GPU driver was Vulkan with SPIR-V shader support. The smoke
++created a 4x multisample pipeline and target, drew the synthetic FVF triangle,
++read back the resolved clear and center pixels, blitted the resolve texture to
++an acquired swapchain frame, and completed deferred resource retirement. The
++process exited with status 0.
++
++The first runtime attempt exposed a missing sampler-slot value in the internal
++SDL_GPU test shader bundle, which has no GL-stage texture metadata. Patch 2791
++uses the same-numbered texture/sampler slot for this combined-image case. The
++smoke then completed successfully.
++
++## Scope
++
++This validates the diagnostic SDL_GPU target, resolve, readback, pipeline and
++swapchain-blit path on one Vulkan driver. SDL3Game still creates the OpenGL
++render context; this does not verify live game rendering, packaged SDL3
++deployment, or `IRenderContext` integration.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+index 2fd6861..e607f43 100644
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -739,7 +739,15 @@ Freelancer-Funktion.
+    with pass-end resolve into a sampleable single-sample texture. Offscreen
+    sessions accept both target kinds, and the pipeline cache keys sample count.
+    The Release build compiles this path; device runtime pixels and live
+-   `IRenderContext` selection remain open.
++   `IRenderContext` selection remain open. Patch 2790 adds a dedicated smoke
++   that creates a 4x pipeline, draws a triangle, checks the clear and resolved
++   center pixel by texture readback, and blits the result into an acquired
++   swapchain frame. Patch 2791 fixes sampler-slot metadata for combined
++   sampled-image bundles compiled without GL-stage metadata. The Release build
++   and one SDL 3.5.0/Vulkan runtime smoke pass on this host; the SDL runtime was
++   built temporarily under `/tmp`, so packaged SDL3 deployment and live
++   `IRenderContext` integration remain open. Runtime evidence is in
++   [the MSAA smoke report](evidence/renderer/sdl-gpu-msaa-smoke-20261101.md).
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+index f4728be..a27e1bd 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -724,3 +724,4 @@ jump-gate route.
+ | 2787 | Validate SDL_GPU sampler-slot metadata in shader bundles |
+ | 2788 | Blit SDL_GPU targets into the active swapchain frame |
+ | 2789 | Add SDL_GPU multisample targets and resolve textures |
++| 2790 | Smoke SDL_GPU multisample resolve readback and swapchain blit |
+diff --git a/patches/series b/patches/series
+index 21dc0fb..3b84db0 100644
+--- a/patches/series
++++ b/patches/series
+@@ -632,3 +632,4 @@ client 2786-preserve-sdl-gpu-sampler-unit-metadata.patch
+ client 2787-validate-sdl-gpu-sampler-slot-metadata.patch
+ client 2788-blit-sdl-gpu-targets-to-swapchain-frame.patch
+ client 2789-add-sdl-gpu-multisample-targets.patch
++client 2790-smoke-sdl-gpu-multisample-resolve.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+index 65f7211..704a481 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -99,7 +99,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+     }
+ 
+     /// <summary>Blits a completed color target to the acquired swapchain image and resumes drawing.</summary>
+-    public void BlitToScreen(SDL3GpuRenderTarget2D source, Point offset)
++    public void BlitToScreen(ISDL3GpuRenderTarget source, Point offset)
+     {
+         ArgumentNullException.ThrowIfNull(source);
+         var activeFrame = frame ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
+@@ -110,9 +110,9 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+             throw new NotSupportedException("SDL_GPU swapchain presentation requires a color source target.");
+         if (source.HasActiveSession)
+             throw new InvalidOperationException("SDL_GPU cannot blit a target while another offscreen session is writing it.");
+-        if (source.ColorTextureDevice != activeFrame.Device)
++        if (source.Device != activeFrame.Device)
+             throw new ArgumentException("SDL_GPU source target and swapchain frame must use the same device.", nameof(source));
+-        if ((source.ColorTextureResource.Usage & SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER) == 0)
++        if ((source.BlitColorResource.Usage & SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER) == 0)
+             throw new NotSupportedException("SDL_GPU source target does not support blit sampling.");
+ 
+         var sourceX = Math.Max(0L, -(long)offset.X);
+@@ -129,7 +129,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+         {
+             source = new SDL3.SDL_GPUBlitRegion
+             {
+-                texture = source.ColorTextureResource.Handle,
++                texture = source.BlitColorResource.Handle,
+                 mip_level = 0,
+                 layer_or_depth_plane = 0,
+                 x = checked((uint)sourceX),
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuMultisampleTarget.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuMultisampleTarget.cs
+index f6f03fd..91b38b1 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuMultisampleTarget.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuMultisampleTarget.cs
+@@ -39,6 +39,7 @@ internal sealed class SDL3GpuMultisampleTarget : IMultisampleTarget, ISDL3GpuRen
+     public bool HasActiveSession => activeSession != null;
+     internal SDL3GpuTexture ColorAttachment => colorAttachment;
+     internal SDL3GpuTexture DepthAttachment => depthAttachment;
++    internal SDL3GpuTexture2D ResolveTexture => resolveTexture;
+ 
+     public SDL3GpuMultisampleTarget(IntPtr device, SDL3GpuWorkQueue workQueue,
+         SDL3GpuBufferHost uploads, int width, int height, int samples,
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+index 799fbb0..a0ca0cb 100644
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -551,7 +551,7 @@ public static class SDL3GpuSmoke
+         Matrix4x4? skinnedWorld = null, Matrix4x4? skinnedNormalMatrix = null,
+         bool testPbrSpotlight = false, bool testPbrTransparency = false,
+         bool testPbrAlphaShadow = false, bool realMaterialAlphaTest = false,
+-        bool hideWindowBeforeAcquire = false)
++        bool hideWindowBeforeAcquire = false, bool testMultisample = false)
+     {
+         ArgumentNullException.ThrowIfNull(freelancerFvfDeclarationProvider);
+         var skinnedDfm = skinnedVertexBytes != null;
+@@ -923,6 +923,67 @@ public static class SDL3GpuSmoke
+                     readbackFormat, SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false),
+                     freelancerFvfLayout, depthFormat: SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT).Handle;
+             }
++            if (testMultisample)
++            {
++                using var targetBuffers = new SDL3GpuBufferHost(device, gpuWorkQueue!);
++                using var multisampleTarget = new SDL3GpuMultisampleTarget(device, gpuWorkQueue!,
++                    targetBuffers, 64, 64, 4);
++                var multisamplePipeline = pipelineCache.GetOrCreate(vertexShader, fragmentShader,
++                    multisampleTarget.GpuColorFormat,
++                    SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false),
++                    freelancerFvfLayout, depthFormat: multisampleTarget.GpuDepthFormat,
++                    sampleCount: SDL3GpuMultisampleTarget.ToSampleCount(multisampleTarget.SampleCount));
++                using (var offscreenFrame = SDL3GpuFrame.CreateOffscreen(device, 64, 64, gpuWorkQueue!))
++                {
++                    using (var multisamplePass = multisampleTarget.BeginPass(device, offscreenFrame.CommandBuffer,
++                               new SDL3.SDL_FColor { r = 0.25f, g = 0.25f, b = 0.25f, a = 0.25f }))
++                    {
++                        multisamplePass.BindPipeline(multisamplePipeline.Handle);
++                        Span<SDL3.SDL_GPUBufferBinding> multisampleVertexBinding =
++                            stackalloc SDL3.SDL_GPUBufferBinding[1];
++                        multisampleVertexBinding[0] = new SDL3.SDL_GPUBufferBinding
++                        {
++                            buffer = vertexBuffer,
++                            offset = 3u * 8u * sizeof(float)
++                        };
++                        SDL3.SDL_BindGPUVertexBuffers(multisamplePass.Handle, 0,
++                            multisampleVertexBinding, 1);
++                        Span<SDL3.SDL_GPUTextureSamplerBinding> multisampleTextureBinding =
++                            stackalloc SDL3.SDL_GPUTextureSamplerBinding[1];
++                        multisampleTextureBinding[0] = new SDL3.SDL_GPUTextureSamplerBinding
++                        {
++                            texture = diffuseTexture,
++                            sampler = normalSampler
++                        };
++                        SDL3.SDL_BindGPUFragmentSamplers(multisamplePass.Handle, 0,
++                            multisampleTextureBinding, 1);
++                        multisamplePass.Draw(3);
++                    }
++                    offscreenFrame.Submit();
++                }
++
++                var resolvedPixels = multisampleTarget.ResolveTexture.GetDataAsync().GetAwaiter().GetResult();
++                if (resolvedPixels.Length != 64 * 64 * 4)
++                    throw new InvalidOperationException($"SDL_GPU 4x resolve returned {resolvedPixels.Length} bytes instead of 16384.");
++                for (var channel = 0; channel < 4; channel++)
++                    if (Math.Abs(resolvedPixels[channel] - 64) > 2)
++                        throw new InvalidOperationException($"SDL_GPU 4x resolve readback channel {channel} was {resolvedPixels[channel]}, expected approximately 64.");
++                var msaaCenterPixel = (32 * 64 + 32) * 4;
++                if (resolvedPixels[msaaCenterPixel + 3] < 250 ||
++                    Math.Abs(resolvedPixels[msaaCenterPixel] - 64) < 4 &&
++                    Math.Abs(resolvedPixels[msaaCenterPixel + 1] - 64) < 4 &&
++                    Math.Abs(resolvedPixels[msaaCenterPixel + 2] - 64) < 4)
++                    throw new InvalidOperationException("SDL_GPU 4x resolve did not preserve the MSAA triangle draw at the target center.");
++
++                using var swapchainBuffers = new SDL3GpuBufferHost(device, gpuWorkQueue!);
++                using var frameSession = SDL3GpuFrameSession.TryBegin(device, swapchain!, gpuWorkQueue!,
++                    swapchainBuffers, new SDL3.SDL_FColor { r = 0, g = 0, b = 0, a = 1 })
++                    ?? throw new InvalidOperationException("SDL_GPU 4x resolve smoke could not acquire a drawable swapchain frame.");
++                frameSession.BlitToScreen(multisampleTarget, new Point(0, 0));
++                frameSession.Submit();
++                Console.WriteLine($"SDL_GPU {multisampleTarget.SampleCount}x MSAA pipeline rendered a triangle; resolved clear and center-pixel readback matched, then the resolved texture was blitted to the swapchain.");
++                return 0;
++            }
+             if (SDL3.SDL_GPUTextureFormatTexelBlockSize(swapchainFormat) != 4)
+                 throw new InvalidOperationException($"SDL_GPU smoke readback expects a 4-byte SDR format, got {swapchainFormat}.");
+             readbackBuffer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+index 1b008b1..7c43093 100644
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -651,6 +651,13 @@ internal static class MainClass
+                 testPbrAlphaShadow: true);
+             return;
+         }
++        if (args.Length == 1 && args[0] == "--sdl-gpu-msaa-smoke")
++        {
++            Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
++                D3DFVF.XYZ | D3DFVF.NORMAL | D3DFVF.TEX1).GetVertexDeclaration(),
++                testMultisample: true);
++            return;
++        }
+         if (args.Length is >= 2 and <= 5 && args[0] == "--sdl-gpu-vmesh-smoke")
+         {
+             try
+@@ -822,6 +829,7 @@ internal static class MainClass
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+             Console.WriteLine("       Renderer shadow diagnostic: --sdl-gpu-pbr-alpha-shadow-smoke (production alpha-cutout depth caster and PBR shadow receiver pixel check)");
++            Console.WriteLine("       Renderer target diagnostic: --sdl-gpu-msaa-smoke (4x SDL_GPU pipeline, resolve readback and swapchain blit)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-vmesh-smoke <cmp-path> [mat-path [surface-data-root [on|off]]] (draw a VMesh with MAT diffuse and optional NAP Surface maps)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-vmesh-nap-smoke <application-dir> <cmp-virtual-path> <mat-virtual-path|-> [part-name] [on|off [material-name]] (draw one CMP part/material using active NAP assets)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dfm-smoke <dfm-path> [surface-data-root [on|off]] (draw an embedded DFM material with production GPU skinning)");

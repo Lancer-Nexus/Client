@@ -202,7 +202,7 @@ public class UniverseEditorTab : GameContentTab
         Data.GameData.Items.Systems.Add(system);
         var universePath = WritableDataPath.Resolve(Data.GameData.VFS,
             Data.GameData.Items.Ini.Freelancer.UniversePath);
-        using (var stream = File.Create(Path.Combine(newFolder, $"{nickname}.ini")))
+        using (var stream = SDLIOStream.OpenWrite(Path.Combine(newFolder, $"{nickname}.ini")))
         {
             var sections = IniSerializer.SerializeStarSystem(system);
             IniWriter.WriteIni(stream, sections);

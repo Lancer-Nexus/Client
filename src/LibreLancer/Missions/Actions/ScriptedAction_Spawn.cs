@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) Callum McGing
+﻿// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
@@ -98,7 +98,7 @@ namespace LibreLancer.Missions.Actions
         {
         }
 
-        protected GameObject SpawnShipInWorld(ScriptShip ship, OptionalArgument<Vector3> spawnpos,
+        protected GameObject? SpawnShipInWorld(ScriptShip ship, OptionalArgument<Vector3> spawnpos,
             OptionalArgument<Quaternion> spawnorient, string objList, MissionScript script, MissionRuntime runtime)
         {
             var npcDef = ship.NPC!;
@@ -107,6 +107,13 @@ namespace LibreLancer.Missions.Actions
             if (shipArch == null)
             {
                 shipArch = runtime.Player.Game.GameData.Items.NpcShips.Get(npcDef.NpcShipArch);
+            }
+
+            if (shipArch == null)
+            {
+                FLLog.Warning("Mission",
+                    $"Ship archetype '{npcDef.NpcShipArch}' not found; skipping spawn of '{ship.Nickname}'");
+                return null;
             }
 
             var archPos = spawnpos.Get(ship.Position);
@@ -125,7 +132,14 @@ namespace LibreLancer.Missions.Actions
                 }
             }
 
-            runtime.Player.Space!.World.Server.GameData.Items.TryGetLoadout(shipArch!.Loadout!, out var ld);
+            runtime.Player.Space!.World.Server.GameData.Items.TryGetLoadout(shipArch.Loadout!, out var ld);
+            if (ld == null)
+            {
+                FLLog.Warning("Mission",
+                    $"Loadout '{shipArch.Loadout}' not found; skipping spawn of '{ship.Nickname}'");
+                return null;
+            }
+
             var pilot = runtime.Player.Space.World.Server.GameData.Items.GetPilot(shipArch.Pilot!);
             ObjectName oName;
 
@@ -187,7 +201,7 @@ namespace LibreLancer.Missions.Actions
                 runtime.Random.NextFloat(-0.1f, 0.1f),
                 runtime.Random.NextFloat(-1, 1)).Normalized();
             var range = runtime.Random.NextFloat(relativePosition.MinRange, relativePosition.MaxRange);
-            position = relObj.WorldTransform.Position + (dir * range);
+            position = relObj.Transform.Position + (dir * range);
             return true;
         }
     }
@@ -411,7 +425,7 @@ namespace LibreLancer.Missions.Actions
                     }
                     else
                     {
-                        pos = obj.WorldTransform.Transform(lootDef.RelPosOffset);
+                        pos = obj.Transform.Transform(lootDef.RelPosOffset);
                     }
                 }
 

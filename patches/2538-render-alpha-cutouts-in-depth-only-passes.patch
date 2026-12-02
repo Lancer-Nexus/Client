@@ -1,0 +1,123 @@
+--- a/src/LibreLancer/Render/CommandBuffer.cs
++++ b/src/LibreLancer/Render/CommandBuffer.cs
+@@ -36,6 +36,9 @@
+             BonesBuffer = new StorageBuffer(context, 65536, 64);
+             WorldBuffer = new WorldMatrixBuffer();
+         }
++
++        internal static bool ShouldQueueTransparentCommand(bool depthOnlyPass, bool transparent, float opacity) =>
++            !depthOnlyPass && (transparent || opacity < 1);
+ 
+         public void StartFrame(RenderContext rstate)
+ 		{
+@@ -68,7 +71,7 @@
+             {
+                 throw new ArgumentException("count cannot be 0");
+             }
+-			if (material.IsTransparent || opacity < 1)
++			if (ShouldQueueTransparentCommand(DepthOnlyPass, material.IsTransparent, opacity))
+ 			{
+ 				ReserveTransparentCommand();
+ 				Transparents[transparentCommand++] = new RenderCommand()
+--- a/src/LibreLancer.Tests/ShadowCasterMaterialTests.cs
++++ b/src/LibreLancer.Tests/ShadowCasterMaterialTests.cs
+@@ -1,3 +1,4 @@
++using LibreLancer.Render;
+ using LibreLancer.Render.Materials;
+ using Xunit;
+ 
+@@ -16,6 +17,22 @@
+ 
+         Assert.True(material.IsTransparent);
+         Assert.True(material.CanCastShadow);
++    }
++
++    [Fact]
++    public void AlphaTestedCutoutsBypassTransparentQueueInDepthOnlyPass()
++    {
++        var material = new BasicMaterial("DcDt", null!)
++        {
++            AlphaEnabled = true,
++            AlphaTest = true
++        };
++
++        Assert.True(material.IsTransparent);
++        Assert.False(CommandBuffer.ShouldQueueTransparentCommand(
++            depthOnlyPass: true, transparent: material.IsTransparent, opacity: 1f));
++        Assert.True(CommandBuffer.ShouldQueueTransparentCommand(
++            depthOnlyPass: false, transparent: material.IsTransparent, opacity: 1f));
+     }
+ 
+     [Fact]
+--- a/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
++++ b/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
+@@ -78,3 +78,37 @@
+ `solar_mat_dockable02.mat`. The filtered same-pose captures do not show a
+ station difference above the repeat-OFF variation. Visual alpha-shadow
+ confirmation remains open.
++
++## Depth-only transparent-command routing fix (2026-10-23)
++
++A source-path audit found why the alpha-cutout caster could be omitted even
++though `CanCastShadow` accepted it. `BasicMaterial` marks alpha-tested
++materials transparent; `RigidModel.DrawBuffer(opaqueOnly: true)` correctly
++kept cutouts, but `CommandBuffer.AddCommand` still moved them into its
++transparent queue. The shadow-map callback draws casters inline and never
++flushes that queue. Patch 2538 makes depth-only commands draw inline, where the
++depth shader applies the existing alpha discard, and adds a regression test
++for the queue decision.
++
++The full Release engine build and all 1,082 client tests pass after the fix.
++A fresh NAP-only Li01 ON/OFF/repeat-OFF run used the same save and renderer
++settings with transient and muzzle lights disabled. The active 13-package
++manifest was verified before each start; its SHA-256 remains
++`3ab8e3b80092665679e8838e56c78c7113894ee4cddc11d77db1244fa1788d61`. The
++application, manifest, archives, save, logs, and captures are under
++`Data/NAP/QA/renderer-alpha-shadow-20261023/`.
++
++- ON: `li01-cutout-fixed-on.png`, SHA-256
++  `0d2f6be159afb9ab6f28a2a90b2cb9269b7a86871c18d62314ba25102221c395`.
++- OFF: `li01-cutout-fixed-off.png`, SHA-256
++  `301cd599d7d97a74635c0af28f9c6edda8fae96d2bc43aad05cd00a66f1d333c`.
++- Repeat OFF: `li01-cutout-fixed-off-repeat.png`, SHA-256
++  `51536327b3edd8a67bd160bb828c10f538a2fbd4c9095a6224b247e57d5f8083`.
++
++In the station ROI `(250,200)-(1000,500)`, ON↔OFF mean absolute difference
++was 2.062 and OFF↔OFF was 1.994. The crossbar ROI measured 0.861 and 0.828.
++This remains within scene variation; the code-path omission is fixed, but a
++visible alpha-cutout shadow is still not confirmed. Exact invocations and
++verification output are retained in
++`Data/NAP/QA/renderer-alpha-shadow-20261023/li01-cutout-fixed-run-commands.txt`
++and `Data/NAP/QA/renderer-alpha-shadow-20261023/li01-cutout-fixed-run-verification.txt`.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -280,6 +280,15 @@
+    Pixelabweichung im Stationsausschnitt beträgt 1,82 (OFF↔ON) und 1,90
+    (OFF↔OFF); ein Cutout-Schatten ist visuell nicht bestätigt. Der frühere Helligkeitsunterschied mit
+    Standardlichtern trat nicht wieder auf. Siehe [Li01 shadow runtime and alpha-caster target](evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md).
++   Patch 2538 behebt einen konkreten Pfadfehler: Alpha-Test-Caster wurden trotz
++   `CanCastShadow` in die Transparent-Warteschlange verschoben; der Shadow-Map-
++   Pass leert diese Warteschlange nicht. Depth-only Commands zeichnen sie jetzt
++   inline, sodass der Cutout-Shader den Alpha-Test ausführt. Regressionstest,
++   vollständiger Releasebuild und 1.082 Tests bestehen. Ein neues NAP-only Li01-
++   ON/OFF-Paar nach dem Fix liegt bei 2,06 Stations-ROI-Abweichung; OFF↔OFF
++   liegt bei 1,99. Der Fix ist im Renderpfad enthalten, ein sichtbarer Cutout-
++   Schatten bleibt aber noch unbestätigt. Befehle, Hashes und NAP-Prüfung:
++   [Li01 alpha-cutout routing fix](evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md#depth-only-transparent-command-routing-fix-2026-10-23).
+    Ein aktueller Release-Lauf betritt Hi02 auf der RTX 5060 und meldet
+    `Shadow map: active 'Hi02_walkerlight'`; der Debug-Profiler maß in einem
+    asynchronen Einzelsample 0,004 ms für den Schattenpass. Das bestätigt den
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -463,3 +463,4 @@
+ | 2535 | Record station-visible Li01 shadow runtime and qualify the ON/OFF capture pair |
+ | 2536 | Record same-save Li01 shadow comparison and investigate unexpected lighting delta |
+ | 2537 | Qualify same-pose Li01 shadow comparison with transient lights disabled |
++| 2538 | Render alpha-cutout casters inline in depth-only passes |
+--- a/patches/series
++++ b/patches/series
+@@ -529,3 +529,4 @@
+ client 2535-record-li01-station-visible-shadow-runtime.patch
+ client 2536-record-li01-same-save-shadow-comparison.patch
+ client 2537-qualify-li01-shadow-ab-without-transient-lights.patch
++client 2538-render-alpha-cutouts-in-depth-only-passes.patch

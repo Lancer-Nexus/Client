@@ -37,7 +37,7 @@ namespace LibreLancer.Fx
             Vector3 worldPosition, float sparam)
         {
             var radius = MaxRadius.GetValue(sparam, (float) instance.GlobalTime);
-            var center = Vector3.Transform(Vector3.Zero, instance.NodeWorldTransforms[field.NodeIdx]);
+            var center = Vector3.Transform(Vector3.Zero, instance.NodeTransforms[field.NodeIdx]);
             return IsWithinRadius(worldPosition, center, radius);
         }
 

@@ -14,6 +14,7 @@ namespace LibreLancer.Render;
 public struct CubeDrawcall
 {
     public uint MaterialCrc;
+    public MaterialAnim? MaterialAnim;
     public int StartIndex;
     public int Count;
     public int BaseVertex;
@@ -57,43 +58,54 @@ public class AsteroidCubeMeshBuilder
         hashes = [];
         cubeDrawCalls = [];
         radius = 0;
-        // Gather a list of all materials
-        List<uint> matCrcs = [];
+        // Keep draw batches separate when the same material uses different UV animations.
+        List<(uint MaterialCrc, MaterialAnim? Animation)> drawGroups = [];
+
+        void AddDrawGroup(uint materialCrc, MaterialAnim? animation)
+        {
+            var group = (materialCrc, animation);
+            if (!drawGroups.Contains(group))
+                drawGroups.Add(group);
+        }
 
         if (field.AllowMultipleMaterials)
         {
             foreach (var ast in field.Cube!)
             {
-                var f = (ModelFile) ast.Archetype!.ModelFile!.LoadFile(resources, MeshLoadMode.CPU)!.Drawable;
-                var l0 = f.Levels[0];
-                var vms = resources.FindMeshData(l0!.MeshCrc)!;
+                var model = (ModelFile) ast.Archetype!.ModelFile!.LoadFile(resources, MeshLoadMode.CPU)!.Drawable;
+                var level = model.Levels[0];
+                var meshData = resources.FindMeshData(level!.MeshCrc)!;
 
-                for (int i = l0.StartMesh; i < l0.StartMesh + l0.MeshCount; i++)
+                for (int i = level.StartMesh; i < level.StartMesh + level.MeshCount; i++)
                 {
-                    var m = vms.Meshes[i].MaterialCrc;
-                    if (!matCrcs.Contains(m))
-                        matCrcs.Add(m);
+                    var mesh = meshData.Meshes[i];
+                    AddDrawGroup(mesh.MaterialCrc, GetMaterialAnim(model, mesh.MaterialCrc, resources));
                 }
             }
         }
         else
         {
-            var f = (ModelFile) field.Cube![0].Archetype!.ModelFile!.LoadFile(resources, MeshLoadMode.CPU)!.Drawable;
-            var l0 = f.Levels[0];
-            var vms = resources.FindMeshData(l0!.MeshCrc)!;
-            matCrcs.Add(vms.Meshes[l0.StartMesh].MaterialCrc);
+            var model = (ModelFile) field.Cube![0].Archetype!.ModelFile!.LoadFile(resources, MeshLoadMode.CPU)!.Drawable;
+            var level = model.Levels[0];
+            var meshData = resources.FindMeshData(level!.MeshCrc)!;
+            var materialCrc = meshData.Meshes[level.StartMesh].MaterialCrc;
+            AddDrawGroup(materialCrc, GetMaterialAnim(model, materialCrc, resources));
         }
 
-        // Create the draw calls
-        foreach (var mat in matCrcs)
+        // Create geometry batches by material and animation profile.
+        foreach (var group in drawGroups)
         {
             var start = indices.Count;
             var newIndices = new List<int>();
 
-            foreach (var ast in field.Cube)
+            foreach (var ast in field.Cube!)
             {
-                AddAsteroidToBuffer(ast, mat, matCrcs.Count == 1, newIndices, resources, field.CubeSize);
+                AddAsteroidToBuffer(ast, group.MaterialCrc, group.Animation, !field.AllowMultipleMaterials,
+                    newIndices, resources, field.CubeSize);
             }
+
+            if (newIndices.Count == 0)
+                continue;
 
             var min = newIndices.Min();
 
@@ -104,7 +116,8 @@ public class AsteroidCubeMeshBuilder
 
             var count = indices.Count - start;
             cubeDrawCalls.Add(new CubeDrawcall()
-                { BaseVertex = min, MaterialCrc = mat, StartIndex = start, Count = count });
+                { BaseVertex = min, MaterialCrc = group.MaterialCrc, MaterialAnim = group.Animation,
+                    StartIndex = start, Count = count });
         }
 
         var cubeVbo = new VertexBuffer(context, typeof(VertexPositionNormalDiffuseTexture), verts.Count);
@@ -138,8 +151,16 @@ public class AsteroidCubeMeshBuilder
         return vert;
     }
 
-    private void AddAsteroidToBuffer(StaticAsteroid ast, uint matCrc, bool singleMat, List<int> newIndices,
-        ResourceManager resources, float cubeSize)
+    private static MaterialAnim? GetMaterialAnim(ModelFile model, uint materialCrc, ResourceManager resources)
+    {
+        var material = resources.FindMaterial(materialCrc);
+        if (material == null || model.MaterialAnim == null)
+            return null;
+        return model.MaterialAnim.Anims.GetValueOrDefault(material.Name);
+    }
+
+    private void AddAsteroidToBuffer(StaticAsteroid ast, uint matCrc, MaterialAnim? animation, bool singleMat,
+        List<int> newIndices, ResourceManager resources, float cubeSize)
     {
         var model = (ModelFile) ast.Archetype!.ModelFile!.LoadFile(resources, MeshLoadMode.CPU)!.Drawable;
         var l0 = model.Levels[0];
@@ -153,6 +174,7 @@ public class AsteroidCubeMeshBuilder
         {
             var m = vms!.Meshes[i];
             if (m.MaterialCrc != matCrc && !singleMat) continue;
+            if (GetMaterialAnim(model, m.MaterialCrc, resources) != animation) continue;
             var baseVertex = l0.StartVertex + m.StartVertex;
             var indexStart = m.TriangleStart;
             int indexCount = m.NumRefVertices;

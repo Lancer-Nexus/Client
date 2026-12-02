@@ -1,9 +1,10 @@
 using System;
+using LibreLancer.Graphics;
 using LibreLancer.Graphics.Vertices;
 
 namespace LibreLancer.Graphics.Backends;
 
-internal interface IRenderContext
+internal interface IRenderContext : IDisposable
 {
     AntialiasMode MaxAntialias { get; }
     int MaxAnisotropy { get; }
@@ -23,6 +24,7 @@ internal interface IRenderContext
     void ClearAll();
     void ClearColorOnly();
     void ClearDepth();
+    void ClearDepth(float depth);
     void MemoryBarrier();
 
     IShader CreateShader(ReadOnlySpan<byte> program);
@@ -39,9 +41,13 @@ internal interface IRenderContext
 
     IRenderTarget2D CreateRenderTarget2D(ITexture2D texture, IDepthBuffer? buffer);
 
-    IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples);
+    IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples,
+        SurfaceFormat colorFormat = SurfaceFormat.Bgra8);
 
     IStorageBuffer CreateStorageBuffer(int size, int stride);
+
+    bool SupportsGpuTimerQueries { get; }
+    IGpuTimerQuery? CreateGpuTimerQuery();
 
     void SetCamera(ICamera camera);
     void SetIdentityCamera();
@@ -50,14 +56,24 @@ internal interface IRenderContext
 
     string GetRenderer();
 
+    /// <summary>True when backbuffer readback rows are returned from bottom to top.</summary>
+    bool ReadbackIsBottomUp { get; }
+
     void MakeCurrent(IntPtr sdlWindow);
     void SwapWindow(IntPtr sdlWindow, bool vsync, bool fullscreen);
+    void ReadBackbuffer(Span<Bgra8> pixels, int width, int height);
 
     Point GetDrawableSize(IntPtr sdlWindow);
 
     void QueryFences();
+    void AfterGpuWork(Action release);
+    void CompleteGpuWork();
 
     void SetTextureSlot(int slot, Texture? texture);
     void SetSamplerState(int slot, SamplerState state);
     void DrawNoVertexBuffer(PrimitiveTypes type, int primitiveCount);
+
+    bool RenderDocMaterialMarkersEnabled { get; }
+    void PushRenderDocMaterialMarker(string label);
+    void PopRenderDocMaterialMarker();
 }

@@ -4,7 +4,7 @@ using System.Text.Json;
 
 static int Usage()
 {
-    Console.Error.WriteLine("Usage:\n  nexus-pack pack <source-dir> <output.nap> [--version N] [--chunk-size BYTES] [--compression-level N]\n  nexus-pack inspect <file.nap>\n  nexus-pack verify <file.nap>\n  nexus-pack diff <base.nap> <target.nap> <patch.nap> <base-package-id>\n  nexus-pack compact <application-dir> <output.nap> [--version N] [--workspace <directory>]");
+    Console.Error.WriteLine("Usage:\n  nexus-pack pack <source-dir> <output.nap> [--version N] [--chunk-size BYTES] [--compression-level N]\n  nexus-pack inspect <file.nap>\n  nexus-pack verify <file.nap>\n  nexus-pack verify-active <application-dir>\n  nexus-pack diff <base.nap> <target.nap> <patch.nap> <base-package-id>\n  nexus-pack compact <application-dir> <output.nap> [--version N] [--workspace <directory>]");
     return 2;
 }
 
@@ -46,6 +46,14 @@ try
                 var archive = NapArchive.Open(args[1]);
                 archive.VerifyAll();
                 Console.WriteLine($"Verified {archive.Entries.Count} entries in {Path.GetFullPath(args[1])}");
+                return 0;
+            }
+        case "verify-active" when args.Length == 2:
+            {
+                var applicationDirectory = Path.GetFullPath(args[1]);
+                _ = NexusPackageFileProvider.LoadActive(applicationDirectory)
+                    ?? throw new InvalidDataException("Application directory has no active NAP package snapshot.");
+                Console.WriteLine($"Verified active NAP snapshot in {applicationDirectory}");
                 return 0;
             }
         case "diff" when args.Length == 5:

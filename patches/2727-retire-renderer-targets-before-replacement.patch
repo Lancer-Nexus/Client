@@ -1,0 +1,263 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -209,6 +209,15 @@
+ They do not validate GL storage formats, actual resolve pixels, resize
+ replacement, or native GPU retirement; those checks remain open.
+ 
++Patch 2727 closes the resize/shutdown retirement boundary for renderer-owned
++target sets. Before replacing or disposing a set, `RendererTargetResources`
++asks `RenderContext` to submit pending releases and wait for GPU completion.
++Only then does it synchronously destroy the old resources, so a replacement
++allocation does not overlap it by design. If completion fails, the current set
++remains installed and available for retry. Tests cover the idle-before-dispose
++ordering, retry state preservation, and a non-closing GPU-retirement drain.
++Native GL resize/resolve and hardware failure injection remain outstanding.
++
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+ or NAP visual check.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -647,10 +647,15 @@
+    Patch 2726 ergänzt das multisamplefähige Szenenziel mit gewählter Samplezahl
+    und Format als Planressource; das Backend erzeugt weiterhin sein gekoppeltes
+    Multisample-Color/Depth-Target und meldet dessen Speicherbedarf.
+-   Native OpenGL-Resize-/Resolve-Abnahme, weitere Subressourcen wie Mip-/Layer-
+-   Bereiche sowie GPU-Synchronisierung und sichere Freigabe nach letztem
+-   GPU-Zugriff bleiben offen. SDL_GPU besitzt weiterhin nur einen separaten
+-   Diagnosepfad.
++   Patch 2727 leert vor Target-Ersatz oder Renderer-Shutdown die GPU-Retirement-
++   Queue und wartet auf den Abschluss ausstehender GPU-Arbeit. Erst danach wird
++   das alte Set synchron entsorgt und Speicher für einen Ersatz angefordert;
++   bei fehlgeschlagenem Wait bleibt das aktuelle Set installiert. Tests prüfen
++   die Reihenfolge, Retry-Zustand und einen nicht schließenden Retirement-Drain.
++   Native OpenGL-Resize-/Resolve-Abnahme und Hardware-Fehlerinjektion, weitere
++   Subressourcen wie Mip-/Layer-Bereiche sowie eine native Laufzeitabnahme des
++   GPU-Retirement-Verhaltens bleiben offen. SDL_GPU besitzt weiterhin nur einen
++   separaten Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 563 Client entries, five Protocol patches and two
++The active series contains 564 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -661,3 +661,4 @@
+ | 2724 | Allocate antialias resolve and tone-map outputs through the plan |
+ | 2725 | Allocate antialias scene color and depth through the plan |
+ | 2726 | Allocate the multisample scene target through the plan |
++| 2727 | Wait for GPU completion before replacing renderer targets |
+--- a/patches/series
++++ b/patches/series
+@@ -569,3 +569,4 @@
+ client 2724-allocate-antialias-outputs-through-render-resource-plan.patch
+ client 2725-allocate-antialias-scene-and-depth-through-render-plan.patch
+ client 2726-allocate-multisample-scene-through-render-plan.patch
++client 2727-retire-renderer-targets-before-replacement.patch
+--- a/src/LibreLancer.Base/Graphics/GpuFrameRetirement.cs
++++ b/src/LibreLancer.Base/Graphics/GpuFrameRetirement.cs
+@@ -71,15 +71,25 @@
+             throw;
+         }
+     }
++
++    /// <summary>Submits queued releases and waits until all submitted GPU work completes.</summary>
++    public void CompletePending()
++    {
++        CheckThread();
++        ObjectDisposedException.ThrowIf(IsClosed, this);
++        EndFrame();
++        complete();
++        if (PendingCount != 0)
++            throw new InvalidOperationException("GPU completion did not retire all pending resources");
++    }
++
+     public void Close()
+     {
+         CheckThread();
+         if (IsClosed) return;
+         closing = true;
+         try {
+-            EndFrame();
+-            complete();
+-            if (PendingCount != 0) throw new InvalidOperationException("GPU completion did not retire all pending resources");
++            CompletePending();
+         } finally {
+             closing = false;
+             if (PendingCount == 0) IsClosed = true;
+--- a/src/LibreLancer.Base/Graphics/RenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/RenderContext.cs
+@@ -31,6 +31,8 @@
+     private const ulong RenderColorSpaceTagBase = 0x100;
+     public int PendingGpuReleaseCount => gpuRetirement.PendingCount;
+     public void RetireAfterFrame(Action release) => gpuRetirement.Defer(release);
++    /// <summary>Waits for submitted GPU work before synchronously replacing render resources.</summary>
++    public void CompletePendingGpuWork() => gpuRetirement.CompletePending();
+     public int OwnedShaderCount => ownedShaders.Count;
+ 
+     internal void CheckShaderThread()
+--- a/src/LibreLancer.Tests/GpuFrameRetirementTests.cs
++++ b/src/LibreLancer.Tests/GpuFrameRetirementTests.cs
+@@ -6,6 +6,24 @@
+ namespace LibreLancer.Tests;
+ public class GpuFrameRetirementTests
+ {
++    [Fact]
++    public void CompletePendingWaitsForGpuWorkWithoutClosingTheQueue()
++    {
++        Action? signal = null;
++        var released = 0;
++        var queue = new GpuFrameRetirement(callback => signal = callback, () => signal!());
++        queue.Defer(() => released++);
++
++        queue.CompletePending();
++
++        Assert.Equal(1, released);
++        Assert.Equal(0, queue.PendingCount);
++        Assert.False(queue.IsClosed);
++        queue.Defer(() => released++);
++        queue.Close();
++        Assert.Equal(2, released);
++    }
++
+     [Fact]
+     public void FrameEndSchedulesAndGpuSignalReleasesOnlyOnce()
+     {
+--- a/src/LibreLancer.Tests/RendererTargetResourcesTests.cs
++++ b/src/LibreLancer.Tests/RendererTargetResourcesTests.cs
+@@ -0,0 +1,75 @@
++using System;
++using System.Collections.Generic;
++using LibreLancer.Render;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public class RendererTargetResourcesTests
++{
++    [Fact]
++    public void ReplacingTargetsWaitsForGpuBeforeDisposingThePreviousSet()
++    {
++        var sequence = new List<string>();
++        var resources = new RendererTargetResources(() => sequence.Add("wait"));
++        var oldTarget = new TestTarget(() => sequence.Add("dispose old"));
++        var newTarget = new TestTarget(() => sequence.Add("dispose new"));
++        resources.Set("scene", oldTarget);
++
++        resources.Set("scene", newTarget);
++
++        Assert.Equal(new[] { "wait", "dispose old" }, sequence);
++        Assert.Same(newTarget, resources.Get<TestTarget>("scene"));
++        resources.Dispose();
++        Assert.Equal(new[] { "wait", "dispose old", "wait", "dispose new" }, sequence);
++    }
++
++    [Fact]
++    public void ClearingTargetsWaitsForGpuBeforeDisposal()
++    {
++        var sequence = new List<string>();
++        var resources = new RendererTargetResources(() => sequence.Add("wait"));
++        resources.Set("scene", new TestTarget(() => sequence.Add("dispose")));
++        sequence.Clear();
++
++        resources.Set<TestTarget>("scene", null);
++
++        Assert.Equal(new[] { "wait", "dispose" }, sequence);
++        Assert.Null(resources.Get<TestTarget>("scene"));
++        resources.Dispose();
++    }
++
++    [Fact]
++    public void FailedGpuWaitLeavesTheCurrentTargetInstalled()
++    {
++        var fail = false;
++        var resources = new RendererTargetResources(() =>
++        {
++            if (fail)
++                throw new InvalidOperationException("GPU did not become idle");
++        });
++        var current = new TestTarget(() => { });
++        var replacement = new TestTarget(() => { });
++        resources.Set("scene", current);
++        fail = true;
++
++        Assert.Throws<InvalidOperationException>(() => resources.Set("scene", replacement));
++
++        Assert.Same(current, resources.Get<TestTarget>("scene"));
++        Assert.False(current.IsDisposed);
++        Assert.False(replacement.IsDisposed);
++        fail = false;
++        resources.Dispose();
++    }
++
++    private sealed class TestTarget(Action dispose) : IDisposable
++    {
++        public bool IsDisposed { get; private set; }
++
++        public void Dispose()
++        {
++            IsDisposed = true;
++            dispose();
++        }
++    }
++}
+--- a/src/LibreLancer/Render/RendererTargetResources.cs
++++ b/src/LibreLancer/Render/RendererTargetResources.cs
+@@ -7,10 +7,14 @@
+ /// <summary>Owns replaceable render targets by role and disposes them in reverse acquisition order.</summary>
+ internal sealed class RendererTargetResources : IDisposable
+ {
++    private readonly Action completeGpuWork;
+     private readonly Dictionary<string, IDisposable> current = new(StringComparer.Ordinal);
+     private readonly List<string> acquisitionOrder = new(4);
+     private readonly List<IDisposable> retired = new(2);
+     private bool disposed;
++
++    public RendererTargetResources(Action completeGpuWork) =>
++        this.completeGpuWork = completeGpuWork ?? throw new ArgumentNullException(nameof(completeGpuWork));
+ 
+     public T? Get<T>(string role) where T : class, IDisposable
+     {
+@@ -29,6 +33,9 @@
+         current.TryGetValue(role, out var previous);
+         if (ReferenceEquals(previous, replacement))
+             return;
++
++        if (previous != null)
++            completeGpuWork();
+ 
+         if (replacement == null)
+         {
+@@ -63,6 +70,7 @@
+     {
+         if (disposed)
+             return;
++        completeGpuWork();
+         disposed = true;
+ 
+         List<Exception>? errors = null;
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -120,7 +120,7 @@
+         private const float ShadowDepthPadding = 2048f;
+         private readonly DirectionalShadowCamera shadowCamera = new();
+         private readonly DirectionalShadowCamera shadowFarCamera = new();
+-        private readonly RendererTargetResources rendererTargetResources = new();
++        private readonly RendererTargetResources rendererTargetResources;
+         private SystemRenderResourceTargetSet? shadowTargets
+         {
+             get => rendererTargetResources.Get<SystemRenderResourceTargetSet>(nameof(shadowTargets));
+@@ -191,6 +191,7 @@
+             Nebulae = [];
+             StarSphereModels = [];
+             rstate = resources.RenderWindow.RenderContext;
++            rendererTargetResources = new RendererTargetResources(rstate.CompletePendingGpuWork);
+             resman = resources;
+             Polyline = new PolylineRender(rstate, Commands);
+             QuadBuffer = new QuadBuffer(rstate);

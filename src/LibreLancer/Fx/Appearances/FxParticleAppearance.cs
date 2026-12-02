@@ -35,7 +35,7 @@ namespace LibreLancer.Fx
         {
             if (LifeEffect == null) return;
             var attachment = GetAttachment(node, transform);
-            var activeParticles = new HashSet<int>();
+            var activeParticles = instance.BeginChildParticleUpdate();
             var count = instance.Buffer.GetCount(nodeIdx);
             for (var i = 0; i < count; i++)
             {

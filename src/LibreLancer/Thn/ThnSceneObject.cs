@@ -1,10 +1,11 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using LibreLancer.Client.Components;
 using LibreLancer.Render;
 using LibreLancer.World;
+using LibreLancer.World.Equipments;
 
 namespace LibreLancer.Thn;
 
@@ -24,7 +25,7 @@ public class ThnSceneObject
     public ThnSound? Sound;
     public bool Animating = false;
     public bool PosFromObject = false;
-    public CEngineComponent? Engine;
+    public Engine? Engine;
     public int MonitorIndex = 0;
 
     public List<ThnAttachment> Attachments = new();
@@ -40,7 +41,7 @@ public class ThnSceneObject
     {
         if (PosFromObject)
         {
-            return Object!.WorldTransform;
+            return Object!.Transform;
         }
 
         Transform3D self = new(Translate, Rotate);
@@ -140,11 +141,11 @@ public class ThnSceneObject
 
             if (HpMount == null)
             {
-                Object.SetLocalTransform(new Transform3D(Translate, Rotate));
+                Object.SetTransform(new Transform3D(Translate, Rotate));
             }
             else
             {
-                Object.SetLocalTransform(HpMount.Transform.Inverse() * new Transform3D(Translate, Rotate));
+                Object.SetTransform(HpMount.Transform.Inverse() * new Transform3D(Translate, Rotate));
             }
         }
 
@@ -209,6 +210,8 @@ public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, Ri
     bool characterRoot = false, string? characterBoneName = null)
     : ThnAttachParent
 {
+    public Transform3D ChildOffset = Transform3D.Identity;
+
     public static bool IsRootTarget(ThnSceneObject obj, string? targetPart) =>
         string.Equals(targetPart, "Root", StringComparison.OrdinalIgnoreCase) &&
         (obj.Object?.RenderComponent is CharacterRenderer || obj.Object?.Model?.RigidModel.Parts == null);
@@ -216,13 +219,13 @@ public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, Ri
     public override Transform3D GetTransform(bool pathLookAt)
     {
         if (characterBoneName != null && obj.Object?.RenderComponent is CharacterRenderer character &&
-            character.Skeleton.TryGetBoneTransform(characterBoneName, obj.Object.WorldTransform, out var boneTransform))
+            character.Skeleton.TryGetBoneTransform(characterBoneName, obj.Object.Transform, out var boneTransform))
             return boneTransform;
 
-        var useCharacterWorldTransform =
+        var useCharacterTransform =
             obj.Object?.RenderComponent is CharacterRenderer && (characterRoot || hardpoint != null);
-        var tr = useCharacterWorldTransform
-            ? obj.Object!.WorldTransform
+        var tr = useCharacterTransform
+            ? obj.Object!.Transform
             : obj.GetTransform();
         if (part != null)
         {
@@ -230,7 +233,7 @@ public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, Ri
             {
                 tr = obj.HpMount.Transform.Inverse() * tr;
             }
-            return part.LocalTransform * tr;
+            return ChildOffset * part.LocalTransform * tr;
         }
 
         if (hardpoint != null)
@@ -239,9 +242,9 @@ public class ThnObjectParent(ThnSceneObject obj, IRenderHardpoint? hardpoint, Ri
             {
                 tr = obj.HpMount.Transform.Inverse() * tr;
             }
-            return hardpoint.Transform * tr;
+            return ChildOffset * hardpoint.Transform * tr;
         }
 
-        return tr;
+        return ChildOffset * tr;
     }
 }

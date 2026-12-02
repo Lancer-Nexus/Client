@@ -3,12 +3,14 @@
 // LICENSE, which is part of this source code package
 
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 
 namespace LibreLancer.Data.GameData.World;
 
 public class AsteroidBand : IDataEquatable<AsteroidBand>
 {
+    public Zone? Zone;
     public int RenderParts;
     public string? Shape;
     public int Height;
@@ -17,8 +19,15 @@ public class AsteroidBand : IDataEquatable<AsteroidBand>
     public float TextureAspect;
     public float OffsetDistance;
 
-    public AsteroidBand Clone() => (AsteroidBand) MemberwiseClone();
+    public AsteroidBand Clone(Dictionary<string, Zone>? newZones = null)
+    {
+        var o = (AsteroidBand) MemberwiseClone();
+        if (Zone != null && newZones != null)
+            o.Zone = newZones.GetValueOrDefault(Zone.Nickname);
+        return o;
+    }
     public bool DataEquals(AsteroidBand other) =>
+        DataEquality.IdEquals(Zone?.Nickname, other.Zone?.Nickname) &&
         RenderParts == other.RenderParts &&
         string.Equals(Shape, other.Shape, StringComparison.OrdinalIgnoreCase) &&
         Height == other.Height &&

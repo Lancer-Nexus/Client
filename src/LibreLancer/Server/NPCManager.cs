@@ -13,11 +13,12 @@ using LibreLancer.Data.Schema.Solar;
 using LibreLancer.Missions;
 using LibreLancer.Net.Protocol;
 using LibreLancer.Server.Components;
-using LibreLancer.World;
-using LibreLancer.World.Components;
 using LancerNexus.Protocol;
 using MessagePack;
 using LibreLancer.Server.Ai;
+using LibreLancer.World;
+using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 using Pilot = LibreLancer.Data.GameData.Pilot;
 
 namespace LibreLancer.Server
@@ -123,8 +124,8 @@ namespace LibreLancer.Server
         public GameObject SpawnJumper(JumperNpc jumper, MissionRuntime msn, string jumpObject)
         {
             var jumpPoint = World.GameWorld.GetObject(jumpObject);
-            var pos = jumpPoint!.WorldTransform.Position;
-            var orient = jumpPoint.WorldTransform.Orientation;
+            var pos = jumpPoint!.Transform.Position;
+            var orient = jumpPoint.Transform.Orientation;
             pos = Vector3.Transform(new Vector3(rand.Next(-50, 50), rand.Next(-50, 50), rand.Next(-300, -100)),
                 orient) + pos;
             var newObj = DoSpawn(
@@ -219,7 +220,7 @@ namespace LibreLancer.Server
                 Name = name,
                 Nickname = nickname
             };
-            obj.SetLocalTransform(new Transform3D(position, orient));
+            obj.SetTransform(new Transform3D(position, orient));
             obj.AddComponent(new SHealthComponent(obj)
             {
                 CurrentHealth = ship!.Hitpoints,
@@ -254,14 +255,16 @@ namespace LibreLancer.Server
             obj.AddComponent(new ShipPhysicsComponent(obj, ship));
             obj.AddComponent(new WeaponControlComponent(obj));
             SAutoTurretComponent.TryAdd(obj, () => npcComponent.Pilot?.Gun);
-            obj.AddComponent(new SDestroyableComponent(obj, World, msn));            obj.AddComponent(new DirectiveRunnerComponent(obj));
+            obj.AddComponent(new SDestroyableComponent(obj, World, msn));
+            obj.AddComponent(new DirectiveRunnerComponent(obj));
+            obj.ResolveReferences();
             if (neutralTo != null && obj.TryGetComponent<SRepComponent>(out var rep))
             {
                 foreach (var neutralTarget in neutralTo)
                     rep.SetAttitude(neutralTarget, RepAttitude.Neutral);
             }
             // NPCs spawn already cloaked
-            if (obj.TryGetComponent<CloakComponent>(out var cloak))
+            if (obj.TryFindEquipment<CloakingDevice>(out var cloak))
             {
                 cloak.SetInitCloaked();
             }
@@ -302,8 +305,20 @@ namespace LibreLancer.Server
         public GameObject[] RestoreTransfer(NpcTransferSnapshot snapshot, MissionRuntime? missionRuntime = null,
             bool incrementOwnershipVersion = true, string? expectedSystemId = null,
             bool emitMissionSystemTransition = true)
+            => RestoreTransferCore(snapshot, missionRuntime, incrementOwnershipVersion, expectedSystemId,
+                emitMissionSystemTransition, validateTransferContract: true,
+                allowUnresolvedAmbientNpcAttackTargets: false);
+
+        internal GameObject[] RestoreCheckpointBatch(NpcTransferSnapshot snapshot, string expectedSystemId)
+            => RestoreTransferCore(snapshot, missionRuntime: null, incrementOwnershipVersion: false,
+                expectedSystemId, emitMissionSystemTransition: true, validateTransferContract: false,
+                allowUnresolvedAmbientNpcAttackTargets: true);
+
+        private GameObject[] RestoreTransferCore(NpcTransferSnapshot snapshot, MissionRuntime? missionRuntime,
+            bool incrementOwnershipVersion, string? expectedSystemId, bool emitMissionSystemTransition,
+            bool validateTransferContract, bool allowUnresolvedAmbientNpcAttackTargets)
         {
-            NpcTransferContractValidator.Validate(snapshot);
+            if (validateTransferContract) NpcTransferContractValidator.Validate(snapshot);
             expectedSystemId ??= snapshot.TargetSystemId;
             if (!string.Equals(expectedSystemId, World.System.Nickname, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("NPC transfer snapshot targets a different world.");
@@ -353,9 +368,11 @@ namespace LibreLancer.Server
                 if (identity.OwnershipVersion == long.MaxValue)
                     throw new InvalidDataException("NPC ownership version cannot be incremented safely.");
                 var state = MessagePackSerializer.Deserialize<NpcRuntimeStateV1>(identity.RuntimeState);
-                if (string.IsNullOrWhiteSpace(state.Nickname) || string.IsNullOrWhiteSpace(state.DisplayName) ||
-                    string.IsNullOrWhiteSpace(state.StateGraphId))
+                if (string.IsNullOrWhiteSpace(state.Nickname) || string.IsNullOrWhiteSpace(state.StateGraphId))
                     throw new InvalidDataException("NPC runtime snapshot is missing the identity required for restoration.");
+                var displayName = ResolveNpcDisplayName(state.DisplayName, state.Nickname);
+                if (string.IsNullOrWhiteSpace(state.DisplayName))
+                    FLLog.Warning("NPC Checkpoint", $"Restoring ambient NPC '{state.Nickname}' with its nickname because the saved display name is empty.");
 
                 var ship = World.Server.GameData.Items.Ships.Get(state.LoadoutArchetype)
                     ?? throw new InvalidDataException($"NPC ship archetype '{state.LoadoutArchetype}' is unavailable.");
@@ -389,7 +406,7 @@ namespace LibreLancer.Server
                 var stateDescription = new StateGraphDescription(state.StateGraphId.ToUpperInvariant(), "LEADER");
                 if (!World.Server.GameData.Items.Ini.StateGraphDb.Tables.TryGetValue(stateDescription, out var graph))
                     throw new InvalidDataException($"NPC state graph '{state.StateGraphId}' is unavailable.");
-                var obj = DoSpawn(new ObjectName(state.DisplayName), state.Nickname, faction, state.StateGraphId,
+                var obj = DoSpawn(new ObjectName(displayName), state.Nickname, faction, state.StateGraphId,
                     costume, loadout, pilot, ToVector(state.Position), ToQuaternion(state.Orientation), null, 0,
                     missionRuntime, registerNpc: false, stableNpcId: identity.NpcId,
                     stableNpcOwnershipVersion: incrementOwnershipVersion
@@ -401,25 +418,23 @@ namespace LibreLancer.Server
                 npc.TransferRandomState = state.Ai.RandomState;
                 if (obj.TryGetComponent<SHealthComponent>(out var health))
                     health.CurrentHealth = Math.Clamp(state.Health, 0, health.MaxHealth);
-                var equipmentComponents = obj.GetComponents<EquipmentComponent>()
-                    .Concat(obj.GetChildComponents<EquipmentComponent>()).ToList();
+                var equipmentComponents = obj.AllEquipment.ToList();
                 foreach (var equipmentState in state.Equipment)
                 {
                     var equipment = equipmentComponents.FirstOrDefault(candidate =>
                             string.Equals(candidate.Equipment.Nickname, equipmentState.EquipmentId, StringComparison.OrdinalIgnoreCase) &&
-                            string.Equals(candidate.Parent.Attachment?.Name ?? "internal", equipmentState.Hardpoint,
+                            string.Equals(candidate.Attachment?.Name ?? "internal", equipmentState.Hardpoint,
                                 StringComparison.OrdinalIgnoreCase));
                     if (equipment is null)
                         throw new InvalidDataException($"NPC equipment '{equipmentState.EquipmentId}' at '{equipmentState.Hardpoint}' could not be restored.");
                     equipmentComponents.Remove(equipment);
-                    if (equipment.Parent.Attachment != null && equipment.Parent.TryGetComponent<SHealthComponent>(out var equipmentHealth))
+                    equipment.Health = Math.Clamp(equipmentState.Health, 0, 1) * equipment.MaxHealth;
+                    if (equipment.Attachment is { } hardpoint && equipmentState.Health < 1)
                     {
-                        equipmentHealth.CurrentHealth = Math.Clamp(equipmentState.Health, 0, 1) * equipmentHealth.MaxHealth;
-                        if (equipment.Parent.Attachment is { } hardpoint && equipmentState.Health < 1)
-                            health?.EquipmentHealths.TryAdd(hardpoint, Math.Clamp(equipmentState.Health, 0, 1));
+                        health?.EquipmentHealths.TryAdd(hardpoint, Math.Clamp(equipmentState.Health, 0, 1));
                     }
-                    if (equipment.Equipment is LibreLancer.Data.GameData.Items.PowerEquipment powerEquipment &&
-                        equipment.Parent.TryGetComponent<PowerCoreComponent>(out var powerCore))
+                    if (equipment is PowerCore powerCore &&
+                        equipment.Equipment is LibreLancer.Data.GameData.Items.PowerEquipment powerEquipment)
                         powerCore.CurrentEnergy = Math.Clamp(equipmentState.Energy, 0, 1) * powerEquipment.Def.Capacity;
                     if (equipmentState.ExtensionData.Length > 0)
                     {
@@ -432,30 +447,31 @@ namespace LibreLancer.Server
                             if (!float.IsFinite(shieldState.Health) || shieldState.Health < 0 ||
                                 !double.IsFinite(shieldState.SuppressionRemainingSeconds) || shieldState.SuppressionRemainingSeconds < 0 ||
                                 !float.IsFinite(shieldState.SuppressedRestoreHealth) || shieldState.SuppressedRestoreHealth < 0 ||
-                                !equipment.Parent.TryGetComponent<SShieldComponent>(out var shield))
+                                equipment is not Shield shield)
                                 throw new InvalidDataException("NPC shield transfer state is invalid or the target shield is missing.");
-                            shield.RestoreTransferState(shieldState, World.GameWorld);
+                            shield.RestoreTransferState(shieldState);
                         }
                         if (extension.WeaponCooldownSeconds is { } weaponCooldown)
                         {
                             if (!double.IsFinite(weaponCooldown) || weaponCooldown < 0 || weaponCooldown > 3600 ||
-                                !equipment.Parent.TryGetComponent<WeaponComponent>(out var weapon))
+                                equipment is not AbstractWeapon weapon)
                                 throw new InvalidDataException("NPC weapon cooldown transfer state is invalid or the target weapon is missing.");
                             weapon.CurrentCooldown = weaponCooldown;
                         }
                         if (extension.WeaponAngles is { } weaponAngles)
                         {
                             weaponAngles.Validate();
-                            if (!equipment.Parent.TryGetComponent<WeaponComponent>(out var weapon))
+                            if (equipment is not AbstractWeapon weapon)
                                 throw new InvalidDataException("NPC weapon angle transfer state has no target weapon.");
                             weapon.RestoreAngles(new Vector2(weaponAngles.Yaw, weaponAngles.Pitch));
                         }
                         if (extension.ThrustCapacityFraction is { } thrustCapacityFraction)
                         {
                             if (!float.IsFinite(thrustCapacityFraction) || thrustCapacityFraction is < 0 or > 1 ||
-                                !equipment.Parent.TryGetComponent<PowerCoreComponent>(out var restoredPowerCore))
+                                equipment is not PowerCore restoredPowerCore ||
+                                restoredPowerCore.Equipment is not LibreLancer.Data.GameData.Items.PowerEquipment restoredPowerEquipment)
                                 throw new InvalidDataException("NPC thrust capacity transfer state is invalid or the target power core is missing.");
-                            restoredPowerCore.CurrentThrustCapacity = thrustCapacityFraction * restoredPowerCore.Equip.ThrustCapacity;
+                            restoredPowerCore.CurrentThrustCapacity = thrustCapacityFraction * restoredPowerEquipment.Def.ThrustCapacity;
                         }
                     }
                 }
@@ -472,6 +488,7 @@ namespace LibreLancer.Server
             }
 
             var aiStates = new Dictionary<GameObject, NpcAiTransferExtensionV1>();
+            var aiStateIds = new Dictionary<GameObject, string>();
             foreach (var entry in restored)
             {
                 if (entry.State.Ai.ExtensionData.Length == 0)
@@ -481,6 +498,7 @@ namespace LibreLancer.Server
                 if (aiState.SchemaVersion != 3)
                     throw new InvalidDataException("NPC AI transfer extension version is unsupported.");
                 aiStates.Add(entry.Object, aiState);
+                aiStateIds.Add(entry.Object, entry.State.Ai.StateId);
                 if (entry.State.Ai.StateId is not ("none" or nameof(AiAttackState) or nameof(AiDockState)))
                 {
                     throw new InvalidDataException($"NPC AI state '{entry.State.Ai.StateId}' is not supported by this restore version.");
@@ -493,7 +511,15 @@ namespace LibreLancer.Server
                         aiState.DirectiveTarget.Kind == "npc" && aiState.DirectiveTarget.NpcId != entry.State.CurrentTargetNpcId)
                         throw new InvalidDataException("NPC attack target reference does not match the stable NPC target ID.");
                     if (ResolveTransferReference(aiState.DirectiveTarget, restored) is null)
-                        throw new InvalidDataException("NPC directive target could not be resolved after restore.");
+                    {
+                        if (!allowUnresolvedAmbientNpcAttackTargets ||
+                            !CanDropUnresolvedAmbientNpcAttackTarget(entry.State.Ai.StateId, aiState,
+                                snapshot.MissionRuntimeId.HasValue))
+                            throw new InvalidDataException("NPC directive target could not be resolved after restore.");
+                        FLLog.Warning("NPC Checkpoint", $"Cleared stale attack directive for ambient NPC '{entry.State.Nickname}' because target {aiState.DirectiveTarget.NpcId:D} is not in the recovered system.");
+                        aiStates[entry.Object] = aiState with { DirectiveTarget = null };
+                        aiStateIds[entry.Object] = "none";
+                    }
                 }
             }
             var resolvedFormations = ResolveFormations(snapshot.Formations, restored);
@@ -507,10 +533,10 @@ namespace LibreLancer.Server
                 var ai = entry.State.Ai;
                 var extension = aiStates[entry.Object];
                 AiState? directive = null;
-                if (ai.StateId is nameof(AiAttackState) or nameof(AiDockState))
+                if (aiStateIds[entry.Object] is nameof(AiAttackState) or nameof(AiDockState))
                 {
                     var target = ResolveTransferReference(extension.DirectiveTarget!, restored)!;
-                    directive = ai.StateId == nameof(AiAttackState)
+                    directive = aiStateIds[entry.Object] == nameof(AiAttackState)
                         ? new AiAttackState(target)
                         : new AiDockState(target, (GotoKind)extension.GotoKind!.Value);
                 }
@@ -524,8 +550,21 @@ namespace LibreLancer.Server
             {
                 if (autopilotStates.TryGetValue(entry.Object, out var autopilotState) &&
                     entry.Object.TryGetComponent<AutopilotComponent>(out var autopilot))
+                {
+                    var targetReference = autopilotState.GetTargetReference();
+                    if (targetReference is not null && ResolveTransferReference(targetReference, restored) is null)
+                    {
+                        var normalized = NormalizeUnresolvedNpcGotoTarget(autopilotState,
+                            entry.State.Ai.StateId, snapshot.MissionRuntimeId.HasValue);
+                        if (!ReferenceEquals(normalized, autopilotState))
+                        {
+                            FLLog.Warning("NPC Checkpoint", $"Cleared unresolved Goto target for ambient NPC '{entry.State.Nickname}' during restore.");
+                            autopilotState = normalized;
+                        }
+                    }
                     autopilot.RestoreTransferState(autopilotState,
                         reference => ResolveTransferReference(reference, restored));
+                }
             }
             var activated = new List<GameObject>(restored.Count);
             try
@@ -580,7 +619,7 @@ namespace LibreLancer.Server
                         ? restored.FirstOrDefault(candidate => candidate.Identity.NpcId == npcId).Object ??
                           World.GameWorld.Objects.FirstOrDefault(candidate =>
                               candidate.TryGetComponent<SNPCComponent>(out var npc) && npc.NpcId == npcId)
-                        : World.Players.FirstOrDefault(candidate => candidate.Key.Character?.ID == member.CharacterId).Value;
+                        : World.Players.FirstOrDefault(candidate => candidate.Key.StableCharacterId == member.CharacterId).Value;
                     return (Member: member, Object: obj ?? throw new InvalidDataException("NPC formation member could not be resolved after restore."));
                 }).ToArray();
                 if (members.Select(entry => entry.Object).Distinct().Count() != members.Length)
@@ -645,10 +684,29 @@ namespace LibreLancer.Server
                     World.GameWorld.Objects.FirstOrDefault(candidate =>
                         candidate.TryGetComponent<SNPCComponent>(out var npc) && npc.NpcId == npcId),
                 "character" when reference.CharacterId is long characterId =>
-                    World.Players.FirstOrDefault(candidate => candidate.Key.Character?.ID == characterId).Value,
+                    World.Players.FirstOrDefault(candidate => candidate.Key.StableCharacterId == characterId).Value,
                 "nickname" when !string.IsNullOrWhiteSpace(reference.Nickname) =>
                     World.GameWorld.GetObject(reference.Nickname),
                 _ => null
             };
+
+        internal static AutopilotTransferState NormalizeUnresolvedNpcGotoTarget(AutopilotTransferState state,
+            string aiState, bool hasMissionRuntime) =>
+            state.Behavior == AutopilotBehaviors.Goto && state.GetTargetReference() is not null &&
+            aiState == "none" && !hasMissionRuntime
+                ? new AutopilotTransferState
+                {
+                    PitchController = state.PitchController,
+                    YawController = state.YawController
+                }
+                : state;
+
+        internal static string ResolveNpcDisplayName(string? displayName, string nickname) =>
+            string.IsNullOrWhiteSpace(displayName) ? nickname : displayName;
+
+        internal static bool CanDropUnresolvedAmbientNpcAttackTarget(string aiStateId,
+            NpcAiTransferExtensionV1 state, bool hasMissionRuntime) => !hasMissionRuntime &&
+            aiStateId == nameof(AiAttackState) &&
+            state.DirectiveTarget is { Kind: "npc", NpcId: not null };
     }
 }

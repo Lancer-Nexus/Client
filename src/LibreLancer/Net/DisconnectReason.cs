@@ -15,5 +15,6 @@ public enum DisconnectReason : byte
     NoProtocolHash = 7,
     BadProtocolHash = 8,
     TooManyConnections = 9,
+    GatewaySessionExpired = 10,
     MaxValue
 }

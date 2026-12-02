@@ -18,6 +18,8 @@ public partial class Asteroid
     public string? MaterialLibrary;
     [Entry("explosion_arch")]
     public string? ExplosionArch;
+    [Entry("explosion_impulse")]
+    public float ExplosionImpulse;
     [Entry("detect_radius")]
     public int DetectRadius;
     [Entry("explosion_offset")]

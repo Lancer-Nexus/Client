@@ -1,0 +1,445 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
+@@ -0,0 +1,149 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Creates an immutable SDL_GPU graphics pipeline and retires it after submitted uses complete.</summary>
++internal sealed class SDL3GpuGraphicsPipeline : IDisposable
++{
++    private readonly SDL3GpuOwnedResource resource;
++
++    public IntPtr Handle => resource.Handle;
++
++    private SDL3GpuGraphicsPipeline(SDL3GpuOwnedResource resource) => this.resource = resource;
++
++    public static unsafe SDL3GpuGraphicsPipeline Create(IntPtr device, IntPtr vertexShader,
++        IntPtr fragmentShader, SDL3GpuWorkQueue workQueue, SDL3.SDL_GPUTextureFormat colorFormat,
++        bool depthTest, SDL3GpuVertexInputLayout? vertexLayout = null, bool alphaBlend = false)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        if (vertexShader == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU vertex shader handle is null.", nameof(vertexShader));
++        if (fragmentShader == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU fragment shader handle is null.", nameof(fragmentShader));
++        ArgumentNullException.ThrowIfNull(workQueue);
++        if (colorFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
++            throw new ArgumentOutOfRangeException(nameof(colorFormat));
++
++        var layout = vertexLayout ?? DefaultProbeVertexLayout();
++        if (layout.Stride == 0 || layout.Attributes == null)
++            throw new ArgumentException("SDL_GPU pipelines require a valid vertex input layout.", nameof(vertexLayout));
++
++        var vertexBuffer = new SDL3.SDL_GPUVertexBufferDescription
++        {
++            slot = 0,
++            pitch = layout.Stride,
++            input_rate = SDL3.SDL_GPUVertexInputRate.SDL_GPU_VERTEXINPUTRATE_VERTEX,
++            instance_step_rate = 0
++        };
++        var blend = new SDL3.SDL_GPUColorTargetBlendState
++        {
++            src_color_blendfactor = alphaBlend
++                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_ALPHA
++                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
++            dst_color_blendfactor = alphaBlend
++                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
++                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
++            color_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
++            src_alpha_blendfactor = SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
++            dst_alpha_blendfactor = alphaBlend
++                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
++                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
++            alpha_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
++            color_write_mask = SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_R |
++                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_G |
++                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_B |
++                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_A,
++            enable_blend = alphaBlend,
++            enable_color_write_mask = true
++        };
++        var colorTarget = new SDL3.SDL_GPUColorTargetDescription
++        {
++            format = colorFormat,
++            blend_state = blend
++        };
++        fixed (SDL3.SDL_GPUVertexAttribute* attributes = layout.Attributes)
++        {
++            var info = new SDL3.SDL_GPUGraphicsPipelineCreateInfo
++            {
++                vertex_shader = vertexShader,
++                fragment_shader = fragmentShader,
++                vertex_input_state = new SDL3.SDL_GPUVertexInputState
++                {
++                    vertex_buffer_descriptions = &vertexBuffer,
++                    num_vertex_buffers = 1,
++                    vertex_attributes = attributes,
++                    num_vertex_attributes = (uint)layout.Attributes.Length
++                },
++                primitive_type = SDL3.SDL_GPUPrimitiveType.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
++                rasterizer_state = new SDL3.SDL_GPURasterizerState
++                {
++                    fill_mode = SDL3.SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL,
++                    cull_mode = SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE,
++                    front_face = SDL3.SDL_GPUFrontFace.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
++                    enable_depth_clip = true
++                },
++                multisample_state = new SDL3.SDL_GPUMultisampleState
++                {
++                    sample_count = SDL3.SDL_GPUSampleCount.SDL_GPU_SAMPLECOUNT_1
++                },
++                depth_stencil_state = depthTest ? new SDL3.SDL_GPUDepthStencilState
++                {
++                    compare_op = SDL3.SDL_GPUCompareOp.SDL_GPU_COMPAREOP_LESS,
++                    enable_depth_test = true,
++                    enable_depth_write = true
++                } : default,
++                target_info = new SDL3.SDL_GPUGraphicsPipelineTargetInfo
++                {
++                    color_target_descriptions = &colorTarget,
++                    num_color_targets = 1,
++                    depth_stencil_format = depthTest
++                        ? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT
++                        : SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID,
++                    has_depth_stencil_target = depthTest
++                }
++            };
++            var handle = SDL3.SDL_CreateGPUGraphicsPipeline(device, info);
++            if (handle == IntPtr.Zero)
++                throw new InvalidOperationException($"Creating the SDL_GPU graphics pipeline failed: {SDL3.SDL_GetError()}");
++            try
++            {
++                return new SDL3GpuGraphicsPipeline(new SDL3GpuOwnedResource(device, handle,
++                    workQueue, SDL3.SDL_ReleaseGPUGraphicsPipeline));
++            }
++            catch
++            {
++                SDL3.SDL_ReleaseGPUGraphicsPipeline(device, handle);
++                throw;
++            }
++        }
++    }
++
++    public void Dispose() => resource.Dispose();
++
++    private static SDL3GpuVertexInputLayout DefaultProbeVertexLayout() => new(8 * sizeof(float),
++    [
++        new SDL3.SDL_GPUVertexAttribute
++        {
++            location = 0,
++            buffer_slot = 0,
++            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
++            offset = 0
++        },
++        new SDL3.SDL_GPUVertexAttribute
++        {
++            location = 1,
++            buffer_slot = 0,
++            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
++            offset = 3 * sizeof(float)
++        },
++        new SDL3.SDL_GPUVertexAttribute
++        {
++            location = 2,
++            buffer_slot = 0,
++            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
++            offset = 6 * sizeof(float)
++        }
++    ]);
++}
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -0,0 +1,24 @@
++# SDL_GPU graphics-pipeline owner smoke (2026-10-31)
++
++Patch 2751 moves the diagnostic pipeline descriptor into
++`SDL3GpuGraphicsPipeline`. The owner creates an immutable pipeline from its
++shader handles, vertex layout, target format, depth-test selection and blend
++mode. It retires the native pipeline through `SDL3GpuWorkQueue` after the last
++submitted use.
++
++Command:
++
++```sh
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-pbr-alpha-shadow-smoke
++```
++
++The Vulkan PBR run created the scene, copy, standard PBR, shadow PBR and
++alpha-caster pipelines through the new owner. Production PBR color, shadow and
++alpha-depth readbacks passed, and deferred resource retirement completed before
++device release.
++
++The owner currently covers the diagnostic triangle-list state: one color
++target, optional D32 depth testing/writes, one sample, no culling, and optional
++source-over blending. `GraphicsState` mapping, pipeline caching, multiple
++render targets, multisampling and live `IRenderContext` draws remain open.
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -589,6 +589,12 @@
+         IntPtr pbrHdrPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         IntPtr alphaCasterPipeline = IntPtr.Zero;
++        SDL3GpuGraphicsPipeline? pipelineOwner = null;
++        SDL3GpuGraphicsPipeline? copyPipelineOwner = null;
++        SDL3GpuGraphicsPipeline? pbrPipelineOwner = null;
++        SDL3GpuGraphicsPipeline? pbrHdrPipelineOwner = null;
++        SDL3GpuGraphicsPipeline? shadowPbrPipelineOwner = null;
++        SDL3GpuGraphicsPipeline? alphaCasterPipelineOwner = null;
+         SDL3GpuShader? pbrShaderOwner = null;
+         SDL3GpuShader? shadowPbrShaderOwner = null;
+         SDL3GpuShader? alphaCasterShaderOwner = null;
+@@ -819,33 +825,29 @@
+             var hdrFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+             hdrSceneTexture = CreateHdrSceneTexture(device, width, height, hdrFormat);
+             Console.WriteLine($"Created sampleable RGBA16F scene target at {width}x{height}.");
+-            pipeline = CreatePipeline(device, vertexShader, fragmentShader, hdrFormat, true);
+-            if (pipeline == IntPtr.Zero)
+-                throw Failure("Creating the SDL_GPU scene graphics pipeline failed");
+-            copyPipeline = CreatePipeline(device, copyVertexShader, copyFragmentShader, swapchainFormat, false);
+-            if (copyPipeline == IntPtr.Zero)
+-                throw Failure("Creating the SDL_GPU scene-copy graphics pipeline failed");
+-            pbrPipeline = CreatePipeline(device, pbrVertexShader, pbrFragmentShader, swapchainFormat,
+-                false, freelancerFvfLayout, alphaBlend: testPbrTransparency);
+-            if (pbrPipeline == IntPtr.Zero)
+-                throw Failure("Creating an SDL_GPU pipeline for the embedded Freelancer PBR shader failed");
++            pipelineOwner = SDL3GpuGraphicsPipeline.Create(device, vertexShader, fragmentShader,
++                gpuWorkQueue!, hdrFormat, true);
++            pipeline = pipelineOwner.Handle;
++            copyPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, copyVertexShader, copyFragmentShader,
++                gpuWorkQueue!, swapchainFormat, false);
++            copyPipeline = copyPipelineOwner.Handle;
++            pbrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, pbrVertexShader, pbrFragmentShader,
++                gpuWorkQueue!, swapchainFormat, false, freelancerFvfLayout, alphaBlend: testPbrTransparency);
++            pbrPipeline = pbrPipelineOwner.Handle;
+             if (!testPbrSpotlight && !testPbrTransparency && !testPbrAlphaShadow && realVmeshVertices == null && !skinnedDfm)
+             {
+-                pbrHdrPipeline = CreatePipeline(device, pbrVertexShader, pbrFragmentShader, hdrFormat,
+-                    false, freelancerFvfLayout);
+-                if (pbrHdrPipeline == IntPtr.Zero)
+-                    throw Failure("Creating an HDR target pipeline for the embedded Freelancer PBR shader failed");
+-            }
+-            shadowPbrPipeline = CreatePipeline(device, shadowPbrVertexShader, shadowPbrFragmentShader,
+-                swapchainFormat, false, freelancerFvfLayout);
+-            if (shadowPbrPipeline == IntPtr.Zero)
+-                throw Failure("Creating an SDL_GPU pipeline for the embedded Freelancer PBR shadow shader failed");
++                pbrHdrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, pbrVertexShader, pbrFragmentShader,
++                    gpuWorkQueue!, hdrFormat, false, freelancerFvfLayout);
++                pbrHdrPipeline = pbrHdrPipelineOwner.Handle;
++            }
++            shadowPbrPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, shadowPbrVertexShader,
++                shadowPbrFragmentShader, gpuWorkQueue!, swapchainFormat, false, freelancerFvfLayout);
++            shadowPbrPipeline = shadowPbrPipelineOwner.Handle;
+             if (testPbrAlphaShadow)
+             {
+-                alphaCasterPipeline = CreatePipeline(device, alphaCasterVertexShader, alphaCasterFragmentShader,
+-                    swapchainFormat, true, freelancerFvfLayout);
+-                if (alphaCasterPipeline == IntPtr.Zero)
+-                    throw Failure("Creating the embedded Freelancer PBR alpha-caster depth pipeline failed");
++                alphaCasterPipelineOwner = SDL3GpuGraphicsPipeline.Create(device, alphaCasterVertexShader,
++                    alphaCasterFragmentShader, gpuWorkQueue!, swapchainFormat, true, freelancerFvfLayout);
++                alphaCasterPipeline = alphaCasterPipelineOwner.Handle;
+             }
+             if (SDL3.SDL_GPUTextureFormatTexelBlockSize(swapchainFormat) != 4)
+                 throw new InvalidOperationException($"SDL_GPU smoke readback expects a 4-byte SDR format, got {swapchainFormat}.");
+@@ -1533,6 +1535,24 @@
+                         normalSamplerOwner.Dispose();
+                         normalSampler = IntPtr.Zero;
+                     }
++                    pipelineOwner?.Dispose();
++                    pipelineOwner = null;
++                    pipeline = IntPtr.Zero;
++                    copyPipelineOwner?.Dispose();
++                    copyPipelineOwner = null;
++                    copyPipeline = IntPtr.Zero;
++                    pbrPipelineOwner?.Dispose();
++                    pbrPipelineOwner = null;
++                    pbrPipeline = IntPtr.Zero;
++                    pbrHdrPipelineOwner?.Dispose();
++                    pbrHdrPipelineOwner = null;
++                    pbrHdrPipeline = IntPtr.Zero;
++                    shadowPbrPipelineOwner?.Dispose();
++                    shadowPbrPipelineOwner = null;
++                    shadowPbrPipeline = IntPtr.Zero;
++                    alphaCasterPipelineOwner?.Dispose();
++                    alphaCasterPipelineOwner = null;
++                    alphaCasterPipeline = IntPtr.Zero;
+                     pbrShaderOwner?.Dispose();
+                     pbrShaderOwner = null;
+                     pbrVertexShader = pbrFragmentShader = IntPtr.Zero;
+@@ -2583,122 +2603,6 @@
+         return sampler;
+     }
+ 
+-    private static unsafe IntPtr CreatePipeline(IntPtr device, IntPtr vertexShader, IntPtr fragmentShader,
+-        SDL3.SDL_GPUTextureFormat colorFormat, bool depthTest,
+-        SDL3GpuVertexInputLayout? vertexLayout = null, bool alphaBlend = false)
+-    {
+-        if (vertexLayout is { } declaredLayout)
+-        {
+-            fixed (SDL3.SDL_GPUVertexAttribute* attributes = declaredLayout.Attributes)
+-            {
+-                return CreatePipelineWithVertexAttributes(device, vertexShader, fragmentShader,
+-                    colorFormat, depthTest, attributes, (uint)declaredLayout.Attributes.Length,
+-                    declaredLayout.Stride, alphaBlend);
+-            }
+-        }
+-
+-        SDL3.SDL_GPUVertexAttribute* smokeAttributes = stackalloc SDL3.SDL_GPUVertexAttribute[3];
+-        smokeAttributes[0] = new SDL3.SDL_GPUVertexAttribute
+-        {
+-            location = 0,
+-            buffer_slot = 0,
+-            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+-            offset = 0
+-        };
+-        smokeAttributes[1] = new SDL3.SDL_GPUVertexAttribute
+-        {
+-            location = 1,
+-            buffer_slot = 0,
+-            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+-            offset = 3 * sizeof(float)
+-        };
+-        smokeAttributes[2] = new SDL3.SDL_GPUVertexAttribute
+-        {
+-            location = 2,
+-            buffer_slot = 0,
+-            format = SDL3.SDL_GPUVertexElementFormat.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+-            offset = 6 * sizeof(float)
+-        };
+-        return CreatePipelineWithVertexAttributes(device, vertexShader, fragmentShader,
+-            colorFormat, depthTest, smokeAttributes, 3, 8 * sizeof(float), alphaBlend);
+-    }
+-
+-    private static unsafe IntPtr CreatePipelineWithVertexAttributes(IntPtr device, IntPtr vertexShader,
+-        IntPtr fragmentShader, SDL3.SDL_GPUTextureFormat colorFormat, bool depthTest,
+-        SDL3.SDL_GPUVertexAttribute* attributes, uint attributeCount, uint vertexStride, bool alphaBlend = false)
+-    {
+-        var vertexBuffer = new SDL3.SDL_GPUVertexBufferDescription
+-        {
+-            slot = 0,
+-            pitch = vertexStride,
+-            input_rate = SDL3.SDL_GPUVertexInputRate.SDL_GPU_VERTEXINPUTRATE_VERTEX,
+-            instance_step_rate = 0
+-        };
+-        var blend = new SDL3.SDL_GPUColorTargetBlendState
+-        {
+-            src_color_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
+-            dst_color_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
+-            color_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
+-            src_alpha_blendfactor = SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
+-            dst_alpha_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
+-            alpha_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
+-            color_write_mask = SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_R |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_G |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_B |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_A,
+-            enable_blend = alphaBlend,
+-            enable_color_write_mask = true
+-        };
+-        var colorTarget = new SDL3.SDL_GPUColorTargetDescription
+-        {
+-            format = colorFormat,
+-            blend_state = blend
+-        };
+-        var info = new SDL3.SDL_GPUGraphicsPipelineCreateInfo
+-        {
+-            vertex_shader = vertexShader,
+-            fragment_shader = fragmentShader,
+-            vertex_input_state = new SDL3.SDL_GPUVertexInputState
+-            {
+-                vertex_buffer_descriptions = &vertexBuffer,
+-                num_vertex_buffers = 1,
+-                vertex_attributes = attributes,
+-                num_vertex_attributes = attributeCount
+-            },
+-            primitive_type = SDL3.SDL_GPUPrimitiveType.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+-            rasterizer_state = new SDL3.SDL_GPURasterizerState
+-            {
+-                fill_mode = SDL3.SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL,
+-                cull_mode = SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE,
+-                front_face = SDL3.SDL_GPUFrontFace.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+-                enable_depth_clip = true
+-            },
+-            multisample_state = new SDL3.SDL_GPUMultisampleState
+-            {
+-                sample_count = SDL3.SDL_GPUSampleCount.SDL_GPU_SAMPLECOUNT_1
+-            },
+-            depth_stencil_state = depthTest ? new SDL3.SDL_GPUDepthStencilState
+-            {
+-                compare_op = SDL3.SDL_GPUCompareOp.SDL_GPU_COMPAREOP_LESS,
+-                enable_depth_test = true,
+-                enable_depth_write = true
+-            } : default
+-        };
+-        info.target_info.color_target_descriptions = &colorTarget;
+-        info.target_info.num_color_targets = 1;
+-        info.target_info.depth_stencil_format = depthTest
+-            ? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+-            : default;
+-        info.target_info.has_depth_stencil_target = depthTest;
+-        return SDL3.SDL_CreateGPUGraphicsPipeline(device, info);
+-    }
+-
+     private static void RetireBuffer(ref SDL3GpuBuffer? owner, ref IntPtr handle)
+     {
+         if (owner == null)
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1719,3 +1719,6 @@
+ 
+ 
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
++
++
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. The PBR scene, copy, shadow and alpha-caster pipeline owners pass the Vulkan draw/readback smoke and retire before device shutdown. This is a fixed diagnostic descriptor; translation of `GraphicsState`, pipeline caching and live `IRenderContext` command recording are not yet connected. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -25,7 +25,7 @@
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` now owns immutable diagnostic pipelines with target, depth and blend descriptors. `GraphicsState` translation, caching, and unsupported-combination reporting remain. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+@@ -57,6 +57,6 @@
+ are recorded in [the SDL_GPU window-binding smoke](sdl-gpu-window-binding-smoke-20261031.md).
+ The reflected uniform-binding resolver is exercised by the [uniform binding
+ map smoke](sdl-gpu-uniform-binding-map-smoke-20261031.md); version-3 block sizes
+-and all production bundles are verified in the [uniform-block metadata smoke](sdl-gpu-uniform-block-metadata-smoke-20261031.md).
++and all production bundles are verified in the [uniform-block metadata smoke](sdl-gpu-uniform-block-metadata-smoke-20261031.md). Pipeline ownership is exercised in the [pipeline-owner smoke](sdl-gpu-pipeline-owner-smoke-20261031.md).
+ This audit is a source-contract review, not evidence of live-client SDL_GPU
+ rendering or a complete backend implementation.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 587 Client entries, five Protocol patches and two
++The active series contains 588 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -685,3 +685,4 @@
+ | 2748 | Record reflected SDL_GPU uniform block sizes in shader metadata |
+ | 2749 | Cache and push size-aware SDL_GPU uniform blocks |
+ | 2750 | Implement SDL_GPU IShader ownership and uniform pushes |
++| 2751 | Own SDL_GPU graphics pipelines through queue retirement |
+--- a/patches/series
++++ b/patches/series
+@@ -593,3 +593,4 @@
+ client 2748-record-sdl-gpu-uniform-block-sizes.patch
+ client 2749-cache-sdl-gpu-uniform-blocks.patch
+ client 2750-implement-sdl-gpu-ishader-uniforms.patch
++client 2751-own-sdl-gpu-graphics-pipelines.patch

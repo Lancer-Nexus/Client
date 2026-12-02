@@ -13,6 +13,10 @@ internal interface IGame : IUIThread
     float DpiScale { get; }
     int Width { get; }
     int Height { get; }
+    void SetWindowSizeForSmoke(int width, int height);
+    string GetWindowSizeForSmoke();
+    void SetWindowMinimizedForSmoke(bool minimized);
+    bool IsWindowMinimizedForSmoke();
     void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data);
     bool Focused { get; }
     string Title { get; set; }
@@ -32,6 +36,10 @@ internal interface IGame : IUIThread
     double TimerTick { get; }
     double RenderFrequency { get; }
     double FrameTime { get; }
+    double FrameWorkTime { get; }
+    double FrameUpdateTime { get; }
+    double FrameDrawEndTime { get; }
+    double FrameInterval { get; }
     //Hardware
     bool RelativeMouseMode { get; set; }
     string? Renderer { get; }

@@ -4,6 +4,7 @@
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System;
 using LibreLancer.Graphics;
 using LibreLancer.Graphics.Vertices;
 using LibreLancer.Resources;
@@ -23,6 +24,7 @@ namespace LibreLancer.Render.Materials
             public float TileRate1;
             public float FlipU;
             public float FlipV;
+            public Vector4 Padding;
         }
 
         private MaterialParameters parameters;
@@ -48,6 +50,17 @@ namespace LibreLancer.Render.Materials
         public SamplerFlags Dm0Flags;
         public string Dm1Sampler;
         public SamplerFlags Dm1Flags;
+        public string? NmSampler;
+        public SamplerFlags NmFlags;
+        public string? MtSampler;
+        public SamplerFlags MtFlags;
+        public string? RtSampler;
+        public SamplerFlags RtFlags;
+        public float? Metallic;
+        public float? Roughness;
+        public SurfaceMaterialBinding? SurfaceBinding;
+        private BasicMaterial? pbrMaterial;
+        private bool pbrDrawActive;
 
         public Masked2DetailMapMaterial(ResourceManager library, string dtSampler, string dm0Sampler, string dm1Sampler) : base(library)
         {
@@ -61,26 +74,96 @@ namespace LibreLancer.Render.Materials
 
 		public override void Use (RenderContext rstate, IVertexType vertextype, ref Lighting lights, int userData)
 		{
+			pbrDrawActive = false;
+			if (NeedsPbr(lights.Enabled))
+			{
+				UsePbr(rstate, vertextype, ref lights, userData);
+				return;
+			}
 			rstate.DepthEnabled = true;
-			rstate.BlendMode = BlendMode.Opaque;
+			rstate.BlendMode = OpacityMultiplier < 1.0f ? BlendMode.Normal : BlendMode.Opaque;
             var sh = AllShaders.Masked2DetailMapMaterial.Get(VertexLighting ? 1U : 0U);
             SetWorld(sh);
+            parameters.Padding = new Vector4(OpacityMultiplier, 0, 0, 0);
             sh.SetUniformBlock(3, ref parameters);
             Vector4 noAnim = new Vector4(0, 0, 1, 1);
             sh.SetUniformBlock(4, ref noAnim);
 			BindTexture (rstate, 0, DtSampler, 0, DtFlags);
 			BindTexture (rstate, 1, Dm0Sampler, 1, Dm0Flags);
 			BindTexture (rstate, 2, Dm1Sampler, 2, Dm1Flags);
-			SetLights(sh, ref lights, rstate.FrameNumber);
+			SetLights(sh, ref lights, rstate.FrameNumber, rstate.HdrOutputActive);
             rstate.Shader = sh;
         }
+
+		private bool NeedsPbr(bool lightingEnabled)
+		{
+			if (!lightingEnabled)
+				return false;
+			if (!string.IsNullOrWhiteSpace(NmSampler) || !string.IsNullOrWhiteSpace(MtSampler) ||
+			    !string.IsNullOrWhiteSpace(RtSampler) || Metallic.HasValue || Roughness.HasValue)
+				return true;
+			var binding = SurfaceBinding;
+			return (Library?.SurfaceNormalMapsEnabled == true && binding?.Normal != null) ||
+			       (Library?.SurfacePbrMapsEnabled == true &&
+			        (binding?.RoughnessMap != null || binding?.MetallicMap != null ||
+			         binding?.Roughness != null || binding?.Metallic != null));
+		}
+
+		private void UsePbr(RenderContext rstate, IVertexType vertexType, ref Lighting lights, int userData)
+		{
+			var pbr = pbrMaterial ??= new BasicMaterial("Masked2DetailMapMaterial", Library!);
+			pbr.Library = Library;
+			pbr.SurfaceBinding = SurfaceBinding;
+			pbr.Dc = Dc;
+			pbr.PbrAmbientScale = new Vector3(Ac.R, Ac.G, Ac.B);
+			pbr.Ec = Color4.Black;
+			pbr.DtSampler = DtSampler;
+			pbr.DtFlags = DtFlags & ~SamplerFlags.SecondUV;
+			pbr.NmSampler = NmSampler ?? string.Empty;
+			pbr.NmFlags = NmFlags;
+			pbr.MtSampler = MtSampler ?? string.Empty;
+			pbr.MtFlags = MtFlags;
+			pbr.RtSampler = RtSampler ?? string.Empty;
+			pbr.RtFlags = RtFlags;
+			pbr.Metallic = Metallic;
+			pbr.Roughness = Roughness;
+			pbr.BtEnabled = true;
+			pbr.BtSampler = Dm0Sampler;
+			pbr.BtFlags = Dm0Flags & ~SamplerFlags.SecondUV;
+			pbr.SecondaryBtEnabled = true;
+			pbr.SecondaryBtSampler = Dm1Sampler;
+			pbr.SecondaryBtFlags = Dm1Flags & ~SamplerFlags.SecondUV;
+			pbr.SecondaryBtMaskSelectEnabled = true;
+			pbr.DetailMapTilingEnabled = true;
+			pbr.DetailMapTileRate = TileRate0;
+			pbr.DetailMapSecondaryTileRate = TileRate1;
+			pbr.DetailMapFlipU = FlipU;
+			pbr.DetailMapFlipV = FlipV;
+			pbr.EnvMap = EnvMap;
+			pbr.MaterialAnim = MaterialAnim;
+			pbr.World = World;
+			pbr.Bones = Bones;
+			pbr.BufferOffset = BufferOffset;
+			pbr.DepthOnlyPass = DepthOnlyPass;
+			pbr.OpacityMultiplier = OpacityMultiplier;
+			pbr.DoubleSided = DoubleSided;
+			pbr.Use(rstate, vertexType, ref lights, userData);
+			pbrDrawActive = true;
+		}
 
 		public override bool IsTransparent
 		{
 			get
 			{
-				return false;
+				return OpacityMultiplier < 1.0f;
 			}
+		}
+
+		public override void AfterDraw(RenderContext rstate)
+		{
+			if (!pbrDrawActive) return;
+			pbrDrawActive = false;
+			pbrMaterial!.AfterDraw(rstate);
 		}
 	}
 }

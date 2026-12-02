@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Text.Json;
 using LibreLancer.Data.GameData;
@@ -11,6 +12,7 @@ using LibreLancer.Missions;
 using LibreLancer.Server.Ai;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 using Pilot = LibreLancer.Data.GameData.Pilot;
 
 namespace LibreLancer.Server.Components
@@ -228,8 +230,9 @@ namespace LibreLancer.Server.Components
 
             var stayTarget = state.StayInRangeTarget is null ? null : resolveReference(state.StayInRangeTarget)
                 ?? throw new InvalidDataException("NPC stay-in-range target could not be resolved.");
-            var selectedTarget = state.SelectedTarget is null ? null : resolveReference(state.SelectedTarget)
-                ?? throw new InvalidDataException("NPC selected target could not be resolved.");
+            // Selected targets are transient AI/UI state. They can point to an NPC
+            // from a checkpoint that has not been restored yet, so drop stale references.
+            var selectedTarget = state.SelectedTarget is null ? null : resolveReference(state.SelectedTarget);
             if (state.SteeringRollController is null)
                 throw new InvalidDataException("NPC steering controller transfer state is missing.");
             (Parent.GetComponent<ShipSteeringComponent>() ??
@@ -340,7 +343,7 @@ namespace LibreLancer.Server.Components
                 center = Vector3.Zero;
                 return false;
             }
-            center = stayInRangeObject?.WorldTransform.Position ?? stayInRangePoint;
+            center = stayInRangeObject?.Transform.Position ?? stayInRangePoint;
             return stayInRangeObject == null || stayInRangeObject.Flags.HasFlag(GameObjectFlags.Exists);
         }
 
@@ -419,9 +422,8 @@ namespace LibreLancer.Server.Components
         private bool inBurst = false;
         private float burstTimer = 0;
         private float fireTimer = 0;
-        // Retained in transfer payloads for compatibility with the current AI snapshot schema.
-        private int fireCycle = 0;
-        private int weaponGroupIndex = 0;
+        private int fireCycle = 0; // Track cycles for weapon grouping
+        private int weaponGroupIndex = 0; // Track which weapon group to fire
 
         public bool RunFireTimers(float dt)
         {
@@ -460,6 +462,7 @@ namespace LibreLancer.Server.Components
                     inBurst = true;
                     burstTimer = ValueWithVariance(Pilot?.Gun?.FireBurstIntervalTime ?? 1f,
                         Pilot?.Gun?.FireBurstIntervalVariancePercent);
+                    // Reset timer when starting new burst
                     fireTimer = 0;
                 }
             }
@@ -469,31 +472,21 @@ namespace LibreLancer.Server.Components
 
         public void FireWeaponGroups(WeaponControlComponent weapons, GameWorld world)
         {
-            var regularGuns = new List<GunComponent>();
-
-            foreach (var gun in Parent.GetChildComponents<GunComponent>())
-            {
-                if (!gun.Object.Def.AutoTurret)
-                    regularGuns.Add(gun);
-            }
-
+            var regularGuns = Parent.EquipmentOfType<Gun>()
+                .Where(x => !x.GunEquipment.Def.AutoTurret).ToList();
             if (regularGuns.Count == 0)
                 return;
 
             var burstInterval = Pilot?.Gun?.FireBurstIntervalTime ?? 1f;
-            var weaponsToFire = burstInterval switch
-            {
-                < 0.3f => Math.Max(1, regularGuns.Count / 2),
-                < 1.0f => Math.Max(1, regularGuns.Count / 3),
-                _ => Math.Max(1, regularGuns.Count / 4)
-            };
-
+            var weaponsToFire = burstInterval < 0.3f
+                ? Math.Max(1, regularGuns.Count / 2)
+                : burstInterval < 1f ? Math.Max(1, regularGuns.Count / 3)
+                : Math.Max(1, regularGuns.Count / 4);
             for (var i = 0; i < weaponsToFire && i < regularGuns.Count; i++)
             {
                 var weaponIndex = (weaponGroupIndex + i) % regularGuns.Count;
                 regularGuns[weaponIndex].Fire(weapons.AimPoint, world);
             }
-
             weaponGroupIndex = (weaponGroupIndex + weaponsToFire) % regularGuns.Count;
         }
 
@@ -534,18 +527,13 @@ namespace LibreLancer.Server.Components
         private GameObject? lastShootAt;
 
         public Vector3 GetAimPosition(GameObject other, WeaponControlComponent weapons, bool isAutoTurret = false)
-            => GetAimPosition(other, weapons.GetAverageGunSpeed(), weapons.GetGunMaxRange(), isAutoTurret);
-
-        private Vector3 GetAimPosition(GameObject other, float projectileSpeed, float maxRange,
-            bool isAutoTurret)
         {
-            var myPos = Parent.PhysicsComponent?.Body.Position ?? Parent.WorldTransform.Position;
-            var myVelocity = Parent.PhysicsComponent?.Body.LinearVelocity ?? Vector3.Zero;
-            var otherPos = other.PhysicsComponent?.Body.Position ?? other.WorldTransform.Position;
-            var otherVelocity = other.PhysicsComponent?.Body.LinearVelocity ?? Vector3.Zero;
+            var (myPos, myVelocity) = GetAimTargetMotion(Parent);
+            var (otherPos, otherVelocity) = GetAimTargetMotion(other);
+            var avgSpeed = weapons.GetAverageGunSpeed();
+            var maxRange = weapons.GetGunMaxRange();
 
-            if (projectileSpeed > float.Epsilon &&
-                Aiming.GetTargetLeading(otherPos - myPos, otherVelocity - myVelocity, projectileSpeed, out var t))
+            if (Aiming.GetTargetLeading((otherPos - myPos), (otherVelocity - myVelocity), avgSpeed, out var t))
             {
                 var predictedPos = otherPos + otherVelocity * t;
                 var leadDist = Vector3.Distance(myPos, predictedPos);
@@ -556,18 +544,34 @@ namespace LibreLancer.Server.Components
             return AddInaccuracy(otherPos, myPos, staticDist, maxRange, isAutoTurret);
         }
 
+        internal static (Vector3 Position, Vector3 Velocity) GetAimTargetMotion(GameObject obj)
+        {
+            var body = obj.PhysicsComponent?.Body;
+            return body is { IsDisposed: false }
+                ? (body.Position, body.LinearVelocity)
+                : (obj.Transform.Position, Vector3.Zero);
+        }
+
         private GameObject? GetHostileAndFire(double time, GameWorld world)
         {
             // Get hostile
             GameObject? shootAt = null;
             int shootAtWeight = -1000;
             float shootAtDistance = float.MaxValue;
-            var myPos = Parent.WorldTransform.Position;
+            var myPos = Parent.Transform.Position;
             var hasStayInRange = TryGetStayInRangeCenter(out var stayInRangeCenter);
 
             foreach (var other in world.SpatialLookup
                          .GetNearbyObjects(Parent, myPos, 5000))
             {
+                // SpatialLookup can retain a removed object until its next rebuild.
+                // A removed ship's physics body may already have been freed while
+                // the stale object reference is still present in this result.
+                if (!IsAvailableAttackTarget(other))
+                {
+                    continue;
+                }
+
                 if ((other.Flags & GameObjectFlags.Cloaked) == GameObjectFlags.Cloaked)
                 {
                     continue;
@@ -578,21 +582,21 @@ namespace LibreLancer.Server.Components
                     continue;
                 }
 
-                if (!(Vector3.Distance(other.WorldTransform.Position, myPos) < 5000) ||
+                if (!(Vector3.Distance(other.Transform.Position, myPos) < 5000) ||
                     !IsHostileTo(other))
                 {
                     continue;
                 }
 
                 if (hasStayInRange &&
-                    Vector3.DistanceSquared(other.WorldTransform.Position, stayInRangeCenter) >
+                    Vector3.DistanceSquared(other.Transform.Position, stayInRangeCenter) >
                     stayInRangeRadius * stayInRangeRadius)
                 {
                     continue;
                 }
 
                 int weight = GetHostileWeight(other);
-                var distance = Vector3.DistanceSquared(other.WorldTransform.Position, myPos);
+                var distance = Vector3.DistanceSquared(other.Transform.Position, myPos);
 
                 if (weight > shootAtWeight || weight == shootAtWeight && distance < shootAtDistance)
                 {
@@ -612,7 +616,7 @@ namespace LibreLancer.Server.Components
                     manager.AttackingPlayer++;
                 }
 
-                var dist = Vector3.Distance(shootAt.WorldTransform.Position, myPos);
+                var dist = Vector3.Distance(shootAt.Transform.Position, myPos);
 
                 var gunRange = weapons.GetGunMaxRange() * 0.95f;
                 weapons.AimPoint = GetAimPosition(shootAt, weapons, false); // Regular guns aim
@@ -656,6 +660,9 @@ namespace LibreLancer.Server.Components
             return shootAt;
         }
 
+        internal static bool IsAvailableAttackTarget(GameObject other) =>
+            (other.Flags & GameObjectFlags.Exists) != 0;
+
         private StateGraphEntry currentState = StateGraphEntry.NULL;
         private StateGraphEntry previousState = StateGraphEntry.NULL;
 
@@ -693,11 +700,11 @@ namespace LibreLancer.Server.Components
             int autoTurrets = 0;
             int regularGuns = 0;
 
-            foreach (var gun in Parent.GetChildComponents<GunComponent>())
+            foreach (var gun in Parent.EquipmentOfType<Gun>())
             {
                 totalGuns++;
 
-                if (gun.Object.Def.AutoTurret)
+                if (gun.GunEquipment.Def.AutoTurret)
                 {
                     autoTurrets++;
                 }
@@ -897,7 +904,7 @@ namespace LibreLancer.Server.Components
 
             bool canTransition = false;
 
-            var mypos = Parent.WorldTransform.Position;
+            var mypos = Parent.Transform.Position;
 
             si.InThrottle = 0;
             si.InPitch = 0;
@@ -925,7 +932,7 @@ namespace LibreLancer.Server.Components
                 case StateGraphEntry.Buzz:
                 {
                     var dist = Pilot?.BuzzPassBy?.DistanceToPassBy ?? 100;
-                    var dest = shootAt.WorldTransform.Transform(buzzDirection * dist);
+                    var dest = shootAt.Transform.Transform(buzzDirection * dist);
                     ap.GotoVec(dest, GotoKind.GotoNoCruise, 1, 0);
                     canTransition = timeInState >= (Pilot?.BuzzPassBy?.PassByTime ?? 5) ||
                                     Vector3.DistanceSquared(dest, mypos) < 16;

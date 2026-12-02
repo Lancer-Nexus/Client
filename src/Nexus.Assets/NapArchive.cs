@@ -13,6 +13,7 @@ public sealed class NapArchive
 {
     private static readonly byte[] Magic = [0x4c, 0x4e, 0x41, 0x50, 0x00, 0x0d, 0x0a, 0x1a];
     private readonly string fileName;
+    private readonly Func<string, Stream> openRead;
     private readonly NapChunk[] chunks;
     private readonly Dictionary<string, NapEntry> entries;
     private readonly NapChunkCache cache;
@@ -23,9 +24,11 @@ public sealed class NapArchive
     public long CachedChunkBytes => cache.Size;
 
     private NapArchive(string fileName, Guid packageId, ulong contentVersion,
-        NapChunk[] chunks, Dictionary<string, NapEntry> entries, int cacheBudget)
+        NapChunk[] chunks, Dictionary<string, NapEntry> entries, int cacheBudget,
+        Func<string, Stream> openRead)
     {
         this.fileName = fileName;
+        this.openRead = openRead;
         PackageId = packageId;
         ContentVersion = contentVersion;
         this.chunks = chunks;
@@ -33,15 +36,18 @@ public sealed class NapArchive
         cache = new NapChunkCache(cacheBudget);
     }
 
-    public static NapArchive Open(string fileName, int chunkCacheBytes = 32 * 1024 * 1024)
+    public static NapArchive Open(string fileName, int chunkCacheBytes = 32 * 1024 * 1024,
+        Func<string, Stream>? openRead = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         if (chunkCacheBytes < 0) throw new ArgumentOutOfRangeException(nameof(chunkCacheBytes));
-        using var stream = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Open(stream, fileName, chunkCacheBytes);
+        openRead ??= File.OpenRead;
+        using var stream = openRead(fileName);
+        return Open(stream, fileName, chunkCacheBytes, openRead);
     }
 
-    internal static NapArchive Open(Stream stream, string fileName, int chunkCacheBytes = 32 * 1024 * 1024)
+    internal static NapArchive Open(Stream stream, string fileName, int chunkCacheBytes = 32 * 1024 * 1024,
+        Func<string, Stream>? openRead = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -109,7 +115,8 @@ public sealed class NapArchive
                 throw new InvalidDataException("NAP chunk payloads overlap.");
 
         var entries = ParseIndex(indexBytes, chunks);
-        return new NapArchive(Path.GetFullPath(fileName), packageId, version, chunks, entries, chunkCacheBytes);
+        return new NapArchive(Path.GetFullPath(fileName), packageId, version, chunks, entries,
+            chunkCacheBytes, openRead ?? File.OpenRead);
     }
 
     public bool TryGetEntry(string path, out NapEntry? entry) => entries.TryGetValue(NapPath.Normalize(path), out entry);
@@ -119,7 +126,7 @@ public sealed class NapArchive
         var normalized = NapPath.Normalize(path);
         if (!entries.TryGetValue(normalized, out var entry) || entry.Tombstone)
             throw new FileNotFoundException("NAP entry does not exist.", normalized);
-        return new NapEntryStream(fileName, entry, chunks, cache);
+        return new NapEntryStream(fileName, entry, chunks, cache, openRead);
     }
 
     public void VerifyAll()
@@ -279,9 +286,10 @@ public sealed class NapArchive
         }
     }
 
-    private sealed class NapEntryStream(string fileName, NapEntry entry, NapChunk[] chunks, NapChunkCache cache) : Stream
+    private sealed class NapEntryStream(string fileName, NapEntry entry, NapChunk[] chunks, NapChunkCache cache,
+        Func<string, Stream> openRead) : Stream
     {
-        private readonly FileStream file = new(fileName, FileMode.Open, FileAccess.Read, FileShare.Read);
+        private readonly Stream file = openRead(fileName);
         private byte[]? current;
         private int currentChunk = -1;
         private long position;

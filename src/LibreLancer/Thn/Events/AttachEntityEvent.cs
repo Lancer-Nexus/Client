@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) Callum McGing
+﻿// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
@@ -110,7 +110,7 @@ namespace LibreLancer.Thn.Events
                         characterRoot = true;
                     }
                     else if (objB.Object?.RenderComponent is CharacterRenderer character &&
-                             character.Skeleton.TryGetBoneTransform(TargetPart, objB.Object.WorldTransform, out _))
+                             character.Skeleton.TryGetBoneTransform(TargetPart, objB.Object.Transform, out _))
                     {
                         characterBoneName = TargetPart;
                     }

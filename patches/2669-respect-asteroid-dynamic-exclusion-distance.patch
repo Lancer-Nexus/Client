@@ -1,0 +1,166 @@
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -59,15 +59,17 @@
+   verknüpft Universe-Zonen und übernimmt getrennte Einstellungen für
+   Billboards, dynamische Asteroiden, Billboard-Anzahl und Würfelhäufigkeit.
+   Der Retail-Manager besitzt getrennte Abfragen für Billboard-, dynamische,
+-  Client- und Common-Asteroiden. Der Client verwirft derzeit dagegen Punkte
+-  in jeder Zone ohne diese Flags zu beachten. Zonen-
+-  `empty_cube_frequency` wird inzwischen für sichtbare und physische Würfel
+-  angewendet, wenn alle überlappenden Zonen denselben Wert setzen; Zonen ohne
+-  Wert sperren Würfel weiterhin. Retail-Aufrufstellen, Priorität bei
+-  unterschiedlichen überlappenden Werten, Entfernungsgrenzen, Flags und
+-  zonales Billboard-Verhalten bleiben offen. Der Retail-Client normalisiert
+-  globale und zonale `billboard_count`-Werte beim Laden; die zonale
+-  Normalisierung fehlt noch. Siehe
++  Client- und Common-Asteroiden. Zonen-`empty_cube_frequency` wird inzwischen
++  für sichtbare und physische Würfel angewendet, wenn alle überlappenden Zonen
++  denselben Wert setzen; Zonen ohne Wert sperren Würfel weiterhin.
++  `exclude_dynamic_asteroids` wird für Sphere-/Ellipsoid-Zonen innerhalb der
++  Retail-Grenze von 100 Einheiten zur Zonenfläche berücksichtigt. Die Retail-
++  Aufrufstellen für übrige Kategorien, Priorität unterschiedlicher
++  überlappender Dichtewerte, Client-Asteroid-Abstandsgrenze sowie Billboard-
++  Ausschluss und zonale `billboard_count`-Wirkung bleiben offen. Der Retail-
++  Client normalisiert globale und zonale `billboard_count`-Werte beim Laden;
++  diese zonale Normalisierung fehlt noch. Sicht-/Laufzeitparität für die
++  bereits umgesetzten Regeln bleibt offen. Siehe
+   [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
+ - [x] Retail-Laufzeitbaseline für BR01 Cornwall aufgenommen: ein isolierter
+   Debug-Client mit temporär missionsfreiem Startsave betrat das Zentrum des
+--- a/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
++++ b/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
+@@ -38,8 +38,10 @@
+   `ev_f86bb3ad66dbb82d51702400a4d20f1f78d008b2bb2f392d75d3ef33806df11d`,
+   and `ev_7b9d42a0a7e7ea50750dfaa9d1e309d02cb4a11f34f567041df6cace422d979d`.
+ - `AsteroidExclusionZone::update_dist` computes a zone-relative distance
+-  value for sorting and query cutoffs. The exact relationship of those values
+-  to all retail rendering/update callsites was not established in this pass.
++  value as the squared inward distance from a sphere or ellipsoid boundary;
++  outside the zone it stores zero. The assembly at `0x062bc810` confirms the
++  center distance, shape radius query, subtraction and square. Evidence:
++  `ev_593f8d19a2d9587e86c6dfe011856be2a78bd81bc7df017137b7fb3c95f36a51`.
+ 
+ ### Retail Client loader
+ 
+@@ -53,8 +55,10 @@
+   `ev_74d551e1f90a19fba8909dc34f49a448888bbdbec69c4cbb5c6709e97afadcb0`, and
+   `ev_bfec36dc09be856099cac6c0f16e17b9e6ba423cd3a0271b636ab0ca61046795`.
+ - The loader sets the manager's client-asteroid cutoff from the field size and
+-  scale, and sets its dynamic-asteroid cutoff to `10000`. The stored
+-  zone-relative distance calculation and exact cutoff units remain unresolved.
++  scale, and sets its dynamic-asteroid cutoff to `10000`. Because the manager
++  compares squared boundary distance, the dynamic cutoff is a 100-unit
++  boundary depth for sphere/ellipsoid zones. The exact client-asteroid cutoff
++  relationship remains unresolved.
+ - The manager query is virtual. These static call relationships do not expose
+   all callers of `is_excluded`; in particular, they do not prove that the
+   EXE's indirect query callsites have been traced.
+@@ -66,13 +70,15 @@
+ containing that cube agree on the same frequency. Zones without a frequency
+ continue to suppress cubes. Conflicting overlaps continue to suppress cubes
+ until Retail's zone ordering is reproduced. The Client still does not check
+-`ExcludeDynamicAsteroids` or `ExcludeBillboards`, nor does it apply zonal
+-`BillboardCount`; the field-level billboard count is used without Retail's
+-normalization against per-zone counts.
++`ExcludeBillboards` or zonal `BillboardCount`. Dynamic asteroid activation now
++honors `ExcludeDynamicAsteroids` for sphere/ellipsoid zones within the Retail
++100-unit boundary cutoff. The field-level billboard count is used without
++Retail's normalization against per-zone counts.
+ 
+ ## Remaining work
+ 
+-Trace the Retail query callsites and overlapping-zone order, then compare
+-matched Retail and Client captures. Implement the remaining category rules,
+-distance cutoffs, and zonal billboard counts after their consumers are known.
+-The density override code has not had a runtime or visual-parity check.
++Trace the remaining Retail query callsites and overlapping-zone order, then
++compare matched Retail and Client captures. Implement billboard exclusion and
++zonal billboard counts after their consumers are fully understood. The cube
++density and dynamic-asteroid changes have not had a runtime or visual-parity
++check.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -603,3 +603,4 @@
+ | 2666 | Document Retail asteroid exclusion behavior and Client source gaps |
+ | 2667 | Trace Retail asteroid exclusion loader and billboard density setup |
+ | 2668 | Apply asteroid-zone empty-cube frequency to rendered and physical cubes |
++| 2669 | Respect Retail asteroid dynamic-exclusion flags and distance cutoff |
+--- a/patches/series
++++ b/patches/series
+@@ -511,3 +511,4 @@
+ client 2666-document-retail-asteroid-exclusion-behavior.patch
+ client 2667-document-retail-asteroid-exclusion-callers.patch
+ client 2668-apply-asteroid-zone-empty-frequency.patch
++client 2669-respect-asteroid-dynamic-exclusion-distance.patch
+--- a/src/LibreLancer/AsteroidFieldShared.cs
++++ b/src/LibreLancer/AsteroidFieldShared.cs
+@@ -97,6 +97,46 @@
+             return true;
+         }
+ 
++        // Retail's asteroid-field loader sets the dynamic-exclusion distance
++        // limit to 10000. The manager compares it with the squared inward
++        // distance from a sphere/ellipsoid boundary.
++        public static bool IsDynamicAsteroidExcluded(
++            Vector3 position,
++            IReadOnlyList<AsteroidExclusionZone> exclusionZones)
++        {
++            const float MaxDynamicExclusionDistanceSquared = 10000f;
++            foreach (var exclusion in exclusionZones)
++            {
++                var zone = exclusion.Zone;
++                if (!exclusion.ExcludeDynamicAsteroids || zone == null ||
++                    zone.Shape is not (ShapeKind.Sphere or ShapeKind.Ellipsoid) ||
++                    !zone.ContainsPoint(position))
++                    continue;
++
++                var centerDistance = Vector3.Distance(position, zone.Position);
++                float boundaryDistance;
++                if (zone.Shape == ShapeKind.Sphere)
++                {
++                    boundaryDistance = zone.Size.X - centerDistance;
++                }
++                else
++                {
++                    var normalizedRadius = MathF.Sqrt(zone.ScaledDistance(position));
++                    if (normalizedRadius <= float.Epsilon)
++                        continue;
++                    var radialBoundary = centerDistance / normalizedRadius;
++                    boundaryDistance = radialBoundary - centerDistance;
++                }
++
++                if (boundaryDistance < 0)
++                    boundaryDistance = 0;
++                if (boundaryDistance * boundaryDistance <= MaxDynamicExclusionDistanceSquared)
++                    return true;
++            }
++
++            return false;
++        }
++
+         public static unsafe float PositionHash(Vector3 cubePos)
+         {
+             var u = (uint*)&cubePos;
+--- a/src/LibreLancer/World/Components/AsteroidFieldComponent.cs
++++ b/src/LibreLancer/World/Components/AsteroidFieldComponent.cs
+@@ -55,11 +55,6 @@
+ 
+         private readonly float activateDist;
+ 
+-        private AsteroidExclusionZone? GetExclusionZone(Vector3 pt)
+-        {
+-            return Field.ExclusionZones.FirstOrDefault(f => f.Zone?.ContainsPoint(pt) ?? false);
+-        }
+-
+         private PhysicsWorld? phys;
+ 
+         public override void Register(GameWorld world)
+@@ -235,7 +230,7 @@
+                     go.TryGetComponent<SPlayerComponent>(out _))
+                 {
+                     if (Field.Zone.ContainsPoint(pos) &&
+-                        GetExclusionZone(pos) == null)
++                        !AsteroidFieldShared.IsDynamicAsteroidExcluded(pos, Field.ExclusionZones))
+                     {
+                         players.Add(go);
+                     }

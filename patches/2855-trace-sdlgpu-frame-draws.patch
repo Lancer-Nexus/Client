@@ -1,0 +1,296 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/IShader.cs b/src/LibreLancer.Base/Graphics/Backends/IShader.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/IShader.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/IShader.cs
+@@ -5,6 +5,7 @@
+ 
+ internal interface IShader : IDisposable
+ {
++    void SetDebugName(string name) { }
+     void SetUniformBlock<T>(int index, ref T data, bool forceUpdate = false, int forceSize = -1) where T : unmanaged;
+     bool HasUniformBlock(int index);
+     ref ulong UniformBlockTag(int index);
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+@@ -19,6 +19,7 @@
+     private readonly bool defaultHasStencil;
+     private GraphicsState state;
+     private bool hasState;
++    private string? lastTraceShader;
+ 
+     /// <summary>Supplies reflected texture and storage bindings for the selected shader.</summary>
+     public Action<SDL3GpuShader, SDL3GpuRenderPass>? BindResources { get; set; }
+@@ -26,6 +27,15 @@
+     public GraphicsState CurrentState => hasState
+         ? state
+         : throw new InvalidOperationException("SDL_GPU draw state has not been applied yet.");
++
++    public void RecordDraw(uint vertices)
++    {
++        if (!SDL3GpuFrame.TraceDrawsEnabled)
++            return;
++        if (state.Shader is SDL3GpuShader shader)
++            frame.RecordDraw(target == null ? "screen" : $"offscreen:{target.Width}x{target.Height}",
++                shader.DebugName, shader.VertexHandle, shader.FragmentHandle, vertices);
++    }
+ 
+     public SDL3GpuDrawState(SDL3GpuRenderPass pass, SDL3GpuFrame frame,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3.SDL_GPUTextureFormat colorFormat,
+@@ -56,6 +66,15 @@
+             throw new NotSupportedException("SDL_GPU draw state does not match the requested render target.");
+         state = requested;
+         hasState = true;
++        if (SDL3GpuFrame.TraceDrawsEnabled)
++        {
++            var debugShader = state.Shader is SDL3GpuShader gpuShader ? gpuShader.DebugName : "<none>";
++            if (!String.Equals(lastTraceShader, debugShader, StringComparison.Ordinal))
++            {
++                frame.RecordShaderSelection(target == null ? "screen" : $"offscreen:{target.Width}x{target.Height}", debugShader);
++                lastTraceShader = debugShader;
++            }
++        }
+         pass.ApplyDynamicState(in state);
+     }
+ 
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrame.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrame.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrame.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrame.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.Collections.Generic;
++using System.Linq;
+ using LibreLancer.Platforms;
+ 
+ namespace LibreLancer.Graphics.Backends.SDL3Gpu;
+@@ -11,6 +12,21 @@
+     private readonly IntPtr device;
+     private readonly SDL3GpuWorkQueue? workQueue;
+     private readonly List<Action> retireAfterSubmit = new();
++    private Dictionary<(string Target, string Pass, string Shader, IntPtr Vertex, IntPtr Fragment), (int Draws, long Vertices)>? drawCounts;
++    private Dictionary<(string Target, string Pass, string Shader), int>? shaderSelections;
++    private string? traceMarker;
++    private static readonly bool traceDraws = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_TRACE_DRAWS") == "1";
++    private static readonly object traceLock = new();
++    private static long nextTraceAt;
++    private static int traceCount;
++    internal static bool TraceDrawsEnabled => traceDraws;
++    internal string? TraceMarker => traceMarker;
++
++    internal void SetTraceMarker(string? marker)
++    {
++        if (traceDraws)
++            traceMarker = marker;
++    }
+ 
+     public IntPtr Device => commandBuffer != null
+         ? device
+@@ -89,6 +105,55 @@
+     private void EnsureActive()
+     {
+         ObjectDisposedException.ThrowIf(commandBuffer == null, this);
++    }
++
++    internal void RecordDraw(string target, string shader, IntPtr vertexShader, IntPtr fragmentShader, uint vertices)
++    {
++        if (!traceDraws)
++            return;
++        var key = (target, traceMarker ?? "<unmarked>", shader, vertexShader, fragmentShader);
++        drawCounts ??= new();
++        drawCounts.TryGetValue(key, out var count);
++        drawCounts[key] = (count.Draws + 1, count.Vertices + vertices);
++    }
++
++    internal void RecordShaderSelection(string target, string shader)
++    {
++        if (!traceDraws)
++            return;
++        shaderSelections ??= new();
++        var key = (target, traceMarker ?? "<unmarked>", shader);
++        shaderSelections.TryGetValue(key, out var count);
++        shaderSelections[key] = count + 1;
++    }
++
++    internal void LogDrawTrace()
++    {
++        if (!traceDraws || (drawCounts == null && shaderSelections == null))
++            return;
++        lock (traceLock)
++        {
++            var now = Environment.TickCount64;
++            if (traceCount >= 30 || now < nextTraceAt)
++                return;
++            traceCount++;
++            nextTraceAt = now + 1000;
++        }
++        var summary = drawCounts?.OrderByDescending(x => x.Value.Draws).Take(16)
++            .Select(x => $"{x.Key.Target} {x.Key.Pass} {x.Key.Shader} vs=0x{(nuint)x.Key.Vertex:X}/fs=0x{(nuint)x.Key.Fragment:X}:draws={x.Value.Draws},vertices={x.Value.Vertices}");
++        var selections = shaderSelections?.OrderByDescending(x => x.Value).Take(16)
++            .Select(x => $"{x.Key.Target} {x.Key.Pass} {x.Key.Shader}:{x.Value}");
++        var draws = 0;
++        long vertices = 0;
++        if (drawCounts != null)
++        {
++            foreach (var item in drawCounts.Values)
++            {
++                draws += item.Draws;
++                vertices += item.Vertices;
++            }
++        }
++        FLLog.Info("Graphics", $"SDL_GPU frame draw trace {width}x{height}: calls={draws}, vertices={vertices}, shader-pairs={drawCounts?.Count ?? 0}; selected=[{string.Join("; ", selections ?? Array.Empty<string>())}]; draws=[{string.Join("; ", summary ?? Array.Empty<string>())}]");
+     }
+ 
+     public IntPtr SubmitAndAcquireFence()
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -398,6 +398,7 @@
+             throw new InvalidOperationException("End the active SDL_GPU offscreen pass before submitting its frame.");
+         ClosePass();
+         buffers.SubmitUploads();
++        activeFrame.LogDrawTrace();
+         if (presentationTarget != null)
+         {
+             SDL3.SDL_BlitGPUTexture(activeFrame.CommandBuffer, new SDL3.SDL_GPUBlitInfo
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+@@ -45,8 +45,9 @@
+         pass.BindVertexBuffers(0, vertex);
+         pass.BindIndexBuffer(new SDL3.SDL_GPUBufferBinding { buffer = elements.Buffer.Handle, offset = 0 },
+             SDL3.SDL_GPUIndexElementSize.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+-        pass.DrawIndexed(checked((uint)GetArrayLength(primitiveType, primitiveCount)), 1,
+-            checked((uint)startIndex), baseVertex);
++        var vertices = checked((uint)GetArrayLength(primitiveType, primitiveCount));
++        pass.DrawIndexed(vertices, 1, checked((uint)startIndex), baseVertex);
++        DrawState?.RecordDraw(vertices);
+     }
+ 
+     private void DrawVertices(SDL3GpuVertexBuffer vertexBuffer, PrimitiveTypes primitiveType,
+@@ -57,8 +58,9 @@
+         Span<SDL3.SDL_GPUBufferBinding> vertex = stackalloc SDL3.SDL_GPUBufferBinding[1];
+         vertex[0] = new SDL3.SDL_GPUBufferBinding { buffer = vertexBuffer.Buffer.Handle, offset = 0 };
+         pass.BindVertexBuffers(0, vertex);
+-        pass.Draw(checked((uint)GetArrayLength(primitiveType, primitiveCount)), 1,
+-            checked((uint)startVertex));
++        var vertices = checked((uint)GetArrayLength(primitiveType, primitiveCount));
++        pass.Draw(vertices, 1, checked((uint)startVertex));
++        DrawState?.RecordDraw(vertices);
+     }
+ 
+     private void DrawImmediate(SDL3GpuVertexBuffer vertexBuffer, PrimitiveTypes primitiveType,
+@@ -75,6 +77,7 @@
+         pass.BindIndexBuffer(new SDL3.SDL_GPUBufferBinding { buffer = indexBuffer, offset = 0 },
+             SDL3.SDL_GPUIndexElementSize.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+         pass.DrawIndexed(checked((uint)indices.Length), 1, 0, baseVertex);
++        DrawState?.RecordDraw(checked((uint)indices.Length));
+     }
+ 
+     public void DrawNoVertexBuffer(PrimitiveTypes primitiveType, int primitiveCount)
+@@ -82,7 +85,9 @@
+         ObjectDisposedException.ThrowIf(disposed, this);
+         (DrawState ?? throw new InvalidOperationException("SDL_GPU draw pass has no active renderer state."))
+             .PrepareDrawNoVertexBuffer(primitiveType);
+-        pass.Draw(checked((uint)GetArrayLength(primitiveType, primitiveCount)), 1, 0);
++        var vertices = checked((uint)GetArrayLength(primitiveType, primitiveCount));
++        pass.Draw(vertices, 1, 0);
++        DrawState.RecordDraw(vertices);
+     }
+ 
+     private void ValidateVertex(SDL3GpuVertexBuffer vertexBuffer)
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+@@ -33,6 +33,7 @@
+     private readonly SDL3GpuClearPass clearPass;
+     private SDL3GpuWindowBinding? windowBinding;
+     private SDL3GpuFrameSession? frame;
++    private readonly Stack<string> traceMarkers = new();
+     private IntPtr window;
+     private GraphicsState state;
+     private CameraMatrices camera;
+@@ -372,8 +373,21 @@
+     public void DrawNoVertexBuffer(PrimitiveTypes type, int primitiveCount) =>
+         EnsureFrame()?.DrawNoVertexBuffer(type, primitiveCount);
+ 
+-    public void PushRenderDocMaterialMarker(string label) { }
+-    public void PopRenderDocMaterialMarker() { }
++    public void PushRenderDocMaterialMarker(string label)
++    {
++        if (!SDL3GpuFrame.TraceDrawsEnabled)
++            return;
++        traceMarkers.Push(label);
++        frame?.Frame.SetTraceMarker(label);
++    }
++
++    public void PopRenderDocMaterialMarker()
++    {
++        if (!SDL3GpuFrame.TraceDrawsEnabled || traceMarkers.Count == 0)
++            return;
++        traceMarkers.Pop();
++        frame?.Frame.SetTraceMarker(traceMarkers.Count == 0 ? null : traceMarkers.Peek());
++    }
+ 
+     public void Dispose()
+     {
+@@ -412,6 +426,8 @@
+                 b = state.ClearColor.B,
+                 a = state.ClearColor.A
+             }, pipelines, textureSlots, depthCache, clearPass, presentationTargets);
++        if (frame != null && traceMarkers.Count > 0)
++            frame.Frame.SetTraceMarker(traceMarkers.Peek());
+         return frame;
+     }
+ 
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+@@ -18,6 +18,7 @@
+     private SDL3GpuOwnedResource? vertexShader;
+     private SDL3GpuOwnedResource? fragmentShader;
+     private bool disposed;
++    private string debugName = "unnamed";
+ 
+     public SDL3GpuCompiledStage VertexStage { get; }
+     public SDL3GpuCompiledStage FragmentStage { get; }
+@@ -28,6 +29,9 @@
+     public uint VertexUniformSlotCount => vertexUniformBindings.SlotCount;
+     public uint FragmentUniformSlotCount => fragmentUniformBindings.SlotCount;
+     public int FragmentSamplerCount => checked((int)FragmentStage.Samplers);
++
++    public void SetDebugName(string name) => debugName = name;
++    public string DebugName => debugName;
+ 
+     public bool HasFragmentSamplerBinding(uint originalBinding) =>
+         FragmentStage.BindingRemaps.Any(x => x.DescriptorSet == 2 && IsSamplerKind(x.Kind) &&
+diff --git a/src/LibreLancer.Base/Graphics/ShaderBundle.cs b/src/LibreLancer.Base/Graphics/ShaderBundle.cs
+--- a/src/LibreLancer.Base/Graphics/ShaderBundle.cs
++++ b/src/LibreLancer.Base/Graphics/ShaderBundle.cs
+@@ -32,7 +32,7 @@
+         disposed = true;
+     }
+ 
+-    private ShaderBundle(RenderContext context, BytecodesBundle bundle)
++    private ShaderBundle(RenderContext context, BytecodesBundle bundle, string? bundleName)
+     {
+         shaders = new Shader[bundle.FeatureMask == 0 ? 1 : (bundle.FeatureMask + 1)];
+         FeatureMask = bundle.FeatureMask;
+@@ -42,6 +42,7 @@
+                 if (index < 0 || index >= shaders.Length || shaders[index] != null)
+                     throw new InvalidDataException("Invalid or duplicate shader features");
+                 var shader = new Shader(context, bundle.GetShader(i));
++                shader.Backing.SetDebugName($"{bundleName ?? "stream"}[{index}]");
+                 owned.Add(shader);
+                 shaders[index] = shader;
+             }
+@@ -54,9 +55,9 @@
+     public static ShaderBundle FromResource<T>(RenderContext context, string resourceName)
+     {
+         using var stream = typeof(T).Assembly.GetManifestResourceStream(resourceName) ?? throw new FileNotFoundException(resourceName);
+-        return FromStream(context, stream);
++        return new ShaderBundle(context, BytecodesBundle.FromStream(stream), resourceName);
+     }
+ 
+     public static ShaderBundle FromStream(RenderContext context, Stream stream) =>
+-        new(context, BytecodesBundle.FromStream(stream));
++        new(context, BytecodesBundle.FromStream(stream), null);
+ }

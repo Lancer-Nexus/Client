@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -12,7 +12,7 @@ namespace LibreLancer.Tests;
 public sealed class ThnCharacterRootAttachmentTests
 {
     [Fact]
-    public void CharacterRootAttachmentUsesWorldTransformAfterRootMotion()
+    public void CharacterRootAttachmentUsesTransformAfterRootMotion()
     {
         var character = new GameObject
         {
@@ -21,7 +21,7 @@ public sealed class ThnCharacterRootAttachmentTests
         var rootMotionTransform = new Transform3D(
             new Vector3(-7, 2, 11),
             Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.75f));
-        character.SetLocalTransform(rootMotionTransform);
+        character.SetTransform(rootMotionTransform);
 
         var sceneObject = new ThnSceneObject
         {
@@ -44,7 +44,6 @@ public sealed class ThnCharacterRootAttachmentTests
             Translate = new Vector3(3, -2, 7),
             Rotate = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.3f)
         };
-
         Assert.True(ThnObjectParent.IsRootTarget(sceneObject, "Root"));
         var parent = new ThnObjectParent(sceneObject, null, null, characterRoot: true);
         AssertTransformClose(new Transform3D(sceneObject.Translate, sceneObject.Rotate),
@@ -52,7 +51,7 @@ public sealed class ThnCharacterRootAttachmentTests
     }
 
     [Fact]
-    public void CharacterHardpointAttachmentUsesWorldTransformAfterRootMotion()
+    public void CharacterHardpointAttachmentUsesTransformAfterRootMotion()
     {
         var character = new GameObject
         {
@@ -61,7 +60,7 @@ public sealed class ThnCharacterRootAttachmentTests
         var rootMotionTransform = new Transform3D(
             new Vector3(5, 3, -8),
             Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.4f));
-        character.SetLocalTransform(rootMotionTransform);
+        character.SetTransform(rootMotionTransform);
 
         var sceneObject = new ThnSceneObject
         {
@@ -76,7 +75,7 @@ public sealed class ThnCharacterRootAttachmentTests
     }
 
     [Fact]
-    public void CharacterBoneAttachmentUsesAnimatedBoneTransformAndWorldTransform()
+    public void CharacterBoneAttachmentUsesAnimatedBoneTransformAndTransform()
     {
         var boneTransform = new Transform3D(
             new Vector3(0.2f, 1.1f, -0.35f),
@@ -95,7 +94,7 @@ public sealed class ThnCharacterRootAttachmentTests
             new Vector3(4, 2, -6),
             Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.6f));
         var character = new GameObject { RenderComponent = characterRenderer };
-        character.SetLocalTransform(worldTransform);
+        character.SetTransform(worldTransform);
         var sceneObject = new ThnSceneObject { Object = character };
         var parent = new ThnObjectParent(sceneObject, null, null, characterBoneName: "body_head");
 

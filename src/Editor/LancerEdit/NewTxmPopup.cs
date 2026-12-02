@@ -139,7 +139,7 @@ namespace LancerEdit
                         importedMipNodes = null;
 
                         var src = TextureImport.OpenBuffer(
-                            File.ReadAllBytes(path),
+                            SDLIOStream.ReadAllBytes(path),
                             win.RenderContext);
 
                         if (src.IsError)
@@ -158,7 +158,7 @@ namespace LancerEdit
                                 new LUtfNode
                                 {
                                     Name = "MIPS",
-                                    Data = File.ReadAllBytes(path)
+                                    Data = SDLIOStream.ReadAllBytes(path)
                                 }
                             };
                             src.Data.Texture.Dispose();

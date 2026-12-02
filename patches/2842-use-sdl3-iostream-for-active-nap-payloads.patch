@@ -1,0 +1,279 @@
+--- a/src/Nexus.Assets/NapArchive.cs
++++ b/src/Nexus.Assets/NapArchive.cs
+@@ -13,6 +13,7 @@
+ {
+     private static readonly byte[] Magic = [0x4c, 0x4e, 0x41, 0x50, 0x00, 0x0d, 0x0a, 0x1a];
+     private readonly string fileName;
++    private readonly Func<string, Stream> openRead;
+     private readonly NapChunk[] chunks;
+     private readonly Dictionary<string, NapEntry> entries;
+     private readonly NapChunkCache cache;
+@@ -23,9 +24,11 @@
+     public long CachedChunkBytes => cache.Size;
+ 
+     private NapArchive(string fileName, Guid packageId, ulong contentVersion,
+-        NapChunk[] chunks, Dictionary<string, NapEntry> entries, int cacheBudget)
++        NapChunk[] chunks, Dictionary<string, NapEntry> entries, int cacheBudget,
++        Func<string, Stream> openRead)
+     {
+         this.fileName = fileName;
++        this.openRead = openRead;
+         PackageId = packageId;
+         ContentVersion = contentVersion;
+         this.chunks = chunks;
+@@ -33,15 +36,18 @@
+         cache = new NapChunkCache(cacheBudget);
+     }
+ 
+-    public static NapArchive Open(string fileName, int chunkCacheBytes = 32 * 1024 * 1024)
++    public static NapArchive Open(string fileName, int chunkCacheBytes = 32 * 1024 * 1024,
++        Func<string, Stream>? openRead = null)
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+         if (chunkCacheBytes < 0) throw new ArgumentOutOfRangeException(nameof(chunkCacheBytes));
+-        using var stream = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read);
+-        return Open(stream, fileName, chunkCacheBytes);
+-    }
+-
+-    internal static NapArchive Open(Stream stream, string fileName, int chunkCacheBytes = 32 * 1024 * 1024)
++        openRead ??= File.OpenRead;
++        using var stream = openRead(fileName);
++        return Open(stream, fileName, chunkCacheBytes, openRead);
++    }
++
++    internal static NapArchive Open(Stream stream, string fileName, int chunkCacheBytes = 32 * 1024 * 1024,
++        Func<string, Stream>? openRead = null)
+     {
+         ArgumentNullException.ThrowIfNull(stream);
+         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+@@ -109,7 +115,8 @@
+                 throw new InvalidDataException("NAP chunk payloads overlap.");
+ 
+         var entries = ParseIndex(indexBytes, chunks);
+-        return new NapArchive(Path.GetFullPath(fileName), packageId, version, chunks, entries, chunkCacheBytes);
++        return new NapArchive(Path.GetFullPath(fileName), packageId, version, chunks, entries,
++            chunkCacheBytes, openRead ?? File.OpenRead);
+     }
+ 
+     public bool TryGetEntry(string path, out NapEntry? entry) => entries.TryGetValue(NapPath.Normalize(path), out entry);
+@@ -119,7 +126,7 @@
+         var normalized = NapPath.Normalize(path);
+         if (!entries.TryGetValue(normalized, out var entry) || entry.Tombstone)
+             throw new FileNotFoundException("NAP entry does not exist.", normalized);
+-        return new NapEntryStream(fileName, entry, chunks, cache);
++        return new NapEntryStream(fileName, entry, chunks, cache, openRead);
+     }
+ 
+     public void VerifyAll()
+@@ -279,9 +286,10 @@
+         }
+     }
+ 
+-    private sealed class NapEntryStream(string fileName, NapEntry entry, NapChunk[] chunks, NapChunkCache cache) : Stream
+-    {
+-        private readonly FileStream file = new(fileName, FileMode.Open, FileAccess.Read, FileShare.Read);
++    private sealed class NapEntryStream(string fileName, NapEntry entry, NapChunk[] chunks, NapChunkCache cache,
++        Func<string, Stream> openRead) : Stream
++    {
++        private readonly Stream file = openRead(fileName);
+         private byte[]? current;
+         private int currentChunk = -1;
+         private long position;
+--- a/src/Nexus.Assets/NexusPackageFileProvider.cs
++++ b/src/Nexus.Assets/NexusPackageFileProvider.cs
+@@ -91,7 +91,8 @@
+     }
+ 
+     /// <summary>Loads a local activated snapshot from &lt;applicationDirectory&gt;/packages/active.json.</summary>
+-    public static NexusPackageFileProvider? LoadActive(string applicationDirectory)
++    public static NexusPackageFileProvider? LoadActive(string applicationDirectory,
++        Func<string, Stream>? openPackageRead = null)
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(applicationDirectory);
+         var root = Path.GetFullPath(Path.Combine(applicationDirectory, "packages"));
+@@ -137,14 +138,16 @@
+                 throw new InvalidDataException($"Active NAP package size does not match: {item.Id}");
+             if (item.Sha256 is null || item.Sha256.Length != 64 || !IsHex(item.Sha256))
+                 throw new InvalidDataException($"Active NAP package hash is invalid: {item.Id}");
+-            using var packageStream = new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read);
++            using var packageStream = openPackageRead is null
++                ? new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read)
++                : openPackageRead(packagePath);
+             byte[] actualHash = SHA256.HashData(packageStream);
+             if (!CryptographicOperations.FixedTimeEquals(actualHash, Convert.FromHexString(item.Sha256)))
+                 throw new InvalidDataException($"Active NAP package hash mismatch: {item.Id}");
+ 
+             // Parse the exact file handle whose bytes were hashed; an atomic path replacement
+             // between verification and parsing must not select a different archive.
+-            var archive = NapArchive.Open(packageStream, packagePath);
++            var archive = NapArchive.Open(packageStream, packagePath, openRead: openPackageRead);
+             if (item.Version.HasValue && item.Version.Value != archive.ContentVersion)
+                 throw new InvalidDataException(
+                     $"Active NAP package version does not match: {item.Id} " +
+--- a/src/LibreLancer/GameConfig.cs
++++ b/src/LibreLancer/GameConfig.cs
+@@ -84,7 +84,8 @@
+                     var overlayDirectory = Path.Combine(AppContext.BaseDirectory, "lib", "data");
+                     if (Directory.Exists(overlayDirectory))
+                         fs.FileProviders.Add(new Data.IO.FreelancerDataOverlayFileProvider(overlayDirectory));
+-                    var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory);
++                    var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
++                        SDLIOStream.OpenRead);
+                     if (packageProvider is not null)
+                         fs.FileProviders.Add(packageProvider);
+                     return fs;
+--- a/src/Editor/LancerEdit/GameDataContext.cs
++++ b/src/Editor/LancerEdit/GameDataContext.cs
+@@ -186,7 +186,8 @@
+         {
+             try
+             {
+-                var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory);
++                var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
++                    SDLIOStream.OpenRead);
+                 if (packageProvider is not null)
+                 {
+                     vfs.FileProviders.Add(packageProvider);
+--- a/src/Editor/LancerEdit/MainWindow.cs
++++ b/src/Editor/LancerEdit/MainWindow.cs
+@@ -551,7 +551,8 @@
+                         var fullOutput = Path.GetFullPath(outputPath);
+                         EnsureOutside(fullOutput, AppContext.BaseDirectory, "active application directory");
+                         EnsureOutside(fullOutput, workspace, "editor workspace");
+-                        var provider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory)
++                        var provider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
++                            SDLIOStream.OpenRead)
+                             ?? throw new InvalidDataException("No active NAP package snapshot was found.");
+                         var fileSystem = new LibreLancer.Data.IO.FileSystem(provider);
+                         fileSystem.FileProviders.Add(new NexusPackageWorkspaceFileProvider(workspace, provider));
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -742,7 +742,7 @@
+                     throw new ArgumentException("A material name is required after the Surface map mode.");
+                 if (surfaceMode is not ("on" or "off"))
+                     throw new ArgumentException("Surface map mode must be 'on' or 'off'.");
+-                var packageProvider = NexusPackageFileProvider.LoadActive(args[1])
++                var packageProvider = NexusPackageFileProvider.LoadActive(args[1], SDLIOStream.OpenRead)
+                     ?? throw new InvalidDataException($"No active NAP manifest was found under {args[1]}.");
+                 var packageVfs = new FileSystem(packageProvider);
+                 var materialPath = args[3] == "-" ? null : args[3];
+@@ -806,7 +806,7 @@
+             {
+                 if (args.Length == 4 && args[3] is not ("on" or "off"))
+                     throw new ArgumentException("Surface map mode must be 'on' or 'off'.");
+-                var packageProvider = NexusPackageFileProvider.LoadActive(args[1])
++                var packageProvider = NexusPackageFileProvider.LoadActive(args[1], SDLIOStream.OpenRead)
+                     ?? throw new InvalidDataException($"No active NAP manifest was found under {args[1]}.");
+                 var packageVfs = new FileSystem(packageProvider);
+                 var dfm = LoadDfmDraw(packageVfs, args[2], args.Length < 4 || args[3] == "on");
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -499,8 +499,11 @@
+ - [x] Datei-basierte SDL3-IO-Abdeckung abgeglichen: lose Verzeichnisdateien,
+   ZIP-/LRPK-Containerdateien und mehrere standalone Data-Leser öffnen über
+   `SDLIOStream`; Seek und Lebensdauer bleiben an der gemeinsamen .NET-Stream-
+-  Grenze. Der NAP-Containerleser in `Nexus.Assets` nutzt weiterhin `FileStream`
+-  und bleibt ein eigener Prüfschritt. Der Vergleich zeigt bei großen
++  Grenze. `Nexus.Assets` akzeptiert einen optionalen Stream-Provider; Client,
++  LancerEdit und NAP-Diagnosen reichen `SDLIOStream.OpenRead` bis zum
++  chunkweisen NAP-Payload-Lesen durch, während Server und Packaging-CLI ihren
++  `FileStream`-Standard behalten. Der aktive NAP-Payloadpfad wurde mit einem
++  verifizierten QA-Paket geprüft. Der synthetische Vergleich zeigt bei großen
+   sequentiellen Reads Gleichstand, bei zufälligen Reads aber Nachteile für
+   SDLIOStream; weitere Umstellungen brauchen daher einen konkreten Verbraucher.
+ - [x] SDL3-Audio-Machbarkeit für `AudioManager` untersucht: Decoder-Streaming,
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -624,9 +624,11 @@
+ SDL3 ist bereits Fenster-/Renderplattform und wird für lose Dateien des
+ Verzeichnis-VFS, die darunterliegenden ZIP-/LRPK-Dateien und mehrere
+ dateibasierte Data-Leser als `SDL_IOStream` verwendet. Die .NET-Stream-
+-Schnittstelle bleibt die gemeinsame Grenze für Decoder und Parser. Der
+-NAP-Containerleser liegt in `Nexus.Assets` und verwendet weiterhin `FileStream`;
+-eine Kopplung an SDL ist dort separat zu bewerten. Ein synthetischer
++Schnittstelle bleibt die gemeinsame Grenze für Decoder und Parser. `Nexus.Assets`
++bleibt SDL-unabhängig und nimmt optional einen Stream-Provider entgegen; Client,
++LancerEdit und NAP-Diagnosen geben dort `SDLIOStream.OpenRead` an, während
++Server und Packaging-CLI den `FileStream`-Standard verwenden. Ein verifizierter
++QA-Paketlauf bestätigte den SDLIOStream bis zum NAP-Payload. Ein synthetischer
+ Warm-Cache-Vergleich zeigt nahezu gleiche sequentielle Durchsatzwerte, aber
+ langsamere zufällige Reads mit SDLIOStream; die Zahlen belegen keine allgemeine
+ Leistungssteigerung. Siehe [SDL3 Daten-/Audio-Machbarkeit](evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -110,10 +110,11 @@
+ [`SDL_SetAudioPostmixCallback`](https://wiki.libsdl.org/SDL3/SDL_SetAudioPostmixCallback).
+ 
+ The bindings are declared in focused files instead of enabling the generated
+-`SDL3_FULL` audio header block, which also exposes unrelated APIs. Patch 2829
+-adds SDL3 IOStream access for loose-directory VFS files, including the DATA
+-overlay provider; ZIP/LRPK/NAP providers retain their existing archive streams
+-and overlay semantics.
++`SDL3_FULL` audio header block, which also exposes unrelated APIs. SDL3 IOStream
++access covers loose-directory VFS files, the DATA overlay provider, ZIP/LRPK
++backing files and standalone path readers. VFS consumers still receive normal
++.NET streams. `Nexus.Assets` also keeps its SDL-independent interface and now
++accepts an optional package-file stream provider for Client-side NAP reads.
+ 
+ ## SDL3 IOStream versus FileStream
+ 
+@@ -139,6 +140,25 @@
+-without workload-specific measurements. NAP package access remains in
+-`Nexus.Assets` and was not included.
++without workload-specific measurements. The NAP package workload was not
++included.
+ 
++## Active NAP package through SDLIOStream
++
++`Nexus.Assets` now accepts an optional `Func<string, Stream>` for package-file
++reads without depending on SDL. Client startup, LancerEdit and the NAP renderer
++diagnostics supply `SDLIOStream.OpenRead`; server and packaging-CLI callers
++retain the default `FileStream`. The selected provider is used to hash and parse
++the active NAP package from the same stream, then again for each seekable
++chunk-backed entry stream.
++
++A QA archive was built from the generated fixture under
++`Data/NAP/QA/sdl3-nap-io-smoke/source/` into
++`Data/NAP/QA/sdl3-nap-io-smoke/app/packages/`. `nexus-pack verify-active`
++confirmed its archive hash and manifest before the runtime probe. The probe
++loaded the active package with `SDLIOStream.OpenRead`, read all 600,000 payload
++bytes through the NAP entry stream and matched the source SHA-256. The stream
++factory reported two `SDLIOStream` instances: one for package hashing/parsing
++and one for chunk payload reads. This confirms the Client NAP path, not physical
++audio output or cold-storage performance.
++
+ ## OpenAL reference-path correction
+ 
+ A source audit found two property-routing mistakes in `AudioManager`: listener
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -759,1 +759,21 @@
+ | 2822 | Feed decoded Freelancer PCM through chunked SDL3 audio streams |
++| 2823 | Fix legacy spotlight facing |
++| 2824 | Verify legacy spotlight output with production readback |
++| 2825 | Run the live SDL_GPU context smoke offscreen |
++| 2826 | Stream decoder output incrementally into SDL3 audio |
++| 2827 | Verify SDL3 audio decoder looping |
++| 2828 | Verify SDL3 multistream audio mixing |
++| 2829 | Use SDL3 IOStream for filesystem reads |
++| 2830 | Verify SDL3 audio stream gain and mute |
++| 2831 | Report SDL_GPU BC texture capabilities |
++| 2832 | Preserve SDL_GPU window state when claiming the window fails |
++| 2833 | Document SDL3 data and audio migration TODOs |
++| 2834 | Enable SDL_GPU anisotropic samplers |
++| 2835 | Correct OpenAL listener and source vectors |
++| 2836 | Deduplicate SDL_GPU sampler cache entries |
++| 2837 | Refresh SDL3 migration and renderer status |
++| 2838 | Use SDL3 streams for archive and audio files |
++| 2839 | Use SDL3 IO for Data file readers |
++| 2840 | Record SDL3 OpenGL context probe comparison |
++| 2841 | Record SDL3 data IO benchmark and audio status |
++| 2842 | Use SDL3 IOStream for active NAP payloads |
+
+--- a/patches/series
++++ b/patches/series
+@@ -684,3 +684,4 @@
+ client 2839-sdl3-io-for-data-file-readers.patch
+ client 2840-record-sdl3-opengl-context-probe-comparison.patch
+ client 2841-record-sdl3-data-io-benchmark-and-audio-status.patch
++client 2842-use-sdl3-iostream-for-active-nap-payloads.patch

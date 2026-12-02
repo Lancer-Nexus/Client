@@ -1,0 +1,106 @@
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+index e607f43..2d2e804 100644
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -748,6 +748,13 @@ Freelancer-Funktion.
+    built temporarily under `/tmp`, so packaged SDL3 deployment and live
+    `IRenderContext` integration remain open. Runtime evidence is in
+    [the MSAA smoke report](evidence/renderer/sdl-gpu-msaa-smoke-20261101.md).
++   Patch 2792 resolves reflected separate `tN`/`sN` resources in the SDL_GPU
++   texture-slot bridge when the source register indices match. It resolves the
++   texture from the image slot and sampler state from the sampler slot, and
++   rejects missing or ambiguous pairs. Pairing separate image and sampler
++   registers with different indices still needs explicit compiler metadata.
++   This path compiles but has not yet been exercised by an SDL_GPU draw; the
++   live `IRenderContext` integration remains the next larger renderer step.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+index 5ca2aeb..f08a6ec 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -726,3 +726,4 @@ jump-gate route.
+ | 2789 | Add SDL_GPU multisample targets and resolve textures |
+ | 2790 | Smoke SDL_GPU multisample resolve readback and swapchain blit |
+ | 2791 | Fix sampler-slot metadata for GL-less combined-image bundles |
++| 2792 | Bind SDL_GPU separate image/sampler pairs from engine slots |
+diff --git a/patches/series b/patches/series
+index b33df5c..46d2a25 100644
+--- a/patches/series
++++ b/patches/series
+@@ -634,3 +634,4 @@ client 2788-blit-sdl-gpu-targets-to-swapchain-frame.patch
+ client 2789-add-sdl-gpu-multisample-targets.patch
+ client 2790-smoke-sdl-gpu-multisample-resolve.patch
+ client 2791-fix-sampler-slot-for-gl-less-bundles.patch
++client 2792-bind-sdl-gpu-separate-image-sampler-pairs.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+index 3c7fe40..9dd607c 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+@@ -53,30 +53,50 @@ internal sealed class SDL3GpuTextureSlots
+             return;
+         if (remaps.Length == 0)
+             throw new NotSupportedException("SDL_GPU shader samplers have no reflected binding map and cannot be resolved to engine texture slots.");
+-        if (remaps.Any(x => x.Kind != SDL3GpuResourceKind.SampledImage) ||
+-            (uint)remaps.Length != stage.Samplers)
+-            throw new NotSupportedException("Engine texture slots currently require one reflected sampled-image binding per SDL_GPU sampler; separate image/sampler pairing is not available in the slot resolver.");
++        if ((uint)remaps.Length != stage.Samplers)
++            throw new NotSupportedException("SDL_GPU sampler count does not match the reflected sampled-image and separate-sampler bindings.");
+ 
+         var resources = new SDL3GpuSamplerResource[remaps.Length];
+         for (var i = 0; i < remaps.Length; i++)
+         {
+-            var binding = remaps[i].OriginalBinding;
+-            if (binding >= textures.Length)
+-                throw new NotSupportedException($"Shader sampler binding {binding} exceeds the engine texture-slot capacity of {textures.Length}.");
+-            var texture = textures[binding]
+-                          ?? throw new InvalidOperationException($"No engine texture is assigned to sampler slot {binding}.");
+-            if (texture.IsDisposed)
+-                throw new ObjectDisposedException($"Texture slot {binding}");
+-            var samplerSlot = remaps[i].SamplerSlot;
++            var remap = remaps[i];
++            uint textureSlot;
++            uint samplerSlot;
++            if (remap.Kind == SDL3GpuResourceKind.SampledImage)
++            {
++                textureSlot = remap.OriginalBinding;
++                samplerSlot = remap.SamplerSlot;
++            }
++            else
++            {
++                // Current engine shaders use matching tN/sN indices. SDL_GPU
++                // consumes these as one texture/sampler binding, so pair by
++                // source register and reject ambiguous or unpaired resources.
++                var pairedImages = stage.BindingRemaps.Where(x =>
++                    x.DescriptorSet == descriptorSet &&
++                    x.Kind == SDL3GpuResourceKind.SeparateImage &&
++                    x.OriginalBinding == remap.OriginalBinding).ToArray();
++                if (pairedImages.Length != 1)
++                    throw new NotSupportedException($"Separate sampler binding {remap.OriginalBinding} must have exactly one separate image at the matching engine texture slot.");
++                textureSlot = pairedImages[0].OriginalBinding;
++                samplerSlot = remap.OriginalBinding;
++            }
++
++            if (textureSlot >= textures.Length)
++                throw new NotSupportedException($"Shader texture binding {textureSlot} exceeds the engine texture-slot capacity of {textures.Length}.");
+             if (samplerSlot >= samplers.Length)
+-                throw new NotSupportedException($"Shader texture slot {binding} has no unique reflected sampler-slot mapping.");
++                throw new NotSupportedException($"Shader sampler binding {samplerSlot} exceeds the engine sampler-slot capacity of {samplers.Length}.");
++            var texture = textures[textureSlot]
++                          ?? throw new InvalidOperationException($"No engine texture is assigned to texture slot {textureSlot}.");
++            if (texture.IsDisposed)
++                throw new ObjectDisposedException($"Texture slot {textureSlot}");
+             resources[i] = texture.Backing switch
+             {
+-                SDL3GpuTexture2D texture2D => texture2D.GetSamplerResource(binding,
++                SDL3GpuTexture2D texture2D => texture2D.GetSamplerResource(remap.OriginalBinding,
+                     samplers[samplerSlot], samplerCache),
+-                SDL3GpuTextureCube textureCube => textureCube.GetSamplerResource(binding,
++                SDL3GpuTextureCube textureCube => textureCube.GetSamplerResource(remap.OriginalBinding,
+                     samplers[samplerSlot], samplerCache),
+-                _ => throw new ArgumentException($"Texture slot {binding} is not backed by an SDL_GPU texture.")
++                _ => throw new ArgumentException($"Texture slot {textureSlot} is not backed by an SDL_GPU texture.")
+             };
+         }
+ 

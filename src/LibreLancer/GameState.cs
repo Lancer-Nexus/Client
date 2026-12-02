@@ -101,6 +101,21 @@ namespace LibreLancer
             fadeDone = toDo;
         }
 
+        internal bool CaptureFadeActive => fading;
+
+        protected string CaptureFadeSummary()
+        {
+            var overlayAlpha = 0.0;
+            if (fading && fadeDuration > 0)
+            {
+                overlayAlpha = Math.Clamp(fadeTime / fadeDuration, 0.0, 1.0);
+                if (!fadeIn) overlayAlpha = 1.0 - overlayAlpha;
+            }
+            return $"active={fading}; fadeIn={fadeIn}; overlayAlpha={overlayAlpha:F6}; " +
+                   $"time={totalTime:F6}; delay={fadeDelay:F6}; remaining={fadeTime:F6}; " +
+                   $"duration={fadeDuration:F6}; hitchCount={hitchCount}";
+        }
+
         protected void DoFade(double delta)
         {
             if (fading)

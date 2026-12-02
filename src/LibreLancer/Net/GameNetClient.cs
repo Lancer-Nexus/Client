@@ -35,6 +35,12 @@ namespace LibreLancer.Net
         public string ClusterAccessToken { get; set; } = "";
         public string ClusterRefreshToken { get; set; } = "";
         public Guid ClusterSessionId { get; set; }
+        public Guid ClusterAccountId { get; set; }
+        public long ClusterCharacterId { get; set; }
+        public string ClusterCharacterName { get; set; } = "";
+        public bool ClusterGuildAllianceManagementEnabled { get; set; }
+        public bool ClusterMmorpgChatEnabled { get; set; }
+        public bool ClusterPartyManagementEnabled { get; set; }
         private (IPEndPoint Endpoint, string Ticket)? pendingTransferReconnect;
         private volatile bool transferReconnecting;
         public bool IsTransferReconnecting => transferReconnecting;
@@ -157,6 +163,8 @@ namespace LibreLancer.Net
 
         public bool Connected =>
             (client?.FirstPeer != null && client.FirstPeer.ConnectionState == ConnectionState.Connected);
+
+        public bool IsRunning => running;
 
         private long localPeerRequests;
 
@@ -606,7 +614,7 @@ namespace LibreLancer.Net
             }
         }
 
-        private void StartClusterSessionHeartbeat()
+        public void StartClusterSessionHeartbeat()
         {
             if (clusterHeartbeatTask != null || ClusterSessionId == Guid.Empty ||
                 string.IsNullOrWhiteSpace(ClusterRefreshToken) || string.IsNullOrWhiteSpace(ClusterGatewayUrl))
@@ -622,8 +630,7 @@ namespace LibreLancer.Net
                         await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken).ConfigureAwait(false);
                         if (!running)
                             return;
-                        if (Connected)
-                            await RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false);
+                        await RefreshClusterSessionAsync(cancellationToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -632,6 +639,7 @@ namespace LibreLancer.Net
                     catch (UnauthorizedAccessException error)
                     {
                         FLLog.Warning("Net", $"Gateway session refresh rejected: {error.Message}");
+                        mainThread.QueueUIThread(() => Disconnected?.Invoke(DisconnectReason.GatewaySessionExpired));
                         return;
                     }
                     catch (Exception error)

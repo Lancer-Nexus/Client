@@ -1,0 +1,97 @@
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -496,14 +496,20 @@
+   verfügbar ist; Werkzeuge und Umgebungen ohne SDL3 behalten den normalen
+   `FileStream`-Fallback. NAP-/ZIP-/LRPK-Anbieter liefern weiterhin normale
+   seekbare .NET-Streams und funktionieren unabhängig vom SDL-Fensterbackend.
+-- [ ] Prüfen, ob sich SDL3-IOStreams für alle VFS-Anbieter sinnvoll kapseln
+-  lassen. Nur umstellen, wenn Seek-, Lebensdauer-, Fehler- und Thread-Verhalten
+-  der bestehenden Provider erhalten bleiben und dadurch kein unnötiges
+-  Kopieren entsteht.
+-- [ ] SDL3-Audio als produktives Backend für `AudioManager` untersuchen und
+-  schrittweise integrieren, sofern die SDL3-Streams die benötigten Funktionen
+-  abdecken. Die vorhandene OpenAL-Ausgabe bleibt bis zur nachgewiesenen Parität
+-  als Fallback verfügbar.
++- [x] Datei-basierte SDL3-IO-Abdeckung abgeglichen: lose Verzeichnisdateien,
++  ZIP-/LRPK-Containerdateien und mehrere standalone Data-Leser öffnen über
++  `SDLIOStream`; Seek und Lebensdauer bleiben an der gemeinsamen .NET-Stream-
++  Grenze. Der NAP-Containerleser in `Nexus.Assets` nutzt weiterhin `FileStream`
++  und bleibt ein eigener Prüfschritt. Der Vergleich zeigt bei großen
++  sequentiellen Reads Gleichstand, bei zufälligen Reads aber Nachteile für
++  SDLIOStream; weitere Umstellungen brauchen daher einen konkreten Verbraucher.
++- [x] SDL3-Audio-Machbarkeit für `AudioManager` untersucht: Decoder-Streaming,
++  Loop-Replay, Mehrquellenmix sowie Stream-Gain/Mute sind als SDL3-Proben
++  bestätigt. Das belegt noch keine Integration der Quellenverwaltung oder
++  Räumlichkeit des produktiven Audiopfads.
++- [ ] SDL3 schrittweise als produktives Backend für `AudioManager` integrieren,
++  sofern die fehlenden Funktionen und Laufzeitvergleiche abgenommen sind. Die
++  vorhandene OpenAL-Ausgabe bleibt bis zur nachgewiesenen Parität verfügbar.
+ - [ ] Vor einer Ablösung mindestens 3D-Positionierung/Attenuation, Listener,
+   Pitch, Kategorien und Lautstärke, begrenzte Quellen samt Priorisierung,
+   One-Shot- und Loop-SFX, gestreamte Musik mit Playlistwechsel, Stop/Dispose
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -622,11 +622,14 @@
+ ### SDL3-Plattformdienste: Datenzugriff und Audio
+ 
+ SDL3 ist bereits Fenster-/Renderplattform und wird für lose Dateien des
+-Verzeichnis-VFS als `SDL_IOStream` verwendet. Die .NET-Stream-Schnittstelle
+-bleibt dabei die gemeinsame Grenze für Decoder und Parser; Archivprovider
+-(NAP, ZIP, LRPK) müssen nicht an SDL gekoppelt werden. Eine Anpassung der
+-Archivprovider ist nur sinnvoll, falls sie ohne zusätzliche Kopien und ohne
+-Änderung ihrer Seek-/Lebensdauersemantik möglich ist.
++Verzeichnis-VFS, die darunterliegenden ZIP-/LRPK-Dateien und mehrere
++dateibasierte Data-Leser als `SDL_IOStream` verwendet. Die .NET-Stream-
++Schnittstelle bleibt die gemeinsame Grenze für Decoder und Parser. Der
++NAP-Containerleser liegt in `Nexus.Assets` und verwendet weiterhin `FileStream`;
++eine Kopplung an SDL ist dort separat zu bewerten. Ein synthetischer
++Warm-Cache-Vergleich zeigt nahezu gleiche sequentielle Durchsatzwerte, aber
++langsamere zufällige Reads mit SDLIOStream; die Zahlen belegen keine allgemeine
++Leistungssteigerung. Siehe [SDL3 Daten-/Audio-Machbarkeit](evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+ 
+ Der produktive Audiopfad läuft weiterhin über OpenAL. SDL3-Audio-Stream- und
+ Mixerproben belegen grundlegende PCM-Ausgabe, Gain/Mute und Mehrquellenmischung,
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -115,6 +115,30 @@
+ overlay provider; ZIP/LRPK/NAP providers retain their existing archive streams
+ and overlay semantics.
+ 
++## SDL3 IOStream versus FileStream
++
++A warm-cache microbenchmark compared a 32 MiB synthetic file through the
++bundled SDL3 runtime and .NET 10.0.114 on Linux x64 / Intel Core i9-13900H.
++The harness confirmed `SDLIOStream` as the active stream type and used the
++same precomputed random offsets for both implementations. Seven sequential
++passes and five random-access passes were timed in randomized order; each
++random sample performed 100,000 seek/read operations. Median elapsed times:
++
++| Access pattern | FileStream | SDLIOStream | Buffered SDLIOStream |
++| --- | ---: | ---: | ---: |
++| Sequential, 16 KiB reads (40 × 32 MiB) | 92.9 ms | 93.9 ms | 94.5 ms |
++| Random, 512-byte reads (100,000 ops) | 58.8 ms | 72.9 ms | 113.6 ms |
++| Random, 4 KiB reads (100,000 ops) | 56.1 ms | 104.0 ms | 108.7 ms |
++| Random, 16 KiB reads (100,000 ops) | 112.3 ms | 162.7 ms | 167.0 ms |
++
++This synthetic warm-cache run suggests parity for large sequential access and
++a measurable SDL overhead for random seeks; `BufferedStream` did not remove
++that overhead. It is not a cold-storage, retail-asset, archive-parser, or
++end-to-end startup benchmark. Keep the existing SDL path where it provides a
++platform integration benefit, but do not expand it for performance reasons
++without workload-specific measurements. NAP package access remains in
++`Nexus.Assets` and was not included.
++
+ ## OpenAL reference-path correction
+ 
+ A source audit found two property-routing mistakes in `AudioManager`: listener
+--- a/patches/series
++++ b/patches/series
+@@ -679,3 +679,8 @@
+ client 2834-enable-sdlgpu-anisotropic-samplers.patch
+ client 2835-correct-openal-listener-and-source-vectors.patch
+ client 2836-deduplicate-sdlgpu-sampler-cache-entries.patch
++client 2837-refresh-sdl3-migration-and-renderer-status.patch
++client 2838-use-sdl3-streams-for-archive-and-audio-files.patch
++client 2839-sdl3-io-for-data-file-readers.patch
++client 2840-record-sdl3-opengl-context-probe-comparison.patch
++client 2841-record-sdl3-data-io-benchmark-and-audio-status.patch

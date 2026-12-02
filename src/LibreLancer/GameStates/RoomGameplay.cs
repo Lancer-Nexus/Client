@@ -52,6 +52,7 @@ namespace LibreLancer
         private Base currentBase;
         private StarSystem starSystem;
         private BaseRoom currentRoom;
+        private RoomMusicPlaylist? roomMusicPlaylist;
         private Cutscene? scene;
         private UiContext ui;
         private Action<NetBaseNpcDialog>? baseNpcDialogHandler;
@@ -393,7 +394,18 @@ namespace LibreLancer
 
             public void ApplySettings(GameSettings settings)
             {
+                var disableSurfaceNormalMaps = g.Game.Config.Settings.SurfaceNormalMapsEnabled && !settings.SurfaceNormalMapsEnabled;
+                var disableSurfacePbrMaps = g.Game.Config.Settings.SurfacePbrMapsEnabled && !settings.SurfacePbrMapsEnabled;
+                var disableGeneratedTangents = g.Game.Config.Settings.SurfaceGeneratedTangentsEnabled && !settings.SurfaceGeneratedTangentsEnabled;
                 g.Game.Config.Settings.Apply(settings);
+                g.Game.ResourceManager.SurfaceNormalMapsEnabled = settings.SurfaceNormalMapsEnabled;
+                g.Game.ResourceManager.SurfacePbrMapsEnabled = settings.SurfacePbrMapsEnabled;
+                g.Game.ResourceManager.PbrEnvironmentMapsEnabled = settings.PbrEnvironmentMapsEnabled;
+                g.Game.ResourceManager.LegacyEnvironmentMapsEnabled = settings.RenderLegacyEnvironmentMaps;
+                g.Game.ResourceManager.PbrDiffuseIblEnabled = settings.PbrDiffuseIblEnabled;
+                g.Game.ResourceManager.SurfaceGeneratedTangentsEnabled = settings.SurfaceGeneratedTangentsEnabled;
+                if (disableSurfaceNormalMaps || disableGeneratedTangents) g.Game.ResourceManager.ClearGeneratedTangentResources();
+                if (disableSurfaceNormalMaps || disableSurfacePbrMaps) g.Game.ResourceManager.SurfaceGpuTextures?.ClearUnused();
                 g.Game.Config.Save();
             }
 
@@ -418,10 +430,11 @@ namespace LibreLancer
                 {
                     g.session.OnExit();
                     var embeddedServer =
-                        new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder());
+                        new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder(),
+                            g.Game.StartInvulnerableOnLaunch);
                     var session = new CGameSession(g.Game, embeddedServer);
                     embeddedServer.StartFromSave(g.Game.Saves.SelectedFile!,
-                        File.ReadAllBytes(g.Game.Saves.SelectedFile!));
+                        SDLIOStream.ReadAllBytes(g.Game.Saves.SelectedFile!));
                     g.Game.ChangeState(new NetWaitState(session, g.Game));
                 });
             }
@@ -490,6 +503,25 @@ namespace LibreLancer
             }
             public void OpenBaseAction(string action) => g.ui.Event("OpenBaseAction", action);
             public bool IsMultiplayer() => g.session.Multiplayer;
+            public bool IsSocialAvailable() => g.session.SocialAvailable;
+            public LuaCompatibleDictionary GetSocialView() => g.session.SocialView();
+            public void RefreshSocial() => g.session.RefreshSocialMembership();
+            public LuaCompatibleDictionary[] GetChatContacts() => g.session.ChatContacts();
+            public void CreateSocialGuild(string name, string tag) => g.session.SocialCreateGuild(name, tag);
+            public void CreateSocialAlliance(string name) => g.session.SocialCreateAlliance(name);
+            public void InviteSocialCharacter(long characterId) => g.session.SocialGuildInvite(characterId);
+            public void RespondSocialGuildInvite(string invitationId, bool accept) => g.session.SocialGuildRespond(invitationId, accept);
+            public void LeaveSocialGuild() => g.session.SocialGuildLeave();
+            public void RemoveSocialGuildMember(long characterId) => g.session.SocialGuildRemove(characterId);
+            public void SetSocialGuildRole(long characterId, int role) => g.session.SocialGuildSetRole(characterId, role);
+            public void TransferSocialGuildLeadership(long characterId) => g.session.SocialGuildTransfer(characterId);
+            public void DisbandSocialGuild() => g.session.SocialGuildDisband();
+            public void InviteSocialGuild(string guildId) => g.session.SocialAllianceInvite(guildId);
+            public void RespondSocialAllianceInvite(string invitationId, bool accept) => g.session.SocialAllianceRespond(invitationId, accept);
+            public void LeaveSocialAlliance() => g.session.SocialAllianceLeave();
+            public void RemoveSocialAllianceGuild(string guildId) => g.session.SocialAllianceRemove(guildId);
+            public void TransferSocialAllianceLeadership(string guildId) => g.session.SocialAllianceTransfer(guildId);
+            public void DisbandSocialAlliance() => g.session.SocialAllianceDisband();
             public void HotspotPressed(string item) => g.Hud_OnManeuverSelected(item);
             public string ActiveNavbarButton() => g.active ?? "";
 
@@ -956,8 +988,6 @@ namespace LibreLancer
                 return;
             }
 
-            playerShip.Children.RemoveAll(x => x.TryGetComponent<EquipmentComponent>(out _));
-
             foreach (var mount in session.Items.Where(x => !string.IsNullOrEmpty(x.Hardpoint)))
             {
                 EquipmentObjectManager.InstantiateEquipment(playerShip, Game.ResourceManager, null,
@@ -999,13 +1029,17 @@ namespace LibreLancer
             Game.Saves.Selected = -1;
             session.RoomEntered(virtualRoom ?? currentRoom.Nickname, currentBase.Nickname);
 
-            if (currentRoom.Music == null)
+            roomMusicPlaylist = currentRoom.MusicTracks.Count > 1
+                ? new RoomMusicPlaylist(currentRoom.MusicTracks, Random.Shared)
+                : null;
+
+            if (currentRoom.MusicTracks.Count == 0 && currentRoom.Music == null)
             {
                 Game.Sound.StopMusic();
             }
             else
             {
-                Game.Sound.PlayMusic(currentRoom.Music, 0, currentRoom.MusicOneShot);
+                PlayRoomMusic();
             }
 
             if (session.PlayerShip != null)
@@ -1029,11 +1063,10 @@ namespace LibreLancer
             var ctx = ThnRoomHandler.CreateContext(currentBase, currentRoom);
             ctx.PlayerShip = playerShip;
 
-            if (playerShip.TryGetComponent<CEngineComponent>(out var cengine))
+            if (playerShip.CoreEquipment.Engine != null)
             {
-                ctx.PlayerEngine = cengine;
-                cengine.Active = false;
-                cengine.PlaySound = false;
+                ctx.PlayerEngine = playerShip.CoreEquipment.Engine;
+                ctx.PlayerEngine.Active = false;
             }
 
 
@@ -1084,6 +1117,26 @@ namespace LibreLancer
                 this.obj = obj;
                 this.ini = ini;
                 this.npc = npc;
+            }
+        }
+
+        private void PlayRoomMusic()
+        {
+            var tracks = currentRoom.MusicTracks;
+            var track = roomMusicPlaylist != null
+                ? tracks[roomMusicPlaylist.NextIndex()]
+                : tracks.Count > 0 ? tracks[0] : currentRoom.Music;
+            if (track != null)
+            {
+                // Playlist entries are played once; the room advances when a track ends.
+                // A one-track room keeps the original looping behavior unless it is oneshot.
+                var oneshot = currentRoom.MusicOneShot || tracks.Count > 1;
+                FLLog.Debug("Music", $"Room track selected '{track}' ({tracks.Count} track(s), oneshot={oneshot})");
+                Game.Sound.PlayMusic(track, 0, oneshot);
+            }
+            else
+            {
+                Game.Sound.StopMusic();
             }
         }
 
@@ -1154,36 +1207,101 @@ namespace LibreLancer
 
         private void ProcessNextCutscene()
         {
+            if (toPlay.Count == 0)
+            {
+                FLLog.Warning("Thn", "No queued room cutscene is available to process");
+                return;
+            }
+
             var ct = toPlay.Dequeue();
+            if (ct == null)
+            {
+                FLLog.Error("Thn", "Skipping empty queued room cutscene");
+                return;
+            }
+            if (ct.Chars == null)
+            {
+                FLLog.Error("Thn", $"Skipping room cutscene without a character list in '{ct.RefPath}'");
+                return;
+            }
+
+            FLLog.Info("Thn", $"Processing queued room cutscene '{ct.RefPath}' with {ct.Chars.Count} character(s)");
             int position = 0;
             int i = 0;
 
             foreach (var npc in ct.Chars)
             {
-                var obj = new GameObject() { Nickname = npc.Actor };
-                var costumeName = Game.GameData.GetCostumeForNPC(npc.Npc!)!;
-                var costume = Game.GameData.Items.Costumes.Get(costumeName)!;
+                if (npc == null)
+                {
+                    FLLog.Error("Thn", $"Skipping empty story character entry in '{ct.RefPath}'");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(npc.Npc) || string.IsNullOrWhiteSpace(npc.Actor))
+                {
+                    FLLog.Error("Thn", $"Skipping story character without NPC or actor in '{ct.RefPath}'");
+                    continue;
+                }
+
+                var costumeName = Game.GameData.GetCostumeForNPC(npc.Npc);
+                var costume = string.IsNullOrWhiteSpace(costumeName)
+                    ? null
+                    : Game.GameData.Items.Costumes.Get(costumeName);
+                if (costume == null)
+                {
+                    FLLog.Error("Thn", $"Skipping story character '{npc.Npc}' ({npc.Actor}) in '{ct.RefPath}': costume '{costumeName ?? "<missing>"}' was not found");
+                    continue;
+                }
+
+                if (costume.Body == null)
+                {
+                    FLLog.Error("Thn", $"Skipping story character '{npc.Npc}' ({npc.Actor}) in '{ct.RefPath}': costume '{costumeName}' has no resolved body model");
+                    continue;
+                }
+
                 string spot = npc.Spot!;
 
                 if (string.IsNullOrEmpty(spot))
                 {
-                    spot = ct.Reserves[0].Spot[position++];
+                    var reserveSpots = ct.Reserves?.FirstOrDefault()?.Spot;
+                    if (reserveSpots == null || position >= reserveSpots.Count)
+                    {
+                        FLLog.Error("Thn", $"Skipping story character '{npc.Npc}' ({npc.Actor}) in '{ct.RefPath}': no reserve spot is available");
+                        continue;
+                    }
+
+                    spot = reserveSpots[position++];
                 }
 
-                var thnObj = ThnRoomHandler.AddNpc(
-                    scene,
-                    Game.ResourceManager,
-                    Game.GameData.GetCharacterAnimations(),
-                    npc.Actor!,
-                    spot,
-                    null, // Story npcs don't have generic voices assigned
-                    costume.Head,
-                    costume.Body,
-                    costume.RightHand,
-                    costume.LeftHand,
-                    costume.Accessory,
-                    session.Game.GameData.Items.ResolveThn(npc.Fidget)
-                );
+                if (scene?.GetObject(spot) == null)
+                {
+                    FLLog.Error("Thn", $"Skipping story character '{npc.Npc}' ({npc.Actor}) in '{ct.RefPath}': scene spot '{spot}' was not found");
+                    continue;
+                }
+
+                ThnSceneObject thnObj;
+                try
+                {
+                    thnObj = ThnRoomHandler.AddNpc(
+                        scene,
+                        Game.ResourceManager,
+                        Game.GameData.GetCharacterAnimations(),
+                        npc.Actor!,
+                        spot,
+                        null, // Story npcs don't have generic voices assigned
+                        costume.Head,
+                        costume.Body,
+                        costume.RightHand,
+                        costume.LeftHand,
+                        costume.Accessory,
+                        session.Game.GameData.Items.ResolveThn(npc.Fidget)
+                    );
+                }
+                catch (Exception ex)
+                {
+                    FLLog.Error("Thn", $"Failed to add story character '{npc.Npc}' ({npc.Actor}) at '{spot}' from '{ct.RefPath}': {ex}");
+                    continue;
+                }
                 if (i == 0)
                 {
                     hotspots.Add(new RTCHotspot(thnObj, ct, npc.Npc!));
@@ -1241,6 +1359,7 @@ namespace LibreLancer
 
                             if (toPlay.Count > 0)
                             {
+                                FLLog.Info("Thn", $"Starting next queued room cutscene ({toPlay.Count} queued)");
                                 ProcessNextCutscene();
                             }
                         }
@@ -1364,15 +1483,21 @@ namespace LibreLancer
             {
                 return;
             }
-
-            playerShip.SetLocalTransform(playerShip.HardpointExists("HpMount")
+            var childTransform = playerShip.HardpointExists("HpMount")
                 ? playerShip.GetHardpoint("HpMount")!.Transform.Inverse()
-                : Transform3D.Identity);
-
-            if (shipMarker.Object != null)
+                : Transform3D.Identity;
+            // Set up object
+            var thnObject = new ThnSceneObject()
             {
-                playerShip.Reparent(shipMarker.Object);
-            }
+                Name = $"$$_PLAYER_SHIP",
+                Object = playerShip,
+            };
+            thnObject.Attachments.Add(
+                new ThnAttachment(new ThnObjectParent(shipMarker, null, null) { ChildOffset = childTransform })
+                {
+                    Position = true, Orientation = true
+                });
+            scene.AddObject(thnObject);
         }
 
         private void RoomDoSceneScript(ThnScript? sc, ScriptState state)
@@ -1410,14 +1535,24 @@ namespace LibreLancer
 
                 var toSellShip = Game.GameData.Items.Ships.Get(ships[i])!;
                 // Set up object
-                var obj = new GameObject(toSellShip.ModelFile!.LoadFile(Game.ResourceManager)!, Game.ResourceManager,
-                    true, false) { Parent = marker.Object };
-                marker.Object!.Children.Add(obj);
-
-                if (obj.HardpointExists("HpMount"))
+                var thnObject = new ThnSceneObject()
                 {
-                    obj.SetLocalTransform(obj.GetHardpoint("HpMount")!.Transform.Inverse());
+                    Name = $"$$_SOLD_SHIP_{i}",
+                    Object = new GameObject(toSellShip.ModelFile!.LoadFile(Game.ResourceManager)!, Game.ResourceManager,
+                        true, false),
+                };
+                var offset = Transform3D.Identity;
+                if (thnObject.Object.HardpointExists("HpMount"))
+                {
+                    offset = thnObject.Object.GetHardpoint("HpMount")!.Transform.Inverse();
                 }
+
+                thnObject.Attachments.Add(
+                    new ThnAttachment(new ThnObjectParent(marker, null, null) { ChildOffset = offset })
+                    {
+                        Position = true, Orientation = true
+                    });
+                scene.AddObject(thnObject);
             }
 
             if (sc == null)
@@ -1447,7 +1582,10 @@ namespace LibreLancer
                 waitObjectiveFrames = 0;
             }
 
-            session.Update();
+            session.Update(delta);
+
+            if (roomMusicPlaylist != null && !currentRoom.MusicOneShot && !Game.Sound.MusicPlaying)
+                PlayRoomMusic();
 
             if (!paused && locationAnnouncementDelay >= 0)
             {

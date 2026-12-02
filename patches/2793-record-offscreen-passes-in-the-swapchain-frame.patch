@@ -1,0 +1,329 @@
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+index 2d2e804..817b917 100644
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -755,6 +755,11 @@ Freelancer-Funktion.
+    registers with different indices still needs explicit compiler metadata.
+    This path compiles but has not yet been exercised by an SDL_GPU draw; the
+    live `IRenderContext` integration remains the next larger renderer step.
++   Patch 2793 lets a swapchain frame suspend its screen pass, record an
++   offscreen target pass on the same command buffer, and resume the screen pass
++   with its prior draw state. This preserves command order for mixed screen and
++   offscreen work and shares one frame submission/fence. It is build-verified;
++   the full game frame graph is not yet routed through this coordinator.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+index f08a6ec..954c297 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -727,3 +727,4 @@ jump-gate route.
+ | 2790 | Smoke SDL_GPU multisample resolve readback and swapchain blit |
+ | 2791 | Fix sampler-slot metadata for GL-less combined-image bundles |
+ | 2792 | Bind SDL_GPU separate image/sampler pairs from engine slots |
++| 2793 | Record SDL_GPU offscreen passes in the swapchain frame |
+diff --git a/patches/series b/patches/series
+index 46d2a25..4056349 100644
+--- a/patches/series
++++ b/patches/series
+@@ -635,3 +635,4 @@ client 2789-add-sdl-gpu-multisample-targets.patch
+ client 2790-smoke-sdl-gpu-multisample-resolve.patch
+ client 2791-fix-sampler-slot-for-gl-less-bundles.patch
+ client 2792-bind-sdl-gpu-separate-image-sampler-pairs.patch
++client 2793-record-offscreen-passes-in-the-swapchain-frame.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+index 704a481..9c38f52 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -10,6 +10,9 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+     private SDL3GpuFrame? frame;
+     private SDL3GpuRenderPass? pass;
+     private SDL3GpuPassDrawDispatcher? dispatcher;
++    private SDL3GpuOffscreenSession? offscreenSession;
++    private readonly SDL3GpuGraphicsPipelineCache? pipelines;
++    private bool disposing;
+ 
+     public SDL3GpuFrame Frame => frame ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
+     public SDL3GpuRenderPass Pass => pass ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
+@@ -20,7 +23,8 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+ 
+     private SDL3GpuFrameSession(SDL3GpuBufferHost buffers, SDL3GpuFrame frame,
+         SDL3GpuRenderPass pass, SDL3GpuPassDrawDispatcher dispatcher,
+-        SDL3.SDL_GPUTextureFormat colorFormat, SDL3GpuDrawState? drawState)
++        SDL3.SDL_GPUTextureFormat colorFormat, SDL3GpuDrawState? drawState,
++        SDL3GpuGraphicsPipelineCache? pipelines)
+     {
+         this.buffers = buffers;
+         this.frame = frame;
+@@ -28,6 +32,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+         this.dispatcher = dispatcher;
+         ColorFormat = colorFormat;
+         DrawState = drawState;
++        this.pipelines = pipelines;
+     }
+ 
+     /// <summary>Begins a clear/store swapchain pass, returning null for a minimized window.</summary>
+@@ -87,7 +92,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+             }
+             dispatcher.Attach();
+             return new SDL3GpuFrameSession(buffers, frame, pass, dispatcher,
+-                window.SwapchainFormat, drawState);
++                window.SwapchainFormat, drawState, pipelines);
+         }
+         catch
+         {
+@@ -98,6 +103,43 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+         }
+     }
+ 
++    /// <summary>Records an offscreen pass on this frame's command buffer, preserving queue order with screen draws.</summary>
++    public SDL3GpuOffscreenSession BeginOffscreen(ISDL3GpuRenderTarget target,
++        SDL3.SDL_FColor clearColor, float clearDepth = 1.0f,
++        bool clearColorAttachment = true, bool clearDepthAttachment = true,
++        bool clearStencilAttachment = true)
++    {
++        ArgumentNullException.ThrowIfNull(target);
++        var activeFrame = frame ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
++        if (pass == null || offscreenSession != null)
++            throw new InvalidOperationException("SDL_GPU swapchain frame must have one active screen pass before entering an offscreen target.");
++        var activePipelines = pipelines
++                              ?? throw new InvalidOperationException("SDL_GPU offscreen draws require the frame's graphics-pipeline cache.");
++
++        ClosePass();
++        try
++        {
++            var session = SDL3GpuOffscreenSession.BeginOnFrame(activeFrame, target,
++                buffers, activePipelines, clearColor, clearDepth,
++                clearColorAttachment, clearDepthAttachment, clearStencilAttachment,
++                DrawState?.TextureSlots, ResumeFromOffscreen);
++            offscreenSession = session;
++            return session;
++        }
++        catch
++        {
++            ResumeSwapchainPass(activeFrame);
++            throw;
++        }
++    }
++
++    private void ResumeFromOffscreen()
++    {
++        offscreenSession = null;
++        if (!disposing && frame is { } activeFrame)
++            ResumeSwapchainPass(activeFrame);
++    }
++
+     /// <summary>Blits a completed color target to the acquired swapchain image and resumes drawing.</summary>
+     public void BlitToScreen(ISDL3GpuRenderTarget source, Point offset)
+     {
+@@ -156,38 +198,55 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+ 
+     private void ResumeSwapchainPass(SDL3GpuFrame activeFrame)
+     {
+-        Span<SDL3.SDL_GPUColorTargetInfo> targets = stackalloc SDL3.SDL_GPUColorTargetInfo[1];
+-        targets[0] = new SDL3.SDL_GPUColorTargetInfo
+-        {
+-            texture = activeFrame.SwapchainTexture,
+-            load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD,
+-            store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
+-        };
+-        pass = SDL3GpuRenderPass.Begin(activeFrame.CommandBuffer, targets, 1);
+-        pass.SetViewport(new SDL3.SDL_GPUViewport
++        SDL3GpuRenderPass? resumedPass = null;
++        SDL3GpuPassDrawDispatcher? resumedDispatcher = null;
++        var resumedDrawState = DrawState;
++        try
+         {
+-            x = 0,
+-            y = 0,
+-            w = activeFrame.Width,
+-            h = activeFrame.Height,
+-            min_depth = 0,
+-            max_depth = 1
+-        });
+-        pass.SetScissor(new Rectangle(0, 0,
+-            checked((int)activeFrame.Width), checked((int)activeFrame.Height)));
+-        dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, activeFrame);
+-        if (DrawState != null)
++            Span<SDL3.SDL_GPUColorTargetInfo> targets = stackalloc SDL3.SDL_GPUColorTargetInfo[1];
++            targets[0] = new SDL3.SDL_GPUColorTargetInfo
++            {
++                texture = activeFrame.SwapchainTexture,
++                load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD,
++                store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++            };
++            resumedPass = SDL3GpuRenderPass.Begin(activeFrame.CommandBuffer, targets, 1);
++            resumedPass.SetViewport(new SDL3.SDL_GPUViewport
++            {
++                x = 0,
++                y = 0,
++                w = activeFrame.Width,
++                h = activeFrame.Height,
++                min_depth = 0,
++                max_depth = 1
++            });
++            resumedPass.SetScissor(new Rectangle(0, 0,
++                checked((int)activeFrame.Width), checked((int)activeFrame.Height)));
++            resumedDispatcher = new SDL3GpuPassDrawDispatcher(buffers, resumedPass, activeFrame);
++            if (resumedDrawState != null)
++            {
++                resumedDrawState = resumedDrawState.RebindPass(resumedPass);
++                resumedDispatcher.DrawState = resumedDrawState;
++            }
++            resumedDispatcher.Attach();
++            pass = resumedPass;
++            dispatcher = resumedDispatcher;
++            DrawState = resumedDrawState;
++        }
++        catch
+         {
+-            DrawState = DrawState.RebindPass(pass);
+-            dispatcher.DrawState = DrawState;
++            resumedDispatcher?.Dispose();
++            resumedPass?.Dispose();
++            throw;
+         }
+-        dispatcher.Attach();
+     }
+ 
+     /// <summary>Closes the active pass, flushes outstanding copies and submits the swapchain frame.</summary>
+     public void Submit()
+     {
+         var activeFrame = frame ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
++        if (offscreenSession != null)
++            throw new InvalidOperationException("End the active SDL_GPU offscreen pass before submitting its frame.");
+         ClosePass();
+         buffers.SubmitUploads();
+         activeFrame.Submit();
+@@ -196,6 +255,9 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+ 
+     public void Dispose()
+     {
++        disposing = true;
++        offscreenSession?.Dispose();
++        offscreenSession = null;
+         ClosePass();
+         var activeFrame = frame;
+         frame = null;
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+index b78e17b..bacaddb 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+@@ -12,6 +12,8 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+     private SDL3GpuFrame? frame;
+     private SDL3GpuRenderPass? pass;
+     private SDL3GpuPassDrawDispatcher? dispatcher;
++    private readonly bool ownsFrame;
++    private Action? onEnded;
+ 
+     public SDL3GpuFrame Frame => frame ?? throw new ObjectDisposedException(nameof(SDL3GpuOffscreenSession));
+     public SDL3GpuRenderPass Pass => pass ?? throw new ObjectDisposedException(nameof(SDL3GpuOffscreenSession));
+@@ -23,7 +25,8 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+     private SDL3GpuOffscreenSession(SDL3GpuBufferHost buffers,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3GpuFrame frame,
+         SDL3GpuRenderPass pass, SDL3GpuPassDrawDispatcher dispatcher,
+-        SDL3GpuDrawState drawState, ISDL3GpuRenderTarget target)
++        SDL3GpuDrawState drawState, ISDL3GpuRenderTarget target,
++        bool ownsFrame, Action? onEnded)
+     {
+         this.buffers = buffers;
+         this.pipelines = pipelines;
+@@ -32,6 +35,8 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+         this.dispatcher = dispatcher;
+         DrawState = drawState;
+         Target = target;
++        this.ownsFrame = ownsFrame;
++        this.onEnded = onEnded;
+     }
+ 
+     public static SDL3GpuOffscreenSession Begin(IntPtr device, ISDL3GpuRenderTarget target,
+@@ -72,7 +77,7 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+             };
+             dispatcher.Attach();
+             var session = new SDL3GpuOffscreenSession(buffers, pipelines, frame, pass,
+-                dispatcher, drawState, target);
++                dispatcher, drawState, target, ownsFrame: true, onEnded: null);
+             target.AttachSession(session);
+             return session;
+         }
+@@ -85,14 +90,60 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+         }
+     }
+ 
++    internal static SDL3GpuOffscreenSession BeginOnFrame(SDL3GpuFrame frame,
++        ISDL3GpuRenderTarget target, SDL3GpuBufferHost buffers,
++        SDL3GpuGraphicsPipelineCache pipelines, SDL3.SDL_FColor clearColor,
++        float clearDepth, bool clearColorAttachment, bool clearDepthAttachment,
++        bool clearStencilAttachment, SDL3GpuTextureSlots? textureSlots, Action onEnded)
++    {
++        ArgumentNullException.ThrowIfNull(frame);
++        ArgumentNullException.ThrowIfNull(target);
++        ArgumentNullException.ThrowIfNull(buffers);
++        ArgumentNullException.ThrowIfNull(pipelines);
++        ArgumentNullException.ThrowIfNull(onEnded);
++        if (!target.HasColor && !target.HasDepth)
++            throw new NotSupportedException("SDL_GPU offscreen draw sessions require at least one color or depth attachment.");
++        if (target.Device != frame.Device || buffers.Device != frame.Device ||
++            pipelines.Device != frame.Device || textureSlots != null && textureSlots.Device != frame.Device)
++            throw new ArgumentException("SDL_GPU offscreen target and frame resources must use the same device.");
++
++        buffers.SubmitUploads();
++        SDL3GpuRenderPass? pass = null;
++        SDL3GpuPassDrawDispatcher? dispatcher = null;
++        try
++        {
++            pass = target.BeginPass(frame.Device, frame.CommandBuffer, clearColor,
++                clearDepth, clearColorAttachment, clearDepthAttachment, clearStencilAttachment);
++            var drawState = new SDL3GpuDrawState(pass, frame, pipelines,
++                target.GpuColorFormat, target, textureSlots);
++            dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, frame)
++            {
++                DrawState = drawState
++            };
++            dispatcher.Attach();
++            var session = new SDL3GpuOffscreenSession(buffers, pipelines, frame, pass,
++                dispatcher, drawState, target, ownsFrame: false, onEnded);
++            target.AttachSession(session);
++            return session;
++        }
++        catch
++        {
++            dispatcher?.Dispose();
++            pass?.Dispose();
++            throw;
++        }
++    }
++
+     public void Submit()
+     {
+         var activeFrame = frame ?? throw new ObjectDisposedException(nameof(SDL3GpuOffscreenSession));
+         Target.DetachSession(this);
+         ClosePass();
+         buffers.SubmitUploads();
+-        activeFrame.Submit();
++        if (ownsFrame)
++            activeFrame.Submit();
+         frame = null;
++        NotifyEnded();
+     }
+ 
+     public void Dispose()
+@@ -101,7 +152,16 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+         ClosePass();
+         var activeFrame = frame;
+         frame = null;
+-        activeFrame?.Dispose();
++        if (ownsFrame)
++            activeFrame?.Dispose();
++        NotifyEnded();
++    }
++
++    private void NotifyEnded()
++    {
++        var callback = onEnded;
++        onEnded = null;
++        callback?.Invoke();
+     }
+ 
+     private void ClosePass()

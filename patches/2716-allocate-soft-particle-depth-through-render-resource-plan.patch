@@ -1,0 +1,187 @@
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -79,7 +79,8 @@
+                                   SystemRenderResourceUsage.Sampled)) ==
+             (SystemRenderResourceUsage.DepthStencilAttachment | SystemRenderResourceUsage.Sampled) &&
+             description.Format == SystemRenderAttachmentFormat.DepthTexture &&
+-            description.Extent == SystemRenderResourceExtentKind.ShadowAtlas;
++            description.Extent is SystemRenderResourceExtentKind.Framebuffer or
++                SystemRenderResourceExtentKind.ShadowAtlas;
+         return colorTarget || sampleableDepthTarget;
+     }
+ 
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -208,12 +208,14 @@
+     private static void ValidateDepthTextureDescription(SystemRenderResourceDescription description)
+     {
+         var requiredUsage = SystemRenderResourceUsage.DepthStencilAttachment | SystemRenderResourceUsage.Sampled;
+-        if (!IsSampleableDepthTexture(description) || description.Extent != SystemRenderResourceExtentKind.ShadowAtlas ||
++        if (!IsSampleableDepthTexture(description) ||
++            description.Extent is not (SystemRenderResourceExtentKind.Framebuffer or
++                SystemRenderResourceExtentKind.ShadowAtlas) ||
+             (description.Usage & requiredUsage) != requiredUsage ||
+             description.Samples != SystemRenderSampleCount.Single ||
+             description.Resolve != SystemRenderResourceResolveBehavior.None || description.BackingCount != 1)
+             throw new NotSupportedException(
+-                $"Render resource '{description.Id}' is not a supported single-sample shadow depth texture.");
++                $"Render resource '{description.Id}' is not a supported single-sample depth texture.");
+     }
+ 
+     private static void ValidateColorDescription(SystemRenderResourceDescription description)
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
+@@ -144,7 +144,7 @@
+             SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
+             SystemRenderAttachmentFormat.HdrBlendable, SystemRenderSampleCount.Single,
+             scaleMultiplier: 0.25f),
+-        Describe(SystemRenderResourceId.SampleableSceneDepth, SystemRenderResourceOwner.FrameTargetProvider,
++        Describe(SystemRenderResourceId.SampleableSceneDepth, SystemRenderResourceOwner.Renderer,
+             SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Depth,
+             SystemRenderResourceUsage.DepthStencilAttachment | SystemRenderResourceUsage.Sampled,
+             SystemRenderAttachmentFormat.DepthTexture, SystemRenderSampleCount.Single),
+--- a/src/LibreLancer/Render/SystemRenderer.cs
++++ b/src/LibreLancer/Render/SystemRenderer.cs
+@@ -396,11 +396,13 @@
+         private bool hdrAllocationFailed;
+         private bool ssaoAllocationFailed;
+         private bool softParticleDepthAllocationFailed;
+-        private RenderTarget2D? softParticleDepthTarget
+-        {
+-            get => rendererTargetResources.Get<RenderTarget2D>(nameof(softParticleDepthTarget));
+-            set => rendererTargetResources.Set(nameof(softParticleDepthTarget), value);
+-        }
++        private SystemRenderResourceTargetSet? softParticleDepthTargets
++        {
++            get => rendererTargetResources.Get<SystemRenderResourceTargetSet>(nameof(softParticleDepthTargets));
++            set => rendererTargetResources.Set(nameof(softParticleDepthTargets), value);
++        }
++        private RenderTarget2D? softParticleDepthTarget =>
++            softParticleDepthTargets?.GetTarget(SystemRenderResourceId.SampleableSceneDepth);
+         public CommandBuffer Commands;
+         private int _twidth = -1, _theight = -1;
+         private int _dwidth = -1, _dheight = -1;
+@@ -648,7 +650,7 @@
+ 
+                 if (!softParticlesActive || msaa?.SsaoDepthTarget != null)
+                 {
+-                    softParticleDepthTarget = null;
++                    softParticleDepthTargets = null;
+                 }
+                 if (softParticlesActive && msaa?.SsaoDepthTarget == null &&
+                     (softParticleDepthTarget == null || softParticleDepthTarget.Width != renderWidth ||
+@@ -656,13 +658,22 @@
+                 {
+                     try
+                     {
+-                        softParticleDepthTarget = new RenderTarget2D(rstate, renderWidth, renderHeight, SurfaceFormat.Depth);
++                        var depthGraph = new SystemRenderPassGraph();
++                        depthGraph.AddPass(SystemRenderPass.ParticleDepthPrepass, static () => { });
++                        var allocationPlan = SystemRenderResourceAllocationPlan.Create(
++                            depthGraph.AnalyzeResourceLifetimes(), includeConditional: true);
++                        var extents = new SystemRenderResourceExtentContext(
++                            renderWidth, renderHeight, renderWidth, renderHeight,
++                            ShadowMapResolution, ShadowCascadeCount);
++                        softParticleDepthTargets = SystemRenderResourceTargetSet.Create(
++                            rstate, allocationPlan, extents);
+                     }
+-                    catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
++                    catch (Exception ex) when (ex is RenderResourceAllocationException or
++                                                   InvalidOperationException or NotSupportedException)
+                     {
+                         softParticleDepthAllocationFailed = true;
+                         softParticlesActive = false;
+-                        softParticleDepthTarget = null;
++                        softParticleDepthTargets = null;
+                         FLLog.Warning("Graphics", $"Soft particle depth target is unavailable; using legacy particle edges. {ex.Message}");
+                     }
+                 }
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -534,6 +534,32 @@
+         var target = targets.GetTarget(SystemRenderResourceId.ShadowDepth);
+ 
+         Assert.Equal((1024, 2048), (target.Width, target.Height));
++        Assert.Equal(SurfaceFormat.Depth, target.Texture.Format);
++        Assert.True(target.HasDepth);
++        Assert.Null(target.DepthBuffer);
++        Assert.True(targets.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void SampleableSceneDepthUsesTheRendererAllocationPlan()
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddPass(SystemRenderPass.ParticleDepthPrepass, static () => { });
++        var lifetimes = graph.AnalyzeResourceLifetimes();
++        Assert.True(lifetimes.TryGet(SystemRenderResourceId.SampleableSceneDepth, out var lifetime));
++        Assert.True(lifetime.IsConditional);
++        Assert.True(lifetimes.CanAllocateTransient(SystemRenderResourceId.SampleableSceneDepth,
++            includeConditional: true));
++        var plan = SystemRenderResourceAllocationPlan.Create(lifetimes, includeConditional: true);
++        Assert.Single(plan.Allocations.ToArray());
++        Assert.Equal(SystemRenderResourceId.SampleableSceneDepth, plan.Allocations[0].Resource);
++
++        using var context = new RenderContext(new NullRenderContext());
++        using var targets = SystemRenderResourceTargetSet.Create(context, plan,
++            new SystemRenderResourceExtentContext(1279, 719, 1280, 720, 1024, 2));
++        var target = targets.GetTarget(SystemRenderResourceId.SampleableSceneDepth);
++
++        Assert.Equal((1279, 719), (target.Width, target.Height));
+         Assert.Equal(SurfaceFormat.Depth, target.Texture.Format);
+         Assert.True(target.HasDepth);
+         Assert.Null(target.DepthBuffer);
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -619,8 +619,12 @@
+    Patch 2715 erweitert den Target-Allocator um samplebare Depth-Texturen und
+    migriert den zweistufigen Shadow-Atlas des `SystemRenderer` auf den
+    Frame-Graph-Ressourcenplan. Null-Backend-Tests prüfen Depth-Format, Atlasmaß
+-   und bedingte Eligibility. Die Soft-Particle-Depth-Textur, native
+-   Schattenlaufzeit und tatsächliche Speicherersparnis bleiben offen. Weitere
++   und bedingte Eligibility. Patch 2716 verschiebt auch die
++   Soft-Particle-Depth-Textur in den Ressourcenplan des bedingten
++   `ParticleDepthPrepass`; ein Null-Backend-Test prüft die Framebuffer-Auflösung.
++   Der native Shadow-Smoke lud die Spieldaten, hing aber vor dem ersten Frame und
++   erzeugte keinen Capture. Native Schatten- und Soft-Particle-Laufzeit sowie
++   tatsächliche Speicherersparnis bleiben offen. Weitere
+    Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
+    Synchronisierung und GPU-Freigabe bleiben ebenfalls offen. SDL_GPU besitzt
+    weiterhin nur einen separaten Diagnosepfad.
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -141,7 +141,11 @@
+ moves the `SystemRenderer` shadow atlas into the graph-derived plan for the
+ `ShadowMap` pass. The backend target remains a depth texture with the resolved
+ shadow-atlas extent; Null-backend tests cover its 1024×2048 sample allocation.
+-The soft-particle depth target and other direct renderer targets have not yet
++Patch 2716 also moves the soft-particle depth target to this plan. Its
++conditional `ParticleDepthPrepass` produces a framebuffer-sized sampleable depth
++texture, covered by a Null-backend test. A native shadow smoke loaded game data
++on Intel Iris Xe but stalled before the first frame and produced no capture; it
++does not validate shadow rendering. Other direct renderer targets have not yet
+ migrated.
+ 
+ This remains an allocation contract inventory, not a resolved multi-subresource
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 552 Client entries, five Protocol patches and two
++The active series contains 553 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -650,3 +650,4 @@
+ | 2713 | Test Bloom frame-graph fallback on backend target allocation failure |
+ | 2714 | Cancel stale GPU retirement callbacks after failed submissions |
+ | 2715 | Allocate the directional shadow atlas through the render-resource plan |
++| 2716 | Allocate the soft-particle depth target through the render-resource plan |
+--- a/patches/series
++++ b/patches/series
+@@ -558,3 +558,4 @@
+ client 2713-test-bloom-frame-graph-allocation-failure-fallback.patch
+ client 2714-cancel-stale-gpu-retirement-callbacks.patch
+ client 2715-allocate-shadow-atlas-through-render-resource-plan.patch
++client 2716-allocate-soft-particle-depth-through-render-resource-plan.patch

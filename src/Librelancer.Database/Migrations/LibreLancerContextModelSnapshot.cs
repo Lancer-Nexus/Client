@@ -53,6 +53,9 @@ namespace LibreLancer.Database.Migrations
                     b.Property<Guid>("AccountId")
                         .HasColumnType("TEXT");
 
+                    b.Property<Guid?>("SessionId")
+                        .HasColumnType("TEXT");
+
                     b.Property<long>("CharacterId")
                         .HasColumnType("INTEGER");
 

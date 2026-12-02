@@ -18,7 +18,29 @@ public class Sun : IdentifiableItem
     public Color3f CenterColorInner;
     public Color3f CenterColorOuter;
     public float CenterScale;
+    public string? LensGlowSprite;
+    public Color3f LensGlowColorInner;
+    public Color3f LensGlowColorOuter;
+    public float LensGlowRadiusScale;
+    public float LensGlowFadeInSeconds = 0.25f;
+    public float LensGlowFadeOutSeconds = 0.25f;
+    public float LensFlareZoneFadeInSeconds = 2f;
+    public float LensFlareZoneFadeOutSeconds = 2f;
+    public float LensFlareVisibilityFadeInSeconds = 1f;
+    public float LensFlareVisibilityFadeOutSeconds = 1f;
+    public int LensFlareMinRadius;
+    public int LensFlareMaxRadius;
+    public string? LensFlareShape;
+    public List<SunLensFlareBead> LensFlareBeads = [];
     public string? SpinesSprite;
     public float SpinesScale;
     public List<Spine>? Spines;
 }
+
+public readonly record struct SunLensFlareBead(
+    float Position,
+    float RadiusScale,
+    float Red,
+    float Green,
+    float Blue,
+    float Alpha);

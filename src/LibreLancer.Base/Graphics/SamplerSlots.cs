@@ -2,7 +2,7 @@ namespace LibreLancer.Graphics;
 
 public sealed class SamplerSlots
 {
-    private SamplerState[] slots = new SamplerState[8];
+    private SamplerState[] slots = new SamplerState[TextureSlots.Capacity];
     private RenderContext rc;
     internal SamplerSlots(RenderContext rc)
     {

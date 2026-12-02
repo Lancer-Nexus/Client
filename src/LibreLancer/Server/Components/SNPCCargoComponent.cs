@@ -59,15 +59,10 @@ public class SNPCCargoComponent : AbstractCargoComponent
         var result = new List<BasicCargo>();
         for (var i = Cargo.Count - 1; i >= 0; i--)
         {
-            if (Cargo[i].Item.LootAppearance == null)
-            {
-                continue;
-            }
-
+            if (Cargo[i].Item.LootAppearance == null) continue;
             result.Add(Cargo[i]);
             Cargo.RemoveAt(i);
         }
-
         return result;
     }
 }

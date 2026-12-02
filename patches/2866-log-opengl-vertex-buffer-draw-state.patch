@@ -1,0 +1,120 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+@@ -17,6 +17,7 @@
+ {
+     private static delegate* unmanaged<int,int,int*,void> _glGetBufferParameteriv;
+     private static delegate* unmanaged<int,IntPtr,IntPtr,IntPtr,void> _glGetBufferSubData;
++    private static delegate* unmanaged<uint,int,int*,void> _glGetVertexAttribiv;
+     private static delegate* unmanaged<uint,uint,int,byte*,void> _glPushDebugGroup;
+     private static delegate* unmanaged<void> _glPopDebugGroup;
+     public static bool RenderDocMaterialMarkersEnabled { get; private set; }
+@@ -130,6 +131,7 @@
+         Load(getProcAddress, GLES);
+         _glGetBufferParameteriv = (delegate* unmanaged<int,int,int*,void>)getProcAddress("glGetBufferParameteriv");
+         _glGetBufferSubData = (delegate* unmanaged<int,IntPtr,IntPtr,IntPtr,void>)getProcAddress("glGetBufferSubData");
++        _glGetVertexAttribiv = (delegate* unmanaged<uint,int,int*,void>)getProcAddress("glGetVertexAttribiv");
+         var pushDebugGroup = getProcAddress("glPushDebugGroup");
+         if (pushDebugGroup == IntPtr.Zero) pushDebugGroup = getProcAddress("glPushDebugGroupKHR");
+         var popDebugGroup = getProcAddress("glPopDebugGroup");
+@@ -168,6 +170,13 @@
+         ErrorCheck();
+     }
+ 
++    public static void GetVertexAttribiv(uint index, int parameter, out int value)
++    {
++        fixed (int* valuePtr = &value)
++            _glGetVertexAttribiv(index, parameter, valuePtr);
++        ErrorCheck();
++    }
++
+     private static GlDebugProcKHR DebugCallback = DebugCallbackHandler;
+ 
+     private static void DebugCallbackHandler(int source, int type, uint id, int severity, int length, IntPtr message,
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+@@ -5,6 +5,7 @@
+ using System;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
++using System.Text;
+ using LibreLancer.Graphics.Vertices;
+ 
+ namespace LibreLancer.Graphics.Backends.OpenGL;
+@@ -128,10 +129,45 @@
+             // attribute to stale VAO state versus an out-of-range index span.
+             GL.GetIntegerv(0x85B5, out var boundVao); // GL_VERTEX_ARRAY_BINDING
+             GL.GetIntegerv(0x8895, out var boundElementBuffer); // GL_ELEMENT_ARRAY_BUFFER_BINDING
++            GL.GetIntegerv(0x8B8D, out var currentProgram); // GL_CURRENT_PROGRAM
++            var currentProgramLinked = -1;
++            var currentProgramAttachedShaders = -1;
++            if (currentProgram > 0)
++            {
++                GL.GetProgramiv((uint)currentProgram, GL.GL_LINK_STATUS, out currentProgramLinked);
++                GL.GetProgramiv((uint)currentProgram, 0x8B85, out currentProgramAttachedShaders); // GL_ATTACHED_SHADERS
++            }
++            GL.GetIntegerv(0x8E24, out var transformFeedbackActive); // GL_TRANSFORM_FEEDBACK_ACTIVE
++            GL.GetIntegerv(0x8E23, out var transformFeedbackPaused); // GL_TRANSFORM_FEEDBACK_PAUSED
+             GL.GetBufferParameteriv(GL.GL_ELEMENT_ARRAY_BUFFER, 0x8764, out var boundElementBufferBytes); // GL_BUFFER_SIZE
+             GL.GetBufferParameteriv(GL.GL_ELEMENT_ARRAY_BUFFER, 0x88BC, out var boundElementBufferMapped); // GL_BUFFER_MAPPED
++            var vertexBufferBytes = -1;
++            var vertexBufferMapped = -1;
++            GL.GetIntegerv(0x8894, out var previousArrayBuffer); // GL_ARRAY_BUFFER_BINDING
++            try
++            {
++                GL.BindBuffer(GL.GL_ARRAY_BUFFER, VBO);
++                GL.GetBufferParameteriv(GL.GL_ARRAY_BUFFER, 0x8764, out vertexBufferBytes); // GL_BUFFER_SIZE
++                GL.GetBufferParameteriv(GL.GL_ARRAY_BUFFER, 0x88BC, out vertexBufferMapped); // GL_BUFFER_MAPPED
++            }
++            catch (Exception stateException)
++            {
++                FLLog.Warning("GL", $"Could not read failed draw vertex-buffer state: {stateException.Message}");
++            }
++            finally
++            {
++                GL.BindBuffer(GL.GL_ARRAY_BUFFER, (uint)previousArrayBuffer);
++            }
+             var requestedElementBuffer = glElements?.Handle ?? 0;
+             var endIndex = (long)startIndex + indexElementCount;
++            var vertexAttributes = new StringBuilder();
++            foreach (var element in decl!.Elements)
++            {
++                GL.GetVertexAttribiv((uint)element.Slot, 0x8622, out var enabled); // GL_VERTEX_ATTRIB_ARRAY_ENABLED
++                GL.GetVertexAttribiv((uint)element.Slot, 0x889F, out var attributeBuffer); // GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING
++                if (vertexAttributes.Length > 0) vertexAttributes.Append(';');
++                vertexAttributes.Append(element.Slot).Append(':').Append(enabled).Append('@').Append(attributeBuffer);
++            }
+             var maxIndex = -1;
+             var invalidVertexIndices = -1;
+             if (!GL.GLES && indexElementCount is > 0 and <= 4096 &&
+@@ -157,8 +193,12 @@
+             }
+             FLLog.Error("GL", $"Indexed draw failed ({e.Message}); vao={VAO}, boundVao={boundVao}; " +
+                 $"elementBuffer={requestedElementBuffer}, boundElementBuffer={boundElementBuffer}; " +
++                $"currentProgram={currentProgram}, linked={currentProgramLinked}, attachedShaders={currentProgramAttachedShaders}; " +
++                $"transformFeedbackActive={transformFeedbackActive}, transformFeedbackPaused={transformFeedbackPaused}; " +
++                $"attributes=[{vertexAttributes}]; " +
+                 $"startIndex={startIndex}, indexCount={indexElementCount}, allocatedIndices={glElements?.IndexCount ?? 0}, " +
+                 $"bufferBytes={boundElementBufferBytes}, mapped={boundElementBufferMapped != 0}, " +
++                $"vertexBuffer={VBO}, vertexBufferBytes={vertexBufferBytes}, vertexBufferMapped={vertexBufferMapped}, " +
+                 $"requiredEndByte={endIndex * sizeof(ushort)}, primitive={primitiveType.GLType()}, indexType={GL.GL_UNSIGNED_SHORT}, " +
+                 $"baseVertex={baseVertex}, vertexCount={VertexCount}, maxIndex={maxIndex}, " +
+                 $"maxVertexIndex={(long)baseVertex + maxIndex}, invalidVertexIndices={invalidVertexIndices}, " +
+
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -800,3 +800,4 @@
+ | 2863 | Record SDL3 AudioManager Debug runtime rerun |
+ | 2864 | Log OpenGL index-buffer state on draw failure |
+ | 2865 | Log failing OpenGL index values |
++| 2866 | Log OpenGL vertex-buffer state on draw failure |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -709,3 +709,4 @@
+ client 2863-record-sdl3-audio-manager-rerun.patch
+ client 2864-log-opengl-index-buffer-state-on-draw-failure.patch
+ client 2865-log-failing-opengl-index-values.patch
++client 2866-log-opengl-vertex-buffer-draw-state.patch

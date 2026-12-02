@@ -29,6 +29,7 @@ using LibreLancer.Data.Schema.Pilots;
 using LibreLancer.Data.Schema.RandomMissions;
 using LibreLancer.Data.Schema.Voices;
 using LibreLancer.Data.Schema.Storyline;
+using LibreLancer.Data.Text;
 
 namespace LibreLancer.Data.Schema;
 
@@ -41,7 +42,11 @@ public class FreelancerData
     //Data
     public CameraIni Cameras = null!;
     public InfocardManager Infocards = null!;
+    public SurfaceMapProfile SurfaceProfile = SurfaceMapProfile.Full;
+    public SurfaceMapsIni SurfaceMaps = new();
     public EffectsIni Effects = null!;
+    public JumpEffectsIni JumpEffects = new();
+    public GateTunnelsIni GateTunnels = new();
     public ExplosionsIni Explosions = null!;
     public FuseIni Fuses = null!;
     public EquipmentIni? Equipment;
@@ -57,6 +62,7 @@ public class FreelancerData
     public GoodsIni? Goods;
     public MarketsIni? Markets;
     public GraphIni Graphs = null!;
+    public LightAnimIni LightAnimations = new();
     public TexturePanels EffectShapes = null!;
     public MouseIni Mouse = null!;
     public AsteroidArchIni Asteroids = null!;
@@ -77,6 +83,19 @@ public class FreelancerData
     public NavmapIni? Navmap = null!; //Extension
     public NPCShipIni? NPCShips;
     public PilotsIni Pilots = null!;
+
+    // Discovery renamed several retail snake_case files to CamelCase without
+    // underscores (pilots_story.ini -> PilotsStory.ini). The VFS is
+    // case-insensitive but not underscore-insensitive, so prefer the Discovery
+    // name and fall back to the retail one.
+    private string? DataFile(string discovery, string retail)
+    {
+        var preferred = Freelancer.DataPath + discovery;
+        if (VFS.FileExists(preferred))
+            return preferred;
+        var fallback = Freelancer.DataPath + retail;
+        return VFS.FileExists(fallback) ? fallback : null;
+    }
     public StateGraphDb StateGraphDb = null!;
     public KeymapIni Keymap = null!;
     public KeyListIni KeyList = null!;
@@ -137,11 +156,20 @@ public class FreelancerData
 
         var stringPool = new IniStringPool();
 
+        // Extracted JSON texts overlay the DLL strings; a partial language keeps
+        // the untranslated entries from the fallback language and the DLLs.
+        JsonTextResources.Apply(VFS, Freelancer.Resources);
         Infocards = new InfocardManager(Freelancer.Resources);
 
         List<Action> tasks = [];
 
         void Run(Action a) => tasks.Add(a);
+
+        Run(() =>
+        {
+            SurfaceMaps = new SurfaceMapsIni();
+            SurfaceMaps.Load(Freelancer.SurfaceMapPaths, VFS, Freelancer.DataPath, stringPool, SurfaceProfile);
+        });
 
         Run(() =>
         {
@@ -170,9 +198,10 @@ public class FreelancerData
         Run(() =>
         {
             SpecificNPCs = new SpecificNPCIni();
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\specific_npc.ini"))
+            var specificNpc = DataFile("MISSIONS\\SpecificNpc.ini", "MISSIONS\\specific_npc.ini");
+            if (specificNpc != null)
             {
-                SpecificNPCs.AddFile(Freelancer.DataPath + "MISSIONS\\specific_npc.ini", VFS, stringPool);
+                SpecificNPCs.AddFile(specificNpc, VFS, stringPool);
             }
         });
         Run(() =>
@@ -184,18 +213,22 @@ public class FreelancerData
         Run(() =>
         {
             Universe = new UniverseIni(Freelancer.UniversePath!, this, stringPool);
+            FLLog.Debug("Universe",
+                $"path={Freelancer.UniversePath}; backing={VFS.GetBackingFileName(Freelancer.UniversePath!)}; bases={Universe.Bases.Count}; systems={Universe.Systems.Count}");
         });
         //Pilots
         Run(() =>
         {
             Pilots = new PilotsIni();
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_population.ini"))
+            var population = DataFile("MISSIONS\\PilotsPopulation.ini", "MISSIONS\\pilots_population.ini");
+            if (population != null)
             {
-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_population.ini", VFS, stringPool);
+                Pilots.AddFile(population, VFS, stringPool);
             }
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_story.ini"))
+            var story = DataFile("MISSIONS\\PilotsStory.ini", "MISSIONS\\pilots_story.ini");
+            if (story != null)
             {
-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_story.ini", VFS, stringPool);
+                Pilots.AddFile(story, VFS, stringPool);
             }
         });
         //Graphs
@@ -204,6 +237,14 @@ public class FreelancerData
             Graphs = new GraphIni();
             foreach (var g in Freelancer.GraphPaths)
                 Graphs.AddGraphIni(g, VFS, stringPool);
+        });
+        Run(() =>
+        {
+            const string lightAnimPath = "FX\\lightanim.ini";
+            var path = Freelancer.DataPath + lightAnimPath;
+            LightAnimations = new LightAnimIni();
+            if (VFS.FileExists(path))
+                LightAnimations.Load(path, VFS, stringPool);
         });
         //Shapes
         Run(() =>
@@ -218,6 +259,13 @@ public class FreelancerData
             Effects = new EffectsIni();
             foreach (var fx in Freelancer.EffectPaths)
                 Effects.AddIni(fx, VFS, stringPool);
+        });
+        Run(() =>
+        {
+            if (Freelancer.JumpEffectsPath is { } jumpEffectsPath && VFS.FileExists(jumpEffectsPath))
+                JumpEffects.Load(jumpEffectsPath, VFS, stringPool);
+            if (Freelancer.GateTunnelsPath is { } gateTunnelsPath && VFS.FileExists(gateTunnelsPath))
+                GateTunnels.Load(gateTunnelsPath, VFS, stringPool);
         });
         Run(() =>
         {
@@ -290,9 +338,10 @@ public class FreelancerData
         });
         Run(() =>
         {
-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\voice_properties.ini"))
+            var voice = DataFile("MISSIONS\\VoiceProperties.ini", "MISSIONS\\voice_properties.ini");
+            if (voice != null)
             {
-                MsnVoiceProps.AddIni(Freelancer.DataPath + "MISSIONS\\voice_properties.ini", VFS, stringPool);
+                MsnVoiceProps.AddIni(voice, VFS, stringPool);
             }
         });
         Run(() =>
@@ -373,7 +422,11 @@ public class FreelancerData
         Run(() =>
         {
             FactionProps = new FactionPropIni();
-            FactionProps.AddFile(Freelancer.DataPath + "missions\\faction_prop.ini", VFS, stringPool);
+            var factionProp = DataFile("missions\\FactionProp.ini", "missions\\faction_prop.ini");
+            if (factionProp != null)
+            {
+                FactionProps.AddFile(factionProp, VFS, stringPool);
+            }
         });
         Run(() =>
         {

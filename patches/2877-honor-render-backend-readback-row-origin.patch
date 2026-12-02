@@ -1,0 +1,171 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/IRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/IRenderContext.cs
+@@ -56,6 +56,9 @@
+ 
+     string GetRenderer();
+ 
++    /// <summary>True when backbuffer readback rows are returned from bottom to top.</summary>
++    bool ReadbackIsBottomUp { get; }
++
+     void MakeCurrent(IntPtr sdlWindow);
+     void SwapWindow(IntPtr sdlWindow, bool vsync, bool fullscreen);
+     void ReadBackbuffer(Span<Bgra8> pixels, int width, int height);
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
+@@ -12,6 +12,7 @@
+     private bool disposed;
+ 
+     public bool SupportsWireframe => !GL.GLES;
++    public bool ReadbackIsBottomUp => true;
+     public bool SupportsGpuTimerQueries => GLExtensions.TimerQuery;
+     public IGpuTimerQuery? CreateGpuTimerQuery() => SupportsGpuTimerQueries ? new GLGpuTimerQuery() : null;
+ 
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+@@ -45,6 +45,7 @@
+     private bool disposed;
+ 
+     public AntialiasMode MaxAntialias => AntialiasMode.SMAAUltra;
++    public bool ReadbackIsBottomUp => false;
+     // The selected SDL_GPU driver is Vulkan, whose required minimum sampler
+     // anisotropy limit is 16. SDL_GPU enables samplerAnisotropy by default.
+     public int MaxAnisotropy => 16;
+--- a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
+@@ -9,6 +9,7 @@
+ {
+     public void Dispose() { }
+ 
++    public bool ReadbackIsBottomUp => false;
+     public AntialiasMode MaxAntialias => AntialiasMode.SMAAUltra;
+     public int MaxAnisotropy => 0;
+     public int AnisotropyLevel { get; set; }
+--- a/src/LibreLancer.Base/Graphics/RenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/RenderContext.cs
+@@ -318,6 +318,9 @@
+             throw new ArgumentException($"Backbuffer requires {required} pixels, but the buffer has {pixels.Length}", nameof(pixels));
+         impl.ReadBackbuffer(pixels[..required], width, height);
+     }
++
++    /// <summary>Whether backbuffer rows are returned bottom-up by the active graphics backend.</summary>
++    public bool ReadbackIsBottomUp => impl.ReadbackIsBottomUp;
+ 
+     public Renderer2D Renderer2D { get; }
+ 
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -383,7 +383,7 @@
+             }
+ 
+ 			FLLog.Info("Screenshot", $"Read back {width}x{height} frame to {filename}");
+-			Screenshots.Save(filename, width, height, data);
++			Screenshots.Save(filename, width, height, data, RenderContext.ReadbackIsBottomUp);
+ 		}
+     }
+ }
+--- a/src/LibreLancer/ScreenshotManager.cs
++++ b/src/LibreLancer/ScreenshotManager.cs
+@@ -35,10 +35,10 @@
+ 			g.Screenshot(Path.Combine(screenshotdir, name + ".png"));
+ 		}
+ 
+-        public void Save(string filename, int width, int height, Bgra8[] data) => Task.Run(() =>
++        public void Save(string filename, int width, int height, Bgra8[] data, bool flipRows) => Task.Run(() =>
+         {
+             using var output = File.Create(filename);
+-            ImageLib.PNG.Save(output, width, height, data, true);
++            ImageLib.PNG.Save(output, width, height, data, flipRows);
+         });
+ 	}
+ }
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -2059,9 +2059,18 @@
+ Shadervarianten. Der deterministische Capture meldet `fade active=False`; die
+ Desktop-Aufnahme zeigt den beleuchteten Planeten, das Spielerschiff, HUD, Nebel
+ und Verkehr. Der Lauf blieb bis zum manuellen Beenden ohne SDL3-Rendererfehler.
+-Eine gleich konfigurierte OpenGL-Gegenprobe scheiterte in Hi02 an
+-`GL_INVALID_OPERATION in glDrawElements` und ist daher kein gültiger Bildvergleich.
+-Beleg und Einschränkungen:
+-[SDL_GPU Material-State Runtime-Fix](evidence/renderer/sdlgpu-material-state-runtime-fix-20261101.md).
+-Weitere Retail-Szenen, OpenGL-Vergleich und zusätzliche GPU-Treiber sind noch
+-abzunehmen.
++Die frühere OpenGL-Gegenprobe scheiterte in Hi02 an
++`GL_INVALID_OPERATION in glDrawElements`; Patch 2873 korrigiert das fehlende
++Sampler-Mapping für kombinierte SampledImage-Ressourcen, und der anschließende
++OpenGL-Lauf erreichte Hi02 ohne diesen Fehler. Patch 2876 ergänzt die lokalen
++Shadercompiler- und DXC-Dateien als inkrementelle Shader-Target-Eingaben. Das
++verhindert veraltete Base-Bundles, die zuvor beim SDL_GPU/Vulkan-Start wegen
++fehlender Uniformblock-Metadaten abbrachen. Ein erneuter NAP-only SDL_GPU-Lauf
++erreicht Hi02 und erzeugt einen festen 1920×1080-Capture. Patch 2877 korrigiert
++dessen PNG-Zeilenorientierung: GL-Readback ist bottom-up, SDL_GPU-Readback
++top-down. Die vorherige gemeinsame Flip-Regel hatte nur SDL_GPU-Screenshots
++vertikal gespiegelt. Beleg und Einschränkungen:
++[SDL_GPU Material-State Runtime-Fix](evidence/renderer/sdlgpu-material-state-runtime-fix-20261101.md)
++und [NAP Hi02 Readback](evidence/renderer/sdl-gpu-nap-hi02-readback-20261101.md).
++Der Capture ist kein pixelgenauer OpenGL/Vulkan-Qualitätsvergleich. Weitere
++Retail-Szenen und zusätzliche GPU-Treiber sind noch abzunehmen.
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-nap-hi02-readback-20261101.md
+@@ -0,0 +1,47 @@
++# SDL_GPU NAP Hi02 runtime and screenshot readback (2026-11-01)
++
++The existing NAP-only client profile under
++`Data/NAP/QA/sdlgpu-space-frame-20261101/client.ini` points to the application
++snapshot at
++`Data/NAP/.runtime-test-stage/bloom-framegraph-20261031/application`. The
++active manifest was verified with `Nexus.Packaging.Cli verify-active` before
++each launch. The package and QA inputs remain under `Data/NAP/`.
++
++## Shader bundle rebuild dependency
++
++The first SDL_GPU/Vulkan run aborted while constructing the Debug overlay with
++`Size-aware SDL_GPU uniform blocks require version-3 shader metadata`. The
++engine project had newer shader bundles, but Base's embedded bundles predated
++the shader compiler metadata and were still stale. `Shader.targets` tracked
++shader source dependencies but not the local compiler toolchain. Patch 2876 now
++includes the compiler output directory and available DXC binary as incremental
++inputs. Rebuilding `LibreLancer.Base` regenerated its bundles without changing
++shader source files. The subsequent Debug client build completed 22 projects
++with zero errors.
++
++The failing run is preserved in
++`Data/NAP/QA/sdlgpu-space-frame-20261101/runtime-2875-sdlgpu-hi02.log`.
++The fixed run reached `Entering system Hi02` and paused after loading in
++`runtime-2876-sdlgpu-hi02.log`.
++
++## Backend-specific screenshot row order
++
++A deterministic 1920×1080 screenshot was captured after the corrected SDL_GPU
++run entered Hi02. The initial PNG appeared vertically inverted relative to the
++OpenGL capture. The live scene itself was not upside down: OpenGL `ReadPixels`
++returns bottom-up rows, while the SDL_GPU presentation target readback returns
++top-down rows. The screenshot writer had always flipped rows. Patch 2877 exposes
++the row order through `RenderContext` and flips only bottom-up readbacks.
++
++The corrected image
++[`runtime-2877-sdlgpu-hi02.png`](../../../../Data/NAP/QA/sdlgpu-space-frame-20261101/runtime-2877-sdlgpu-hi02.png)
++shows the HUD in its expected arrangement: navigation display at the top,
++target list at bottom left, and equipment panel at bottom right. Its paired
++runtime log is
++[`runtime-2877-sdlgpu-hi02.log`](../../../../Data/NAP/QA/sdlgpu-space-frame-20261101/runtime-2877-sdlgpu-hi02.log).
++The earlier vertically flipped capture is retained as
++`Data/NAP/QA/sdlgpu-space-frame-20261101/runtime-2876-sdlgpu-hi02.png`.
++
++This confirms a full NAP-backed Hi02 frame on SDL3/Vulkan and the screenshot
++readback orientation. It is not a pixel-matched OpenGL/Vulkan quality A/B and
++does not complete retail material, feature, GPU-driver, or platform parity.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -812,3 +812,4 @@
+ | 2874 | Record required render-pass write validation as complete in the roadmap |
+ | 2875 | Use SDL3 IOStream for client input-map reads and writes |
+ | 2876 | Rebuild shader bundles when the compiler toolchain changes |
++| 2877 | Preserve backend-specific screenshot readback row orientation |
+--- a/patches/series
++++ b/patches/series
+@@ -720,3 +720,4 @@
+ client 2874-record-render-pass-required-write-completion.patch
+ client 2875-use-sdl3-iostream-for-input-mappings.patch
+ client 2876-track-shader-toolchain-incremental-inputs.patch
++client 2877-honor-render-backend-readback-row-origin.patch

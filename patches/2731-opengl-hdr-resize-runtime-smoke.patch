@@ -1,0 +1,203 @@
+From: Lancer Nexus
+Subject: [PATCH 2731] Verify HDR MSAA across target sizes
+
+Extend the native OpenGL probe so the HDR multisample resolve and ACES
+tone-map checks cover every even and odd render-target extent. Refresh the
+renderer allocation audit and test evidence.
+
+--- a/src/lancer/GLRenderTargetResizeSmoke.cs
++++ b/src/lancer/GLRenderTargetResizeSmoke.cs
+@@ -164,43 +164,49 @@
+ 
+         private void CheckHdrMsaaToneMap(Bgra8[] pixels)
+         {
+-            using var target = new AntialiasTarget(RenderContext, 128, 96,
+-                AntialiasMode.MSAA2x, hdrOutput: true);
+-            if (target.Samples != 2 || !target.HasColor || !target.HasDepth || target.HasStencil ||
+-                !target.HdrOutputEnabled ||
+-                target.MultisampleStorageFormat != SystemRenderAttachmentFormat.Rgba16Float)
+-                throw new InvalidOperationException(
+-                    $"HDR MSAA target contract failed: samples={target.Samples}, " +
+-                    $"format={target.MultisampleStorageFormat}, color={target.HasColor}, " +
+-                    $"depth={target.HasDepth}, stencil={target.HasStencil}.");
+-
+-            RenderContext.RenderTarget = target;
+-            RenderContext.ColorWrite = true;
+-            RenderContext.ClearColor = hdrClearColor;
+-            RenderContext.ClearAll();
+-            RenderContext.RenderTarget = null;
+-
+-            // A magenta sentinel proves the tone-map pass replaced the backbuffer.
+-            RenderContext.ColorWrite = true;
+-            RenderContext.ClearColor = Color4.Magenta;
+-            RenderContext.ClearColorOnly();
+-            target.BlitToScreen(Point.Zero);
+-            RenderContext.ReadBackbuffer(pixels, 128, 96);
+-
+-            var row = 48 * 128;
+-            var dark = pixels[row + 32];
+-            var center = pixels[row + 64];
+-            var bright = pixels[row + 96];
+-            if (dark.R is < 151 or > 156 || center.R is < 151 or > 156 || bright.R is < 151 or > 156 ||
+-                dark.G != dark.R || dark.B != dark.R || center.G != center.R || center.B != center.R ||
+-                bright.G != bright.R || bright.B != bright.R || dark.A != 255 || center.A != 255 || bright.A != 255)
+-                throw new InvalidOperationException(
+-                    $"HDR MSAA tone-map failed: dark=({dark.R},{dark.G},{dark.B},{dark.A}), " +
+-                    $"center=({center.R},{center.G},{center.B},{center.A}), " +
+-                    $"bright=({bright.R},{bright.G},{bright.B},{bright.A}).");
+-
+-            Console.WriteLine($"HDR MSAA tone-map 128x96: dark={dark.R}, center={center.R}, bright={bright.R}.");
+-            RenderContext.CompletePendingGpuWork();
++            foreach (var (width, height, _, _) in cases)
++            {
++                using var target = new AntialiasTarget(RenderContext, width, height,
++                    AntialiasMode.MSAA2x, hdrOutput: true);
++                if (target.Samples != 2 || !target.HasColor || !target.HasDepth || target.HasStencil ||
++                    !target.HdrOutputEnabled ||
++                    target.MultisampleStorageFormat != SystemRenderAttachmentFormat.Rgba16Float)
++                    throw new InvalidOperationException(
++                        $"HDR MSAA target contract failed at {width}x{height}: samples={target.Samples}, " +
++                        $"format={target.MultisampleStorageFormat}, color={target.HasColor}, " +
++                        $"depth={target.HasDepth}, stencil={target.HasStencil}.");
++
++                RenderContext.RenderTarget = target;
++                RenderContext.ColorWrite = true;
++                RenderContext.ClearColor = hdrClearColor;
++                RenderContext.ClearAll();
++                RenderContext.RenderTarget = null;
++
++                // A magenta sentinel proves the tone-map pass replaced the backbuffer.
++                RenderContext.ColorWrite = true;
++                RenderContext.ClearColor = Color4.Magenta;
++                RenderContext.ClearColorOnly();
++                target.BlitToScreen(Point.Zero);
++                RenderContext.ReadBackbuffer(pixels, 128, 96);
++
++                var row = (96 - height / 2) * 128;
++                var dark = pixels[row + width / 4];
++                var center = pixels[row + width / 2];
++                var bright = pixels[row + width * 3 / 4];
++                if (dark.R is < 151 or > 156 || center.R is < 151 or > 156 || bright.R is < 151 or > 156 ||
++                    dark.G != dark.R || dark.B != dark.R || center.G != center.R || center.B != center.R ||
++                    bright.G != bright.R || bright.B != bright.R || dark.A != 255 || center.A != 255 || bright.A != 255)
++                    throw new InvalidOperationException(
++                        $"HDR MSAA tone-map failed at {width}x{height}: " +
++                        $"dark=({dark.R},{dark.G},{dark.B},{dark.A}), " +
++                        $"center=({center.R},{center.G},{center.B},{center.A}), " +
++                        $"bright=({bright.R},{bright.G},{bright.B},{bright.A}), " +
++                        $"target={width}x{height}, sampled-row={96 - height / 2}.");
++
++                Console.WriteLine($"HDR MSAA tone-map {width}x{height}: " +
++                                  $"dark={dark.R}, center={center.R}, bright={bright.R}.");
++                RenderContext.CompletePendingGpuWork();
++            }
+         }
+     }
+ }
+
+--- a/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
++++ b/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
+@@ -33,17 +33,28 @@
+ This exercises actual MSAA edge coverage and resolve averaging rather than
+ only a uniform clear.
+ 
+-After the LDR resize sequence, a 2x HDR target checked RGBA16F multisample
+-storage, color resolve, and the production ACES tone-map pass. The sRGB clear
+-value 0.5 was read back from the linear HDR scene as 0.2140; the backbuffer
+-returned grayscale 154 at three positions after tone mapping. The test first
+-cleared the backbuffer magenta, so the readback confirms that tone mapping
+-replaced it. GPU work was drained before disposing each target. All checks
+-passed and the process exited with code 0.
++After the LDR sequence, four 2x HDR targets at the same sizes checked RGBA16F
++multisample storage, color resolve, and the production ACES tone-map pass. The
++sRGB clear value 0.5 was read back from the linear HDR scene as 0.2140; the
++backbuffer returned grayscale 154 at three positions after tone mapping at
++every size. The test first cleared the backbuffer magenta, so the readback
++confirms that tone mapping replaced it. GPU work was drained before disposing
++each target. All checks passed and the process exited with code 0.
+ 
+ This exercises actual SDL window resize, allocation, framebuffer completeness,
+ LDR edge coverage, LDR and HDR color resolve, HDR tone mapping, readback, target
+ replacement, and GPU completion on one Mesa/Intel driver. It does not inject
+ hardware allocation failure, exercise the full `SystemRenderer` frame graph,
+-test HDR resizing at multiple dimensions, or establish behavior on other
+-drivers.
++or establish behavior on other drivers.
++
++The related graph scheduling and renderer-target lifecycle regressions also
++passed: 48 tests across `SystemRenderPassGraphTests`,
++`RendererTargetResourcesTests`, and `RenderResourceScopeTests` using
++`EnableClusterIntegration=true`. Those tests verify graph dependencies,
++fallback plumbing, replacement ordering, and cleanup behavior; they are not a
++full `SystemRenderer` scene run.
++
++The separate `RendererColorSpaceTests` suite passed all 10 tests with the same
++cluster-enabled Release test configuration. This confirms the CPU transfer
++helpers and color-space contracts; it does not settle the remaining
++real-material and retail-scene color comparisons in the renderer roadmap.
+
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -218,14 +218,15 @@
+ ordering, retry state preservation, and a non-closing GPU-retirement drain.
+ Native GL resize/resolve and hardware failure injection remain outstanding.
+ 
+-Patch 2728 adds an asset-free runtime probe that uses the production
+-`AntialiasTarget` on OpenGL 4.6/Mesa 25.2.8 with Intel Iris Xe. Four successive
+-2x targets at even and odd sizes passed color/depth checks, default-framebuffer
+-resolve with a known half-pixel coverage edge, edge-pixel readback, and an
+-explicit GPU-completion drain before disposal. This verifies resolve averaging
+-on one native driver path without NAP assets. It does not test full
+-`SystemRenderer` execution, actual window resize, hardware allocation failure,
+-HDR format resolution, or another driver. See
++Patches 2728–2731 add an asset-free runtime probe that uses the production
++`AntialiasTarget` on OpenGL 4.6/Mesa 25.2.8 with Intel Iris Xe. The live SDL
++window resized through 160x120 and 95x71 and returned to 128x96. Four
++successive 2x LDR and four 2x HDR targets at even and odd sizes passed
++color/depth checks, default-framebuffer resolve, edge coverage, ACES tone-map
++pixel readback, and an explicit GPU-completion drain before disposal. This
++verifies resize and resolve behavior on one native driver path without NAP
++assets. It does not test full `SystemRenderer` execution, hardware allocation
++failure, or another driver. See
+ [`OpenGL MSAA resize and resolve smoke`](render-target-msaa-resize-smoke-20261031.md).
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -660,8 +660,9 @@
+    erwarteten Grauwert 154. Das prüft den HDR-Ausgabepfad auf diesem Treiber,
+    aber nicht mehrere HDR-Resize-Größen. Ein echter SDL-Fensterlauf wechselte
+    128×96 → 160×120 → 95×71 → 128×96 und bestätigte jede Drawable-Größe vor den
+-   Renderzielprüfungen. `SystemRenderer`-Framegraph, Hardware-Fehlerinjektion und native GPU-
+-   Retirement-Laufzeit bleiben offen. Weitere Subressourcen wie Mip-/Layer-
++   Renderzielprüfungen. Die HDR-/ACES-Prüfung lief ebenfalls an allen vier
++   Zielgrößen. `SystemRenderer`-Framegraph, Hardware-Fehlerinjektion und native
++   GPU-Retirement-Laufzeit bleiben offen. Weitere Subressourcen wie Mip-/Layer-
+    Bereiche sind ebenfalls nicht abgedeckt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 567 Client entries, five Protocol patches and two
++The active series contains 568 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -665,3 +665,4 @@
+ | 2728 | Add native OpenGL MSAA resize and resolve smoke |
+ | 2729 | Verify OpenGL HDR MSAA resolve and tone mapping in the native smoke |
+ | 2730 | Verify actual SDL window resizing in the OpenGL render-target smoke |
++| 2731 | Verify HDR MSAA and tone mapping across target resize sizes |
+
+--- a/patches/series
++++ b/patches/series
+@@ -573,3 +573,4 @@
+ client 2728-opengl-msaa-resize-resolve-smoke.patch
+ client 2729-opengl-msaa-hdr-tone-map-smoke.patch
+ client 2730-opengl-window-resize-runtime-smoke.patch
++client 2731-opengl-hdr-resize-runtime-smoke.patch

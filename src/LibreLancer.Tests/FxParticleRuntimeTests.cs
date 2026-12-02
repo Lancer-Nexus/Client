@@ -66,4 +66,20 @@ public class FxParticleRuntimeTests
         Assert.Equal(0, instance.Buffer.GetCount(0));
         Assert.False(instance.TryGetChildEffect(0, particleId, out _));
     }
+
+    [Fact]
+    public void ChildParticleScratchSetIsReusedAndClearedBetweenAppearances()
+    {
+        var emitter = new FxCubeEmitter("cube") { InitialParticles = 1 };
+        emitter.InitLifeSpan = new(1);
+        var effect = CreateEffect(emitter, new FxParticleAppearance("particle"));
+        var instance = CreateInstance(effect);
+
+        var first = instance.BeginChildParticleUpdate();
+        first.Add(17);
+        var second = instance.BeginChildParticleUpdate();
+
+        Assert.Same(first, second);
+        Assert.Empty(second);
+    }
 }

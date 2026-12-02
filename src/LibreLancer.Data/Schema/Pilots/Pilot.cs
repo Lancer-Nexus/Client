@@ -29,4 +29,5 @@ public partial class Pilot
     [Entry("formation_id")] public string? FormationId;
     [Entry("repair_id")] public string? RepairId;
     [Entry("job_id")] public string? JobId;
+    [Entry("thumb")] public string? Thumb;
 }

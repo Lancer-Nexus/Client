@@ -23,9 +23,9 @@ public partial class Star
     [Entry("spines")]
     public string? Spines;
     [Entry("intensity_fade_in")]
-    public int IntensityFadeIn;
+    public float? IntensityFadeIn;
     [Entry("intensity_fade_out")]
-    public int IntensityFadeOut;
+    public float? IntensityFadeOut;
     [Entry("zone_occlusion_fade_in")]
     public float? ZoneOcclusionFadeIn;
     [Entry("zone_occlusion_fade_out")]

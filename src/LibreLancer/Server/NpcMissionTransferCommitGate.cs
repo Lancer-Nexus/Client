@@ -10,7 +10,7 @@ internal static class NpcMissionTransferCommitGate
     {
         if (transferId == Guid.Empty || string.IsNullOrWhiteSpace(targetInstanceId) ||
             import is not { Imported: true } || import.TransferId != transferId ||
-            import.LeaseVersion < 0 || import.LeaseVersion == long.MaxValue ||
+            import.LeaseVersion <= 0 || import.LeaseVersion == long.MaxValue ||
             snapshot.TransferId != transferId || snapshot.MissionRuntimeId != transferId ||
             !string.Equals(snapshot.TargetSystemId, import.TargetSystemId, StringComparison.OrdinalIgnoreCase) ||
             status.TransferId != transferId ||

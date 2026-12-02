@@ -31,6 +31,11 @@ internal class NullGame : IGame
     {
     }
 
+    public void SetWindowSizeForSmoke(int width, int height) => throw new NotSupportedException("The null backend has no window to resize.");
+    public string GetWindowSizeForSmoke() => throw new NotSupportedException("The null backend has no window state.");
+    public void SetWindowMinimizedForSmoke(bool minimized) => throw new NotSupportedException("The null backend has no window to minimize.");
+    public bool IsWindowMinimizedForSmoke() => throw new NotSupportedException("The null backend has no window state.");
+
     public ScreenshotSaveHandler? OnScreenshotSave { get; set; }
 
     public bool RelativeMouseMode { get; set; }
@@ -102,6 +107,10 @@ internal class NullGame : IGame
     public double TimerTick => TotalTime;
     public double RenderFrequency => 60.0;
     public double FrameTime => 1 / 60.0;
+    public double FrameWorkTime => 1 / 60.0;
+    public double FrameUpdateTime => 1 / 120.0;
+    public double FrameDrawEndTime => 1 / 120.0;
+    public double FrameInterval => 1 / 60.0;
     public string? Renderer => "NULL";
     public RenderContext RenderContext { get; set; } = new(new NullRenderContext());
     public Mouse Mouse { get; set; } = new Mouse();

@@ -1,0 +1,213 @@
+diff --git a/src/LibreLancer/Render/Materials/BasicMaterial.cs b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+index 9bddaf956..510736f6a 100644
+--- a/src/LibreLancer/Render/Materials/BasicMaterial.cs
++++ b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+@@ -51,12 +51,12 @@ namespace LibreLancer.Render.Materials
+         private bool shadowTextureBound;
+         private float activeSurfaceNormalStrength;
+         private volatile bool surfaceNormalLoadFailed;
+-        private int surfaceImageLoadState;
+-        private long nextSurfaceImageAttempt;
++        private readonly SurfaceImageRetryGate normalImageRetry = new();
++        private readonly SurfaceImageRetryGate roughnessImageRetry = new();
++        private readonly SurfaceImageRetryGate metallicImageRetry = new();
+         private volatile bool surfaceRoughnessLoadFailed;
+         private volatile bool surfaceMetallicLoadFailed;
+-        private int surfaceRoughnessLoadState;
+-        private int surfaceMetallicLoadState;
++
+         public string Type;
+ 
+         public Color4 Dc = Color4.White;
+@@ -589,45 +589,38 @@ namespace LibreLancer.Render.Materials
+             return null;
+         }
+ 
+-        private int GetSurfacePbrLoadState(SurfacePbrMapKind kind) =>
+-            kind == SurfacePbrMapKind.Roughness ? Volatile.Read(ref surfaceRoughnessLoadState) : Volatile.Read(ref surfaceMetallicLoadState);
++        private SurfaceImageRetryGate GetSurfacePbrRetryGate(SurfacePbrMapKind kind) =>
++            kind == SurfacePbrMapKind.Roughness ? roughnessImageRetry : metallicImageRetry;
+ 
+         private bool GetSurfacePbrLoadFailed(SurfacePbrMapKind kind) =>
+             kind == SurfacePbrMapKind.Roughness ? surfaceRoughnessLoadFailed : surfaceMetallicLoadFailed;
+ 
+-        private void SetSurfacePbrLoadState(SurfacePbrMapKind kind, int value)
+-        {
+-            if (kind == SurfacePbrMapKind.Roughness) Volatile.Write(ref surfaceRoughnessLoadState, value);
+-            else Volatile.Write(ref surfaceMetallicLoadState, value);
+-        }
+-
+         private void SetSurfacePbrLoadFailed(SurfacePbrMapKind kind)
+         {
+             if (kind == SurfacePbrMapKind.Roughness) surfaceRoughnessLoadFailed = true;
+             else surfaceMetallicLoadFailed = true;
++            GetSurfacePbrRetryGate(kind).Failed();
+         }
+ 
+         private void QueueSurfacePbrImageLoad(ResourceManager library, SurfaceTextureReference reference,
+             SurfacePbrMapKind kind)
+         {
+-            if (GetSurfacePbrLoadState(kind) != 0 || Environment.TickCount64 < Volatile.Read(ref nextSurfaceImageAttempt))
+-                return;
+-            SetSurfacePbrLoadState(kind, 1);
++            var retryGate = GetSurfacePbrRetryGate(kind);
++            if (!retryGate.TryBegin(Environment.TickCount64)) return;
+             _ = Task.Run(() => {
+                 SurfaceImageLease? image = null;
+                 try {
+                     image = library.SurfaceImages.TryAcquire(reference);
+                     if (image == null) {
+-                        Volatile.Write(ref nextSurfaceImageAttempt, Environment.TickCount64 + 1000);
+-                        SetSurfacePbrLoadState(kind, 0);
++                        retryGate.RetryAfter(Environment.TickCount64 + 1000);
+                     } else {
+                         image.Dispose();
+                         image = null;
+-                        SetSurfacePbrLoadState(kind, 2);
++                        retryGate.Loaded();
+                     }
+                 } catch (Exception ex) {
+                     SetSurfacePbrLoadFailed(kind);
+-                    SetSurfacePbrLoadState(kind, 3);
++                    retryGate.Failed();
+                     FLLog.Warning("Surface", $"Unable to preload {kind.ToString().ToLowerInvariant()} map for {DtSampler}: {ex.Message}");
+                 } finally {
+                     image?.Dispose();
+@@ -654,7 +647,7 @@ namespace LibreLancer.Render.Materials
+                     if (cpuImage != null) {
+                         activeSurfaceNormal = gpuCache.TryAcquire(reference, cpuImage);
+                     } else {
+-                        Interlocked.CompareExchange(ref surfaceImageLoadState, 0, 2);
++                        normalImageRetry.RetryFromResidentCache();
+                         QueueSurfaceImageLoad(library, reference);
+                     }
+                 }
+@@ -671,24 +664,21 @@ namespace LibreLancer.Render.Materials
+ 
+         private void QueueSurfaceImageLoad(ResourceManager library, SurfaceTextureReference reference)
+         {
+-            if (Volatile.Read(ref surfaceImageLoadState) != 0 || Environment.TickCount64 < Volatile.Read(ref nextSurfaceImageAttempt))
+-                return;
+-            if (Interlocked.CompareExchange(ref surfaceImageLoadState, 1, 0) != 0) return;
++            if (!normalImageRetry.TryBegin(Environment.TickCount64)) return;
+             _ = Task.Run(() => {
+                 SurfaceImageLease? image = null;
+                 try {
+                     image = library.SurfaceImages.TryAcquire(reference);
+                     if (image == null) {
+-                        Volatile.Write(ref nextSurfaceImageAttempt, Environment.TickCount64 + 1000);
+-                        Volatile.Write(ref surfaceImageLoadState, 0);
++                        normalImageRetry.RetryAfter(Environment.TickCount64 + 1000);
+                     } else {
+                         image.Dispose();
+                         image = null;
+-                        Volatile.Write(ref surfaceImageLoadState, 2);
++                        normalImageRetry.Loaded();
+                     }
+                 } catch (Exception ex) {
+                     surfaceNormalLoadFailed = true;
+-                    Volatile.Write(ref surfaceImageLoadState, 3);
++                    normalImageRetry.Failed();
+                     FLLog.Warning("Surface", $"Unable to preload normal map for {DtSampler}: {ex.Message}");
+                 } finally {
+                     image?.Dispose();
+diff --git a/src/LibreLancer/Resources/SurfaceImageRetryGate.cs b/src/LibreLancer/Resources/SurfaceImageRetryGate.cs
+new file mode 100644
+index 000000000..000000000
+--- /dev/null
++++ b/src/LibreLancer/Resources/SurfaceImageRetryGate.cs
+@@ -0,0 +1,27 @@
++using System.Threading;
++
++namespace LibreLancer.Resources;
++
++/// <summary>Per-channel retry gate for asynchronous supplemental texture reads.</summary>
++internal sealed class SurfaceImageRetryGate
++{
++    private int state;
++    private long retryAfter;
++
++    public bool TryBegin(long now)
++    {
++        if (now < Volatile.Read(ref retryAfter)) return false;
++        return Interlocked.CompareExchange(ref state, 1, 0) == 0;
++    }
++
++    public void RetryAfter(long timestamp)
++    {
++        Volatile.Write(ref retryAfter, timestamp);
++        Volatile.Write(ref state, 0);
++    }
++
++    public void Loaded() => Volatile.Write(ref state, 2);
++    public void Failed() => Volatile.Write(ref state, 3);
++
++    public void RetryFromResidentCache() => Interlocked.CompareExchange(ref state, 0, 2);
++}
+diff --git a/src/LibreLancer.Tests/SurfaceImageRetryGateTests.cs b/src/LibreLancer.Tests/SurfaceImageRetryGateTests.cs
+new file mode 100644
+index 000000000..000000000
+--- /dev/null
++++ b/src/LibreLancer.Tests/SurfaceImageRetryGateTests.cs
+@@ -0,0 +1,55 @@
++using System.Threading.Tasks;
++using LibreLancer.Resources;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public sealed class SurfaceImageRetryGateTests
++{
++    [Fact]
++    public void RetryBackoffIsIndependentPerChannel()
++    {
++        var roughness = new SurfaceImageRetryGate();
++        var metallic = new SurfaceImageRetryGate();
++
++        Assert.True(roughness.TryBegin(100));
++        roughness.RetryAfter(1100);
++
++        Assert.False(roughness.TryBegin(500));
++        Assert.True(metallic.TryBegin(500));
++        Assert.True(roughness.TryBegin(1100));
++    }
++
++    [Fact]
++    public void OnlyOneWorkerCanStartAnAttempt()
++    {
++        var gate = new SurfaceImageRetryGate();
++        var starts = 0;
++        Parallel.For(0, 64, _ =>
++        {
++            if (gate.TryBegin(0))
++                System.Threading.Interlocked.Increment(ref starts);
++        });
++
++        Assert.Equal(1, starts);
++    }
++
++    [Fact]
++    public void ResidentCacheCanReopenCompletedLoad()
++    {
++        var gate = new SurfaceImageRetryGate();
++        Assert.True(gate.TryBegin(0));
++        gate.Loaded();
++        gate.RetryFromResidentCache();
++        Assert.True(gate.TryBegin(1));
++    }
++
++    [Fact]
++    public void FailedLoadDoesNotRestart()
++    {
++        var gate = new SurfaceImageRetryGate();
++        Assert.True(gate.TryBegin(0));
++        gate.Failed();
++        Assert.False(gate.TryBegin(long.MaxValue));
++    }
++}
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -513,1 +513,2 @@
+ client 2519-fix-independent-surface-image-retries.patch
++client 2520-record-rtx5060-production-pbr-pixel-fixtures.patch

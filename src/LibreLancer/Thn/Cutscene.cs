@@ -12,6 +12,7 @@ using LibreLancer.Resources;
 using LibreLancer.Sounds;
 using LibreLancer.Thn.Events;
 using LibreLancer.World;
+using LibreLancer.World.Equipments;
 
 namespace LibreLancer.Thn;
 
@@ -22,7 +23,7 @@ public class Cutscene : IDisposable
     public SystemRenderer? Renderer;
     public GameObject? PlayerShip => scriptContext.PlayerShip;
 
-    public CEngineComponent PlayerEngine => scriptContext.PlayerEngine;
+    public Engine PlayerEngine => scriptContext.PlayerEngine;
 
     // Public properties
     public GameResourceManager ResourceManager => resourceManager;
@@ -80,10 +81,9 @@ public class Cutscene : IDisposable
             return;
         }
 
-        if (Renderer != null)
-        {
-            Renderer.SystemLighting.Ambient = new Color4(amb.X / 255f, amb.Y / 255f, amb.Z / 255f, 1);
-        }
+        var lighting = World?.Renderer?.SystemLighting ?? Renderer?.SystemLighting;
+        if (lighting != null)
+            lighting.Ambient = new Color4(amb.X / 255f, amb.Y / 255f, amb.Z / 255f, 1);
 
         hasScene = true;
     }
@@ -146,8 +146,28 @@ public class Cutscene : IDisposable
             spawnedObjects.Add(obj);
     }
 
+    internal void AddLight(DynamicLight light)
+    {
+        (World?.Renderer?.SystemLighting ?? Renderer?.SystemLighting)?.Lights.Add(light);
+    }
+
+    private void RemoveSceneLights()
+    {
+        var lighting = World?.Renderer?.SystemLighting ?? Renderer?.SystemLighting;
+        if (lighting == null)
+            return;
+
+        foreach (var obj in sceneObjects.Values)
+        {
+            if (obj.Light != null)
+                lighting.Lights.Remove(obj.Light);
+        }
+    }
+
     public void RemoveObject(ThnSceneObject obj)
     {
+        if (obj.Light != null)
+            (World?.Renderer?.SystemLighting ?? Renderer?.SystemLighting)?.Lights.Remove(obj.Light);
         if (obj.Object != null)
         {
             World.RemoveObject(obj.Object);
@@ -279,6 +299,7 @@ public class Cutscene : IDisposable
 
         if (resetObjects)
         {
+            RemoveSceneLights();
             sceneObjects = new Dictionary<string, ThnSceneObject>(StringComparer.OrdinalIgnoreCase);
             layers = [];
         }
@@ -527,6 +548,7 @@ public class Cutscene : IDisposable
 
     public void Dispose()
     {
+        RemoveSceneLights();
         var layers = scriptLayers.ToArray();
         for (var i = layers.Length - 1; i >= 0; i--)
             layers[i].Dispose();

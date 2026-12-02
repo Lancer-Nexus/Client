@@ -12,6 +12,20 @@ internal static class GLExtensions
     private static bool s3tc;
     private static bool rgtc;
     private static bool debugInfo;
+    private static bool? timerQuery;
+    public static bool TimerQuery
+    {
+        get
+        {
+            if (timerQuery == null)
+            {
+                PopulateExtensions();
+                timerQuery = !GL.GLES && (GL.DesktopGL33 || ExtensionList!.Contains("GL_ARB_timer_query"));
+                FLLog.Info("OpenGL", timerQuery.Value ? "GPU timer queries available" : "GPU timer queries unavailable");
+            }
+            return timerQuery.Value;
+        }
+    }
     public static bool S3TC
     {
         get
@@ -64,7 +78,7 @@ internal static class GLExtensions
             {
                 PopulateExtensions();
             }
-            return _baseVertex.Value;
+            return _baseVertex.Value && !Platform.GetHintBoolean("librelancer_nobasevertex", false);
         }
     }
 
@@ -97,14 +111,17 @@ internal static class GLExtensions
 
         FLLog.Info("GL", "Extensions: \n" + string.Join(", ", ExtensionList));
         s3tc = ExtensionList.Contains("GL_EXT_texture_compression_s3tc");
-        // RGTC is supported on all GL4 desktop hardware (at least the extension is not reported on macOS)
-        rgtc = (s3tc && GL.DesktopGL4) || ExtensionList.Contains("GL_EXT_texture_compression_rgtc");
+        // RGTC is core in desktop GL 3.0. Do not couple it to S3TC: drivers
+        // can expose either compression family independently.
+        rgtc = (!GL.GLES || ExtensionList.Contains("GL_EXT_texture_compression_rgtc")) &&
+               !Platform.GetHintBoolean("librelancer_norgtc", false);
         debugInfo = ExtensionList.Contains("GL_KHR_debug");
 
         if (debugInfo)
             FLLog.Info("GL", "KHR_debug supported");
 
         FLLog.Info("GL", s3tc ? "S3TC extension supported" : "S3TC extension not supported");
+        FLLog.Info("GL", rgtc ? "RGTC extension supported" : "RGTC extension not supported");
 
         // Check Desktop GL 4.0 version as macOS does not report core extensions
         _glFenceSync = GL.DesktopGL4 || GL.GLES || ExtensionList!.Contains("GL_ARB_sync");
@@ -120,6 +137,5 @@ internal static class GLExtensions
             return;
         }
 
-        FLLog.Info("GL", rgtc ? "RGTC extension supported" : "RGTC extension not supported");
     }
 }

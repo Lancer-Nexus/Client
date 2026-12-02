@@ -1,0 +1,272 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuGraphicsPipeline.cs
+@@ -1,4 +1,5 @@
+ using System;
++using LibreLancer.Graphics;
+ using LibreLancer.Platforms;
+ 
+ namespace LibreLancer.Graphics.Backends.SDL3Gpu;
+@@ -15,6 +16,14 @@
+     public static unsafe SDL3GpuGraphicsPipeline Create(IntPtr device, IntPtr vertexShader,
+         IntPtr fragmentShader, SDL3GpuWorkQueue workQueue, SDL3.SDL_GPUTextureFormat colorFormat,
+         bool depthTest, SDL3GpuVertexInputLayout? vertexLayout = null, bool alphaBlend = false)
++    {
++        var state = SDL3GpuPipelineState.Diagnostic(depthTest, alphaBlend);
++        return Create(device, vertexShader, fragmentShader, workQueue, colorFormat, in state, vertexLayout);
++    }
++
++    public static unsafe SDL3GpuGraphicsPipeline Create(IntPtr device, IntPtr vertexShader,
++        IntPtr fragmentShader, SDL3GpuWorkQueue workQueue, SDL3.SDL_GPUTextureFormat colorFormat,
++        in SDL3GpuPipelineState pipelineState, SDL3GpuVertexInputLayout? vertexLayout = null)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -37,31 +46,10 @@
+             input_rate = SDL3.SDL_GPUVertexInputRate.SDL_GPU_VERTEXINPUTRATE_VERTEX,
+             instance_step_rate = 0
+         };
+-        var blend = new SDL3.SDL_GPUColorTargetBlendState
+-        {
+-            src_color_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
+-            dst_color_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
+-            color_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
+-            src_alpha_blendfactor = SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
+-            dst_alpha_blendfactor = alphaBlend
+-                ? SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+-                : SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
+-            alpha_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
+-            color_write_mask = SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_R |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_G |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_B |
+-                               SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_A,
+-            enable_blend = alphaBlend,
+-            enable_color_write_mask = true
+-        };
+         var colorTarget = new SDL3.SDL_GPUColorTargetDescription
+         {
+             format = colorFormat,
+-            blend_state = blend
++            blend_state = pipelineState.Blend
+         };
+         fixed (SDL3.SDL_GPUVertexAttribute* attributes = layout.Attributes)
+         {
+@@ -79,29 +67,32 @@
+                 primitive_type = SDL3.SDL_GPUPrimitiveType.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                 rasterizer_state = new SDL3.SDL_GPURasterizerState
+                 {
+-                    fill_mode = SDL3.SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL,
+-                    cull_mode = SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE,
++                    fill_mode = pipelineState.FillMode,
++                    cull_mode = pipelineState.CullMode,
+                     front_face = SDL3.SDL_GPUFrontFace.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+-                    enable_depth_clip = true
++                    enable_depth_clip = true,
++                    depth_bias_constant_factor = pipelineState.DepthBiasConstant,
++                    depth_bias_slope_factor = pipelineState.DepthBiasSlope,
++                    enable_depth_bias = pipelineState.DepthBias
+                 },
+                 multisample_state = new SDL3.SDL_GPUMultisampleState
+                 {
+                     sample_count = SDL3.SDL_GPUSampleCount.SDL_GPU_SAMPLECOUNT_1
+                 },
+-                depth_stencil_state = depthTest ? new SDL3.SDL_GPUDepthStencilState
+-                {
+-                    compare_op = SDL3.SDL_GPUCompareOp.SDL_GPU_COMPAREOP_LESS,
+-                    enable_depth_test = true,
+-                    enable_depth_write = true
++                depth_stencil_state = pipelineState.DepthTest || pipelineState.DepthWrite ? new SDL3.SDL_GPUDepthStencilState
++                {
++                    compare_op = pipelineState.DepthCompare,
++                    enable_depth_test = pipelineState.DepthTest,
++                    enable_depth_write = pipelineState.DepthWrite
+                 } : default,
+                 target_info = new SDL3.SDL_GPUGraphicsPipelineTargetInfo
+                 {
+                     color_target_descriptions = &colorTarget,
+                     num_color_targets = 1,
+-                    depth_stencil_format = depthTest
++                    depth_stencil_format = pipelineState.DepthTest || pipelineState.DepthWrite
+                         ? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_D32_FLOAT
+                         : SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID,
+-                    has_depth_stencil_target = depthTest
++                    has_depth_stencil_target = pipelineState.DepthTest || pipelineState.DepthWrite
+                 }
+             };
+             var handle = SDL3.SDL_CreateGPUGraphicsPipeline(device, info);
+@@ -147,3 +138,98 @@
+         }
+     ]);
+ }
++
++/// <summary>Immutable raster state translated from the renderer's OpenGL-style state model.</summary>
++internal readonly record struct SDL3GpuPipelineState(
++    bool DepthTest,
++    bool DepthWrite,
++    SDL3.SDL_GPUCompareOp DepthCompare,
++    SDL3.SDL_GPUCullMode CullMode,
++    SDL3.SDL_GPUFillMode FillMode,
++    bool DepthBias,
++    float DepthBiasSlope,
++    float DepthBiasConstant,
++    SDL3.SDL_GPUColorTargetBlendState Blend)
++{
++    public static SDL3GpuPipelineState Diagnostic(bool depthTest, bool alphaBlend)
++    {
++        var state = new GraphicsState
++        {
++            DepthEnabled = depthTest,
++            DepthWrite = depthTest,
++            DepthFunction = (int)DepthFunction.Less,
++            BlendMode = alphaBlend ? BlendMode.Normal : BlendMode.Opaque,
++            BlendEnabled = alphaBlend,
++            ColorWrite = true,
++            CullEnabled = false
++        };
++        return FromGraphicsState(in state);
++    }
++
++    public static SDL3GpuPipelineState FromGraphicsState(in GraphicsState state)
++    {
++        if (state.StencilEnabled)
++            throw new NotSupportedException("SDL_GPU pipeline stencil-state translation is not implemented.");
++
++        BlendMode.Validate(state.BlendMode);
++        var (source, destination) = BlendMode.Deconstruct(state.BlendMode);
++        var blendEnabled = state.BlendEnabled && state.BlendMode != BlendMode.Opaque;
++        var blend = new SDL3.SDL_GPUColorTargetBlendState
++        {
++            src_color_blendfactor = ToSdlBlendFactor(source),
++            dst_color_blendfactor = ToSdlBlendFactor(destination),
++            color_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
++            // GLRenderContext uses ONE / ONE_MINUS_SRC_ALPHA for the alpha channel.
++            src_alpha_blendfactor = SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
++            dst_alpha_blendfactor = SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
++            alpha_blend_op = SDL3.SDL_GPUBlendOp.SDL_GPU_BLENDOP_ADD,
++            color_write_mask = state.ColorWrite
++                ? SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_R |
++                  SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_G |
++                  SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_B |
++                  SDL3.SDL_GPUColorComponentFlags.SDL_GPU_COLORCOMPONENT_A
++                : 0,
++            enable_blend = blendEnabled,
++            enable_color_write_mask = true
++        };
++
++        return new SDL3GpuPipelineState(
++            state.DepthEnabled,
++            state.DepthWrite,
++            (DepthFunction)state.DepthFunction switch
++            {
++                DepthFunction.Less => SDL3.SDL_GPUCompareOp.SDL_GPU_COMPAREOP_LESS,
++                DepthFunction.LessEqual => SDL3.SDL_GPUCompareOp.SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
++                var value => throw new ArgumentOutOfRangeException(nameof(state), value, "Unsupported depth function")
++            },
++            state.CullEnabled
++                ? state.CullFaces switch
++                {
++                    CullFaces.Front => SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_FRONT,
++                    CullFaces.Back => SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_BACK,
++                    var value => throw new ArgumentOutOfRangeException(nameof(state), value, "Unsupported cull mode")
++                }
++                : SDL3.SDL_GPUCullMode.SDL_GPU_CULLMODE_NONE,
++            state.Wireframe ? SDL3.SDL_GPUFillMode.SDL_GPU_FILLMODE_LINE : SDL3.SDL_GPUFillMode.SDL_GPU_FILLMODE_FILL,
++            state.PolygonOffset != System.Numerics.Vector2.Zero,
++            state.PolygonOffset.X,
++            state.PolygonOffset.Y,
++            blend);
++    }
++
++    private static SDL3.SDL_GPUBlendFactor ToSdlBlendFactor(BlendOp factor) => factor switch
++    {
++        BlendOp.Zero => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ZERO,
++        BlendOp.One => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE,
++        BlendOp.SrcColor => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_COLOR,
++        BlendOp.InvSrcColor => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR,
++        BlendOp.SrcAlpha => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_ALPHA,
++        BlendOp.InvSrcAlpha => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
++        BlendOp.DstAlpha => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_DST_ALPHA,
++        BlendOp.InvDstAlpha => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA,
++        BlendOp.DstColor => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_DST_COLOR,
++        BlendOp.InvDstColor => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR,
++        BlendOp.SrcAlphaSat => SDL3.SDL_GPUBlendFactor.SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE,
++        _ => throw new ArgumentOutOfRangeException(nameof(factor), factor, "Unsupported blend factor")
++    };
++}
+
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. The PBR scene, copy, shadow and alpha-caster pipeline owners pass the Vulkan draw/readback smoke and retire before device shutdown. This is a fixed diagnostic descriptor; translation of `GraphicsState`, pipeline caching and live `IRenderContext` command recording are not yet connected. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Unsupported stencil state fails clearly. Pipeline caching and live `IRenderContext` command recording remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -25,7 +25,7 @@
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` now owns immutable diagnostic pipelines with target, depth and blend descriptors. `GraphicsState` translation, caching, and unsupported-combination reporting remain. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. Stencil, dynamic viewport/scissor, caching, target transitions and full state application remain. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+@@ -46,10 +46,11 @@
+ 5. Compare feature/capability behavior with OpenGL and keep SDL_GPU opt-in until
+    scene, UI, effects, resize and shutdown paths pass on more than one driver.
+ 
+-The next coding slice should be step 1's backend factory and owned device/window
+-lifecycle, with an opt-in startup switch and a clean fallback/error report. It
+-must not claim renderer parity: until the remaining contract groups are mapped,
+-the SDL_GPU path can initialize a window but cannot render the game.
++The next coding slice should add a cache keyed by the translated immutable
++pipeline state, then implement frame/pass recording and dynamic viewport,
++scissor, resource and draw binding. Backend startup selection still waits on
++the resource and pass contract groups. This audit does not establish live
++SDL_GPU game rendering.
+ 
+ ## Evidence and limits
+ 
+
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -19,6 +19,10 @@
+ device release.
+ 
+ The owner currently covers the diagnostic triangle-list state: one color
+-target, optional D32 depth testing/writes, one sample, no culling, and optional
+-source-over blending. `GraphicsState` mapping, pipeline caching, multiple
+-render targets, multisampling and live `IRenderContext` draws remain open.
++target, one sample and optional D32 depth. Patch 2752 translates the renderer's
++blend factors, color write mask, depth function/write, culling, wireframe and
++polygon offset into pipeline descriptors. Stencil-enabled states are rejected
++as unsupported. Pipeline caching, multiple render targets, multisampling,
++dynamic viewport/scissor and live `IRenderContext` draws remain open. The PBR
++Vulkan readback smoke predates this state translation change; this turn's
++verification was the Release build.
+
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 588 Client entries, five Protocol patches and two
++The active series contains 589 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+
+--- a/patches/series
++++ b/patches/series
+@@ -594,3 +594,4 @@
+ client 2749-cache-sdl-gpu-uniform-blocks.patch
+ client 2750-implement-sdl-gpu-ishader-uniforms.patch
+ client 2751-own-sdl-gpu-graphics-pipelines.patch
++client 2752-translate-sdl-gpu-graphics-state.patch
+

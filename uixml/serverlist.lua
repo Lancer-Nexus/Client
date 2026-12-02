@@ -72,8 +72,17 @@ class serverlist : serverlist_Designer
 		}
 		this.ExitAnimation(() => {
 			OpenScene("characterlist");
-			if (Game.SelectDebugCharacter()) Game.LoadCharacter();
+			if (Game.SelectCharacterToLoad()) Game.LoadCharacter();
 		});
+	}
+
+	GatewayCharacterSelection()
+	{
+		if(this.connecting != nil) {
+			this.connecting.Close();
+			this.connecting = nil;
+		}
+		this.ExitAnimation(() => OpenScene("characterlist"));
 	}
 
 	Update()

@@ -8,6 +8,55 @@ namespace LibreLancer.Tests;
 public sealed class SysFolderCacheMissTests
 {
     [Fact]
+    public void RecursiveCacheEnumeratesNestedDirectoriesAndFiles()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "sysfolder-sdl-enumeration-" + Guid.NewGuid().ToString("N"));
+        var nested = Path.Combine(root, "DATA", "FX", "MISC");
+        Directory.CreateDirectory(nested);
+        File.WriteAllText(Path.Combine(nested, "effect.ale"), "effect");
+
+        try
+        {
+            var fs = FileSystem.FromPath(root);
+
+            Assert.Contains("FX", fs.GetDirectories("data"));
+            Assert.Contains("MISC", fs.GetDirectories("data/fx"));
+            Assert.Contains("effect.ale", fs.GetFiles("DATA/FX/MISC"));
+            Assert.Equal("effect", fs.ReadAllText("data/fx/misc/EFFECT.ALE"));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void RecursiveCacheDoesNotDescendThroughDirectoryReparsePoints()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "sysfolder-sdl-reparse-" + Guid.NewGuid().ToString("N"));
+        var target = Path.Combine(root, "Target");
+        var deep = Path.Combine(target, "Deep");
+        Directory.CreateDirectory(deep);
+        File.WriteAllText(Path.Combine(deep, "inside.txt"), "inside");
+
+        try
+        {
+            if (!Platform.IsDirCaseSensitive(root))
+                return;
+
+            Directory.CreateSymbolicLink(Path.Combine(root, "Linked"), target);
+            var fs = FileSystem.FromPath(root);
+
+            Assert.Equal("inside", fs.ReadAllText("target/deep/inside.txt"));
+            Assert.Empty(fs.GetFiles("LINKED/DEEP"));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public void ResolvesCaseInsensitivePathWhenCachedIndexMissesFile()
     {
         var root = Path.Combine(Path.GetTempPath(), "sysfolder-cache-miss-" + Guid.NewGuid().ToString("N"));

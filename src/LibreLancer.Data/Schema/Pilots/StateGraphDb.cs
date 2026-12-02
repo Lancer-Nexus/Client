@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using LibreLancer;
 using LibreLancer.Data.IO;
 
 namespace LibreLancer.Data.Schema.Pilots;
@@ -46,7 +47,7 @@ public class StateGraphDb
 
     public StateGraphDb(string path, FileSystem vfs)
     {
-        using (var reader = new StreamReader(vfs?.Open(path) ?? File.OpenRead(path)))
+        using (var reader = new StreamReader(vfs?.Open(path) ?? SDLIOStream.OpenRead(path)))
         {
             string? ln;
             string? nameLine = null;

@@ -23,12 +23,14 @@ namespace LibreLancer.Net
 
         public bool Connected => true;
 
-        public EmbeddedServer(GameDataManager gameData, GameResourceManager resources, string saveFolder)
+        public EmbeddedServer(GameDataManager gameData, GameResourceManager resources, string saveFolder,
+            bool localPlayerInvulnerable = false)
         {
             Client = new LocalPacketClient();
             Server = new GameServer(gameData, resources.ConvexCollection)
             {
                 ScriptsFolder = Path.Combine(saveFolder, "scripts"),
+                LocalPlayerInvulnerable = localPlayerInvulnerable,
                 ThreadCount = 1
             };
             Server.LocalPlayer = new Player(Client, Server, Guid.Empty);

@@ -15,6 +15,7 @@ namespace LibreLancer.Utf.Mat
 {
     public class Material
     {
+        public SurfaceMaterialBinding? SurfaceBinding { get; private set; }
         public bool Loaded = true;
 
         private string type;
@@ -159,7 +160,7 @@ namespace LibreLancer.Utf.Mat
         [
             "Dc", "DcDt", "DcDtEc", "DcDtOcOt", "DcDtEcOcOt",
             "DcDtBt", "DcDtBtOcOt", "DcDtEcEt",
-            "DcDtTwo", "DcDtEcTwo", "DcDtOcOtTwo", "DcDtEcOcOtTwo",
+            "DcDtTwo", "DcDtEcTwo", "DcDtOcOtTwo", "DcDtBtOcOtTwo", "DcDtEcOcOtTwo",
             "DcDtEt", "DcDtEtTwo", "EcEt", "EcEtTwo",
             "BtDetailMapMaterial", "BtDetailMapTwoMaterial",
         ];
@@ -388,11 +389,14 @@ namespace LibreLancer.Utf.Mat
                            type == "GlassMaterial";
             bool isHudMaterial = type == "HUDIconMaterial" ||
                                  type == "HUDAnimMaterial";
+            SurfaceBinding = isBasic && !isGlass && !isHudMaterial
+                ? SurfaceMaterialResolver.Resolve(this, res.SurfaceMaps) : null;
             if (isBasic || isGlass || isHudMaterial)
             {
                 var bm = new BasicMaterial(type, res);
                 _rmat = bm;
                 // set up material
+                bm.SurfaceBinding = SurfaceBinding;
                 bm.Dc = Dc;
                 bm.OcEnabled = Oc.HasValue;
                 if (Oc.HasValue)
@@ -416,6 +420,15 @@ namespace LibreLancer.Utf.Mat
                 bm.Library = res;
                 if (type.Contains("Ot") || bm.Glass || isHudMaterial)
                     bm.AlphaEnabled = true;
+                if (((Oc.HasValue && Oc.Value < 1f) || bm.AlphaEnabled) &&
+                    Environment.GetEnvironmentVariable("LL_LOG_MATERIAL_ALPHA") == "1")
+                {
+                    var ocText = Oc.HasValue
+                        ? Oc.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        : "none";
+                    FLLog.Debug("Material",
+                        $"{Name} type={type} oc={ocText} alpha={bm.AlphaEnabled} glass={bm.Glass} two={bm.DoubleSided}");
+                }
                 if (type.Contains("Two"))
                     bm.DoubleSided = true;
                 if (type.Contains("Et"))
@@ -471,6 +484,15 @@ namespace LibreLancer.Utf.Mat
                             DtFlags = (SamplerFlags) DtFlags,
                             Dm0Flags = (SamplerFlags) Dm0Flags,
                             Dm1Flags = (SamplerFlags) Dm1Flags,
+                            NmSampler = NmName,
+                            NmFlags = (SamplerFlags) NmFlags,
+                            MtSampler = MtName,
+                            MtFlags = (SamplerFlags) MtFlags,
+                            RtSampler = RtName,
+                            RtFlags = (SamplerFlags) RtFlags,
+                            Metallic = MFactor,
+                            Roughness = RFactor,
+                            SurfaceBinding = SurfaceMaterialResolver.Resolve(this, res.SurfaceMaps),
                             Library = res
                         };
                         _rmat = m2;
@@ -488,6 +510,15 @@ namespace LibreLancer.Utf.Mat
                             DtFlags = (SamplerFlags) DtFlags,
                             Dm0Flags = (SamplerFlags) Dm0Flags,
                             Dm1Flags = (SamplerFlags) Dm1Flags,
+                            NmSampler = NmName,
+                            NmFlags = (SamplerFlags) NmFlags,
+                            MtSampler = MtName,
+                            MtFlags = (SamplerFlags) MtFlags,
+                            RtSampler = RtName,
+                            RtFlags = (SamplerFlags) RtFlags,
+                            Metallic = MFactor,
+                            Roughness = RFactor,
+                            SurfaceBinding = SurfaceMaterialResolver.Resolve(this, res.SurfaceMaps),
                             Library = res
                         };
 
@@ -503,6 +534,15 @@ namespace LibreLancer.Utf.Mat
                             TileRate = TileRate,
                             DtFlags = (SamplerFlags) DtFlags,
                             Dm1Flags = (SamplerFlags) Dm1Flags,
+                            NmSampler = NmName,
+                            NmFlags = (SamplerFlags) NmFlags,
+                            MtSampler = MtName,
+                            MtFlags = (SamplerFlags) MtFlags,
+                            RtSampler = RtName,
+                            RtFlags = (SamplerFlags) RtFlags,
+                            Metallic = MFactor,
+                            Roughness = RFactor,
+                            SurfaceBinding = SurfaceMaterialResolver.Resolve(this, res.SurfaceMaps),
                             Library = res
                         };
 
@@ -529,8 +569,17 @@ namespace LibreLancer.Utf.Mat
                             FlipU = FlipU,
                             FlipV = FlipV,
                             TileRate = TileRate,
+                            NmSampler = NmName,
+                            NmFlags = (SamplerFlags) NmFlags,
+                            MtSampler = MtName,
+                            MtFlags = (SamplerFlags) MtFlags,
+                            RtSampler = RtName,
+                            RtFlags = (SamplerFlags) RtFlags,
+                            Metallic = MFactor,
+                            Roughness = RFactor,
                             DmFlags = (SamplerFlags) DmFlags,
                             DtFlags = (SamplerFlags) DtFlags,
+                            SurfaceBinding = SurfaceMaterialResolver.Resolve(this, res.SurfaceMaps),
                             Library = res
                         };
 

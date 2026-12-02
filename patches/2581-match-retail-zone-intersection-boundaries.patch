@@ -1,0 +1,129 @@
+diff --git a/src/LibreLancer.Data/GameData/World/Zone.cs b/src/LibreLancer.Data/GameData/World/Zone.cs
+--- a/src/LibreLancer.Data/GameData/World/Zone.cs
++++ b/src/LibreLancer.Data/GameData/World/Zone.cs
+@@ -279,17 +279,24 @@
+         var discriminant = b * b - 4 * a * c;
+         if (!float.IsFinite(discriminant) || discriminant < 0)
+             return false;
++        if (discriminant == 0)
++        {
++            // Retail's sphere-zone helper excludes a tangent exactly at the
++            // segment end (the tangent branch uses t < 1, unlike its secant
++            // branch).
++            t = -b / (2 * a);
++            return t >= 0 && t < 1;
++        }
++
+         var root = MathF.Sqrt(discriminant);
+         var near = (-b - root) / (2 * a);
+         var far = (-b + root) / (2 * a);
+-        if (near >= 0 && near <= 1)
+-        {
+-            t = near;
+-            return true;
+-        }
+-        if (far >= 0 && far <= 1)
+-        {
+-            t = far;
++        // Retail accepts when the sphere's root interval overlaps [0, 1]. If
++        // the segment starts inside the sphere, it returns the exit root even
++        // when that point lies beyond the segment end.
++        if (near <= 1 && far >= 0)
++        {
++            t = near >= 0 ? near : far;
+             return true;
+         }
+         return false;
+diff --git a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+--- a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
++++ b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+@@ -158,14 +158,12 @@
+ `Zone.ContainsPoint` (ellipsoid axes are radii; sphere radius is `Size.X`) and
+ the same inverse rotation transform.
+ 
+-The remaining native gap is the dynamic `IZone` vtable slot `+0x4c`
+-implementation: its call
+-signature is observed as two endpoint vectors plus an output point and a
+-boolean-like result, but the concrete zone vtable target and geometric
+-semantics are not yet established. The C# segment-volume test is therefore a
+-plausible approximation, not proven exact parity. Direct pixel parity also
+-remains unverified. This second, smoothed scene-query signal affects flare
+-radius, separately from sample-driven visibility at `+0x64`.
++At the time of this audit entry, the dynamic `IZone` vtable slot `+0x4c`
++implementation and geometric semantics were unresolved. The subsequent
++`Retail IZone scene-query geometry` finding below resolves its sphere and
++ellipsoid behavior. Direct pixel parity remains unverified. This second,
++smoothed scene-query signal affects flare radius, separately from
++sample-driven visibility at `+0x64`.
+ 
+ C# `SunRenderer` now checks the camera-to-sun segment against loaded asteroid
+ field zones before its physics ray. `Zone.IntersectsSegment` handles the Retail
+@@ -203,9 +201,10 @@
+ `FUN_0051ff50`. The Retail parser validates the zone shape as IDs 1 or 2 and
+ warns for other shapes. The static Retail system-data scan found 210
+ asteroid-field references (120 ellipsoids, 90 spheres, no boxes), so the accepted
+-Retail shapes are sphere and ellipsoid in shipped content. The first registry's candidates and
+-both virtual method implementations remain unresolved, so exact parity is
+-still open. Ghidra evidence is from a read-only headless analysis of the shipped
++Retail shapes are sphere and ellipsoid in shipped content. The first registry's
++candidate class remains unresolved, but the `IZone` slot `+0x4c` implementation
++and its sphere/ellipsoid geometry are recovered below. Ghidra evidence is from
++a read-only headless analysis of the shipped
+ Retail image; the post-analysis export recovered `CAsteroidField` and `IZone`
+ types in `FUN_0051ff50`, including the parser source path `CliAsteroid.cpp`.
+ 
+@@ -214,6 +213,30 @@
+ successfully. Ghidra could not locate the referenced PDB, so recovered names and
+ types remain incomplete. This corroborates the REA snapshot's helper
+ pseudocode while adding the exact update-function boundary and arithmetic.
++
++## Retail `IZone` scene-query geometry (2026-10-25)
++
++Local read-only Ghidra 12.1.4 analysis of the shipped `Common.dll` (SHA-256
++`e6c08a7cfdfc5cf8c5d00047cc0b5e361bcaf31cdd91fe89f384d5920dd8c483`) resolved
++the dynamic `IZone` vtable slot `+0x4c` to `0x0633a9c0`. This method dispatches
++on the parsed native shape ID: sphere (1) uses `FUN_06334a40`; ellipsoid (2)
++normalizes coordinates by its three radii, calls the same sphere helper, then
++transforms the hit point back. This confirms the actual Retail path used by the
++sun scene query for shipped asteroid and nebula zones.
++
++`FUN_06334a40` solves the line/sphere quadratic and accepts a positive-root
++interval when the near root is at or before the segment end and the far root
++is at or after its start. When the start is inside, it reports the exit root,
++even if the entire segment remains inside and that output lies past the end.
++Its tangent-only branch uses `0 <= t < 1`, so tangency exactly at the endpoint
++is excluded; the two-root branch includes endpoint intersections. The boolean
++overlap and hit-point selection are now matched in the C# sphere routine used
++both directly for spheres and on normalized coordinates for ellipsoids. The
++sun renderer currently consumes only the boolean result; matching the output
++point keeps the zone API aligned as well. This evidence is local Ghidra output,
++separate from the REA call-path observations above. It does not establish
++pixel-level Retail/Client parity or behavior for any candidate geometry outside
++the static Retail sphere/ellipsoid inventory.
+ 
+ ## Retail RGBA byte conversion (2026-10-24)
+ 
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 561 Client patches and two native patches. Each
++The active series contains 562 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -496,3 +496,4 @@
+ | 2578 | Fade lens-flare radius behind physics occluders using Retail scene-query timing |
+ | 2579 | Document Retail sun scene-query update boundary and verified fade arithmetic |
+ | 2580 | Match Retail asteroid-field zone checks in sun-lens-flare occlusion |
++| 2581 | Match Retail sphere and ellipsoid zone-intersection boundary semantics |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -562,3 +562,4 @@
+ client 2578-fade-lens-flare-radius-for-scene-occlusion.patch
+ client 2579-document-retail-scene-query-update-boundary.patch
+ client 2580-match-retail-asteroid-zone-sun-occlusion.patch
++client 2581-match-retail-zone-intersection-boundaries.patch

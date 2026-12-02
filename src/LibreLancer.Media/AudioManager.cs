@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 
 namespace LibreLancer.Media;
@@ -25,11 +26,33 @@ public unsafe class AudioManager
     private float _sfxVolumeValue = 1.0f;
     private float _voiceVolumeValue = 1.0f;
     private Thread audioThread;
+    private SDL3AudioDevice? sdlAudio;
 
     public float UpdateTime;
     public int FreeSources;
     public int PlayingInstances;
 
+    internal uint SDL3AudioDeviceIdForSmoke => sdlAudio?.DeviceId ?? 0;
+
+    internal Task<bool> ReopenSDL3DeviceForSmoke()
+    {
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QueueMessage(new AudioEventMessage
+        {
+            Type = AudioEvent.ReopenSDL3DeviceForSmoke,
+            Completion = completion
+        });
+        return completion.Task;
+    }
+
+
+    internal Task<float> InspectSDLVoiceGainForSmoke(SoundInstance instance)
+    {
+        var completion = new TaskCompletionSource<float>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QueueMessage(new AudioEventMessage { Type = AudioEvent.InspectSDLVoiceGainForSmoke,
+            Instance = instance, GainCompletion = completion });
+        return completion.Task;
+    }
 
     // public API
     public AudioManager(IUIThread uithread)
@@ -161,6 +184,9 @@ public unsafe class AudioManager
     private List<SoundInstance> playingSounds = new();
     private List<SoundInstance> allocatedSounds = new();
     private Vector3 listenerPosition;
+    private Vector3 listenerVelocity;
+    private Vector3 listenerForward = new(0, 0, -1);
+    private Vector3 listenerUp = Vector3.UnitY;
     private Queue<uint> freeSources = new Queue<uint>();
 
     private delegate* unmanaged<uint, int, IntPtr, IntPtr, IntPtr, void>
@@ -171,6 +197,113 @@ public unsafe class AudioManager
     {
         Al.alSourcef(src, Al.AL_GAIN,
             ALUtils.ClampVolume(ALUtils.DbToAlGain(attenuation) * gains[(int)category]));
+    }
+
+    private (float Left, float Right) GetSDLGains(SoundInstance instance)
+    {
+        var properties = instance.SetProperties;
+        var gain = ALUtils.ClampVolume(ALUtils.DbToAlGain(properties.Attenuation) *
+                                       gains[(int)instance.Category]);
+        if (!properties.Is3D)
+            return (gain, gain);
+
+        var sourceToListener = listenerPosition - properties.Position;
+        var distance = sourceToListener.Length();
+        var referenceDistance = Math.Max(0.001f, properties.ReferenceDistance);
+        var maxDistance = Math.Max(0.001f, properties.MaxDistance);
+        if (distance >= maxDistance)
+            return (0, 0);
+        var clampedDistance = Math.Max(referenceDistance, distance);
+        gain *= referenceDistance / (referenceDistance + clampedDistance - referenceDistance);
+
+        if (properties.ConeOuterAngle < 360 && properties.Direction.LengthSquared() > 1e-8f && distance > 1e-5f)
+        {
+            var direction = Vector3.Normalize(properties.Direction);
+            var towardListener = sourceToListener / distance;
+            var angle = MathF.Acos(Math.Clamp(Vector3.Dot(direction, towardListener), -1, 1)) *
+                        (360f / MathF.PI);
+            var inner = Math.Clamp(properties.ConeInnerAngle, 0, 360);
+            var outer = Math.Clamp(properties.ConeOuterAngle, inner, 360);
+            var coneGain = angle <= inner
+                ? 1f
+                : angle >= outer || outer <= inner
+                    ? properties.ConeOuterGain
+                    : 1f + (properties.ConeOuterGain - 1f) * ((angle - inner) / (outer - inner));
+            gain *= Math.Clamp(coneGain, 0, 1);
+        }
+
+        var (leftPan, rightPan) = CalculateSpatialPanGains(sourceToListener, listenerForward, listenerUp);
+        return (Math.Clamp(gain * leftPan, 0, 1), Math.Clamp(gain * rightPan, 0, 1));
+    }
+
+    internal static (float Left, float Right) CalculateSpatialPanGains(Vector3 sourceToListener,
+        Vector3 listenerForward, Vector3 listenerUp)
+    {
+        var distance = sourceToListener.Length();
+        if (distance <= 1e-5f)
+            return (MathF.Sqrt(0.5f), MathF.Sqrt(0.5f));
+
+        var forward = listenerForward.LengthSquared() > 1e-8f
+            ? Vector3.Normalize(listenerForward) : new Vector3(0, 0, -1);
+        var up = listenerUp.LengthSquared() > 1e-8f ? Vector3.Normalize(listenerUp) : Vector3.UnitY;
+        var right = Vector3.Cross(forward, up);
+        if (right.LengthSquared() <= 1e-8f)
+            return (MathF.Sqrt(0.5f), MathF.Sqrt(0.5f));
+        right = Vector3.Normalize(right);
+        var direction = -sourceToListener / distance;
+        var lateral = Vector3.Dot(direction, right);
+        var frontal = Vector3.Dot(direction, forward);
+        var horizontal = Math.Clamp(MathF.Sqrt(lateral * lateral + frontal * frontal), 0, 1);
+        var azimuth = MathF.Atan2(lateral, frontal);
+        if (MathF.Abs(azimuth) < MathF.PI * 0.5f)
+            azimuth = MathF.CopySign(Math.Min(MathF.Abs(azimuth) * 1.5f, MathF.PI * 0.5f), azimuth);
+
+        // First-order stereo decoding, matching OpenAL Soft basic pairwise output.
+        // HRTF is a separate filter path and remains on OpenAL in automatic mode.
+        var side = 0.5f * MathF.Sin(azimuth) * horizontal;
+        var common = 0.5f + 0.095662f * MathF.Cos(azimuth) * horizontal;
+        return (Math.Max(0, common - side), Math.Max(0, common + side));
+    }
+
+    private float GetSDLPitch(SoundInstance instance) => CalculateSpatialPitch(
+        instance.SetProperties.Pitch, instance.SetProperties.Is3D,
+        listenerPosition - instance.SetProperties.Position, listenerVelocity, instance.SetProperties.Velocity);
+
+    internal static float CalculateSpatialPitch(float pitch, bool is3D, Vector3 sourceToListener,
+        Vector3 listenerVelocity, Vector3 sourceVelocity)
+    {
+        pitch = Math.Max(0.001f, pitch);
+        const float dopplerFactor = 0.1f;
+        const float speedOfSound = 343.3f;
+        if (!is3D)
+            return pitch;
+
+        if (sourceToListener.LengthSquared() <= 1e-8f)
+            return pitch;
+        sourceToListener = Vector3.Normalize(sourceToListener);
+        var maxRadialVelocity = speedOfSound / dopplerFactor;
+        var listenerRadialVelocity = Math.Clamp(Vector3.Dot(listenerVelocity, sourceToListener),
+            -maxRadialVelocity, maxRadialVelocity);
+        var sourceRadialVelocity = Math.Clamp(Vector3.Dot(sourceVelocity, sourceToListener),
+            -maxRadialVelocity, maxRadialVelocity);
+        var doppler = (speedOfSound - dopplerFactor * listenerRadialVelocity) /
+                      Math.Max(0.001f, speedOfSound - dopplerFactor * sourceRadialVelocity);
+        return Math.Clamp(pitch * doppler, 0.001f, 16f);
+    }
+
+    private void UpdateSDLSpatialVoice(SoundInstance instance)
+    {
+        if (sdlAudio?.HasSpatialVoice(instance) != true)
+            return;
+        var (left, right) = GetSDLGains(instance);
+        sdlAudio.SetGain(instance, left, right);
+        sdlAudio.SetPitch(instance, GetSDLPitch(instance));
+    }
+
+    private void UpdateAllSDLSpatialVoices()
+    {
+        foreach (var instance in playingSounds)
+            UpdateSDLSpatialVoice(instance);
     }
 
     private void InitSourceProperties(uint src, ref SoundInstance.SourceProperties prop, SoundCategory category)
@@ -300,6 +433,9 @@ public unsafe class AudioManager
 
     private void StopSource(SoundInstance instance)
     {
+        sdlAudio?.Stop(instance);
+        instance.PlayingOnSDL3 = false;
+        instance.SDL3RemainingDuration = 0;
         if (instance.Source != -1)
         {
             uint sid = (uint)instance.Source;
@@ -378,7 +514,7 @@ public unsafe class AudioManager
                 ? "/opt/homebrew/opt/openal-soft/lib/libopenal.dylib"
                 : "libopenal.so.1";
 
-    static bool LoadALSoft()
+    internal static bool LoadALSoft()
     {
         if (!NativeLibrary.TryLoad(libraryName, out alsoftDll))
             return false;
@@ -444,14 +580,42 @@ public unsafe class AudioManager
         bool nonDefaultDevice = false;
         bool tryRecoverAudio = false;
         int defaultDeviceCounter = 0;
+        var requestedBackend = "auto";
 
         IntPtr dev = IntPtr.Zero, ctx = IntPtr.Zero;
 
-        if (!Platform.GetHintBoolean("librelancer_audioenabled", true))
+        var audioEnabled = Platform.GetHintBoolean("librelancer_audioenabled", true);
+        if (!audioEnabled)
         {
             FLLog.Info("Audio", "Audio backend disabled");
         }
-        else if (LoadALSoft())
+        else
+        {
+            requestedBackend = Platform.GetHintString("librelancer_audio_backend", "auto");
+            if (!requestedBackend.Equals("auto", StringComparison.OrdinalIgnoreCase) &&
+                !requestedBackend.Equals("openal", StringComparison.OrdinalIgnoreCase) &&
+                !requestedBackend.Equals("sdl3", StringComparison.OrdinalIgnoreCase))
+            {
+                FLLog.Warning("Audio", $"Unknown audio backend '{requestedBackend}'; using auto");
+                requestedBackend = "auto";
+            }
+            if (!requestedBackend.Equals("openal", StringComparison.OrdinalIgnoreCase))
+            {
+                var candidate = new SDL3AudioDevice();
+                if (candidate.Open())
+                {
+                    sdlAudio = candidate;
+                    sdlAudio.SetMasterGain(ALUtils.ClampVolume(ALUtils.LinearToAlGain(_masterVolume)));
+                    FLLog.Info("Audio", "SDL3 handles SFX and music streams; OpenAL remains available as a fallback");
+                }
+                else
+                {
+                    candidate.Dispose();
+                }
+            }
+        }
+
+        if (audioEnabled && LoadALSoft())
         {
             FLLog.Info("Audio", "Opening default device");
             if (!CreateContext(IntPtr.Zero, out dev, out ctx))
@@ -485,9 +649,24 @@ public unsafe class AudioManager
                 deviceEnabled = true;
             }
         }
-        else
+        else if (audioEnabled)
         {
-            FLLog.Error("Audio", "Unable to load OpenAL library. Sound disabled.");
+            if (sdlAudio != null)
+                FLLog.Warning("Audio", "OpenAL unavailable; supported SDL3 SFX and music streams remain available");
+            else
+                FLLog.Error("Audio", "Unable to load OpenAL library. Sound disabled.");
+        }
+
+        var hrtfActive = deviceEnabled && IsOpenAlHrtfActive(dev);
+        if (sdlAudio != null && ShouldKeepOpenAlForHrtf(requestedBackend, hrtfActive))
+        {
+            sdlAudio.Dispose();
+            sdlAudio = null;
+            FLLog.Info("Audio", "OpenAL HRTF is active; auto mode keeps all playback on OpenAL to preserve headphone spatialization");
+        }
+        else if (sdlAudio != null && hrtfActive)
+        {
+            FLLog.Warning("Audio", "SDL3 was explicitly requested while OpenAL HRTF is active; SDL3 spatial audio does not reproduce HRTF filtering");
         }
 
         delegate* unmanaged<IntPtr, IntPtr, IntPtr, bool> alcReopenDeviceSOFT = null;
@@ -503,7 +682,18 @@ public unsafe class AudioManager
                 freeSources.Enqueue(Al.GenSource());
             }
             Al.alListenerf(Al.AL_GAIN, ALUtils.ClampVolume(ALUtils.LinearToAlGain(_masterVolume)));
-            Music.Init(Al.GenSource(), Al.GenSource(), Al.GenSource());
+        }
+
+        if (sdlAudio != null)
+        {
+            if (deviceEnabled)
+                Music.Init(sdlAudio, Al.GenSource(), Al.GenSource(), Al.GenSource());
+            else
+                Music.Init(sdlAudio);
+        }
+        else if (deviceEnabled)
+        {
+            Music.Init(null, Al.GenSource(), Al.GenSource(), Al.GenSource());
         }
 
         if (deviceEnabled && !nonDefaultDevice)
@@ -580,7 +770,18 @@ public unsafe class AudioManager
                     case AudioEvent.Play:
                     {
                         message.Instance.Looping = message.Data.Y > 0;
-                        if (InRange(message.Instance) && deviceEnabled)
+                        var spatial = message.Instance.SetProperties.Is3D;
+                        var (leftGain, rightGain) = GetSDLGains(message.Instance);
+                        var startedOnSdl = sdlAudio != null &&
+                                           InRange(message.Instance) &&
+                                           sdlAudio.TryStart(message.Instance, message.Data.X,
+                                               leftGain, rightGain, spatial, message.Instance.Looping);
+                        message.Instance.PlayingOnSDL3 = startedOnSdl;
+                        message.Instance.SDL3RemainingDuration = startedOnSdl && !message.Instance.Looping
+                            ? Math.Max(0, message.Instance.Data.Duration - Math.Clamp(message.Data.X, 0, message.Instance.Data.Duration)) /
+                              GetSDLPitch(message.Instance) + 0.05
+                            : message.Instance.Looping && startedOnSdl ? double.PositiveInfinity : 0;
+                        if (!startedOnSdl && InRange(message.Instance) && deviceEnabled)
                         {
                             StartSource(message.Instance, message.Data.X, message.Instance.Looping);
                         }
@@ -602,12 +803,39 @@ public unsafe class AudioManager
                         }
                         break;
                     case AudioEvent.Set3D:
+                    {
+                        var wasSdlVoice = sdlAudio?.HasVoice(message.Instance) == true;
+                        if (wasSdlVoice)
+                        {
+                            sdlAudio!.Stop(message.Instance);
+                            message.Instance.PlayingOnSDL3 = false;
+                        }
+                        message.Instance.SetProperties.Is3D = true;
                         if (message.Instance.Source != -1)
                         {
                             InitSourceProperties((uint)message.Instance.Source, ref message.Instance.SetProperties, message.Instance.Category);
                         }
-                        message.Instance.SetProperties.Is3D = true;
+                        else if (wasSdlVoice && message.Instance.Active && InRange(message.Instance))
+                        {
+                            var elapsed = (float)(audioClock.Elapsed.TotalSeconds - message.Instance.StartTime);
+                            var offset = Math.Max(0, elapsed * message.Instance.SetProperties.Pitch);
+                            var (leftGain, rightGain) = GetSDLGains(message.Instance);
+                            if (sdlAudio != null &&
+                                sdlAudio.TryStart(message.Instance, offset, leftGain, rightGain, true,
+                                    message.Instance.Looping))
+                            {
+                                message.Instance.PlayingOnSDL3 = true;
+                                message.Instance.SDL3RemainingDuration = message.Instance.Looping
+                                    ? double.PositiveInfinity
+                                    : Math.Max(0, message.Instance.Data.Duration - offset) / GetSDLPitch(message.Instance) + 0.05;
+                            }
+                            else if (deviceEnabled)
+                            {
+                                StartSource(message.Instance, offset, false);
+                            }
+                        }
                         break;
+                    }
                     case AudioEvent.SetPosition:
                         if (message.Instance.Source != -1)
                         {
@@ -615,6 +843,7 @@ public unsafe class AudioManager
                                 Al.AL_POSITION, message.Data.X, message.Data.Y, message.Data.Z);
                         }
                         message.Instance.SetProperties.Position = message.Data;
+                        UpdateSDLSpatialVoice(message.Instance);
                         break;
                     case AudioEvent.SetVelocity:
                         if (message.Instance.Source != -1)
@@ -623,14 +852,16 @@ public unsafe class AudioManager
                                 Al.AL_VELOCITY, message.Data.X, message.Data.Y, message.Data.Z);
                         }
                         message.Instance.SetProperties.Velocity = message.Data;
+                        UpdateSDLSpatialVoice(message.Instance);
                         break;
                     case AudioEvent.SetDirection:
                         if (message.Instance.Source != -1 && deviceEnabled)
                         {
                             Al.alSource3f((uint)message.Instance.Source,
-                                Al.AL_VELOCITY, message.Data.X, message.Data.Y, message.Data.Z);
+                                Al.AL_DIRECTION, message.Data.X, message.Data.Y, message.Data.Z);
                         }
-                        message.Instance.SetProperties.Velocity = message.Data;
+                        message.Instance.SetProperties.Direction = message.Data;
+                        UpdateSDLSpatialVoice(message.Instance);
                         break;
                     case AudioEvent.SetPitch:
                         if (message.Instance.Source != -1)
@@ -639,6 +870,7 @@ public unsafe class AudioManager
                                 Al.AL_PITCH, Math.Max(0.001f, message.Data.X));
                         }
                         message.Instance.SetProperties.Pitch = Math.Max(0.001f, message.Data.X);
+                        sdlAudio?.SetPitch(message.Instance, GetSDLPitch(message.Instance));
                         break;
                     case AudioEvent.SetAttenuation:
                         if (message.Instance.Source != -1)
@@ -646,6 +878,12 @@ public unsafe class AudioManager
                             SetAttenuation((uint)message.Instance.Source, message.Data.X, message.Instance.Category);
                         }
                         message.Instance.SetProperties.Attenuation = message.Data.X;
+                        UpdateSDLSpatialVoice(message.Instance);
+                        if (!message.Instance.SetProperties.Is3D)
+                        {
+                            var (left, right) = GetSDLGains(message.Instance);
+                            sdlAudio?.SetGain(message.Instance, left, right);
+                        }
                         break;
                     case AudioEvent.SetCone:
                         if (message.Instance.Source != -1)
@@ -660,6 +898,7 @@ public unsafe class AudioManager
                         message.Instance.SetProperties.ConeInnerAngle = Math.Clamp(message.Data.X, 0, 360);
                         message.Instance.SetProperties.ConeOuterAngle = Math.Clamp(message.Data.Y, 0, 360);
                         message.Instance.SetProperties.ConeOuterGain = Math.Clamp(message.Data.Z, 0, 1);
+                        UpdateSDLSpatialVoice(message.Instance);
                         break;
                     case AudioEvent.SetDistance:
                         if (message.Instance.Source != -1)
@@ -671,19 +910,26 @@ public unsafe class AudioManager
                         }
                         message.Instance.SetProperties.ReferenceDistance = Math.Max(0.001f, message.Data.X);
                         message.Instance.SetProperties.MaxDistance = Math.Max(0.001f, message.Data.Y);
+                        UpdateSDLSpatialVoice(message.Instance);
                         break;
                     case AudioEvent.SetListenerPosition:
                         if(deviceEnabled)
                             Al.alListener3f(Al.AL_POSITION, message.Data.X,  message.Data.Y,  message.Data.Z);
                         listenerPosition = message.Data;
+                        UpdateAllSDLSpatialVoices();
                         break;
                     case AudioEvent.SetListenerVelocity:
                         if(deviceEnabled)
-                            Al.alListener3f(Al.AL_POSITION, message.Data.X,  message.Data.Y,  message.Data.Z);
+                            Al.alListener3f(Al.AL_VELOCITY, message.Data.X, message.Data.Y, message.Data.Z);
+                        listenerVelocity = message.Data;
+                        UpdateAllSDLSpatialVoices();
                         break;
                     case AudioEvent.SetListenerOrientation:
                         if(deviceEnabled)
                             AlSetListenerOrientation(message.Data, message.Data2);
+                        listenerForward = message.Data;
+                        listenerUp = message.Data2;
+                        UpdateAllSDLSpatialVoices();
                         break;
 
                     case AudioEvent.StopAll:
@@ -698,16 +944,29 @@ public unsafe class AudioManager
                     case AudioEvent.SetMasterGain:
                         if(deviceEnabled)
                             Al.alListenerf(Al.AL_GAIN, message.Data.X);
+                        sdlAudio?.SetMasterGain(message.Data.X);
                         break;
                     case AudioEvent.SetCategoryGain:
                         gains[(int)message.Data.Y] = message.Data.X;
                         updateGain = true;
+                        foreach (var snd in playingSounds)
+                            if (snd.Category == (SoundCategory)(int)message.Data.Y)
+                            {
+                                var (left, right) = GetSDLGains(snd);
+                                sdlAudio?.SetGain(snd, left, right);
+                            }
                         break;
                     case AudioEvent.MusicPlay:
                         Music.PlayInternal(message.Stream, message.Data.X, message.Data.Y, message.Data.Z > 0);
                         break;
                     case AudioEvent.MusicStop:
                         Music.StopInternal(message.Data.X);
+                        break;
+                    case AudioEvent.ReopenSDL3DeviceForSmoke:
+                        message.Completion?.TrySetResult(sdlAudio?.ReopenDefaultDeviceForSmoke() ?? false);
+                        break;
+                    case AudioEvent.InspectSDLVoiceGainForSmoke:
+                        message.GainCompletion?.TrySetResult(sdlAudio?.InspectVoiceGainForSmoke(message.Instance) ?? float.NaN);
                         break;
                     case AudioEvent.Quit:
                         quitRequested = true;
@@ -721,10 +980,25 @@ public unsafe class AudioManager
             var updateElapsed = total - last;
             last = total;
             Music.Update(updateElapsed);
+            sdlAudio?.Update();
 
             for (int i = 0; i < playingSounds.Count; i++)
             {
                 var snd = playingSounds[i];
+                if (sdlAudio?.HasVoice(snd) == true)
+                {
+                    if (snd.Looping)
+                        continue;
+                    snd.SDL3RemainingDuration -= updateElapsed * GetSDLPitch(snd);
+                    if (snd.SDL3RemainingDuration <= 0)
+                    {
+                        StopSource(snd);
+                        InstanceStopped(snd);
+                        playingSounds.RemoveAt(i);
+                        i--;
+                    }
+                    continue;
+                }
                 if (snd.Source != -1) // We've allocated a source for this
                 {
                     // check playing
@@ -770,6 +1044,8 @@ public unsafe class AudioManager
         }
         FLLog.Debug("Audio", "Quit music");
         Music.StopInternal(0);
+        sdlAudio?.Dispose();
+        sdlAudio = null;
         //Delete context
         if (deviceEnabled)
         {
@@ -778,5 +1054,18 @@ public unsafe class AudioManager
             Alc.alcCloseDevice(dev);
         }
 
+    }
+
+    internal static bool ShouldKeepOpenAlForHrtf(string requestedBackend, bool hrtfActive) =>
+        hrtfActive && requestedBackend.Equals("auto", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsOpenAlHrtfActive(IntPtr device)
+    {
+        if (device == IntPtr.Zero || !Alc.alcIsExtensionPresent(device, "ALC_SOFT_HRTF"))
+            return false;
+
+        var active = 0;
+        Alc.alcGetIntegerv(device, Alc.ALC_HRTF_SOFT, 1, &active);
+        return active != 0;
     }
 }

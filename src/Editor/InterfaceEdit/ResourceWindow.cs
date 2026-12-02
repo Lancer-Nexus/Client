@@ -54,7 +54,7 @@ public partial class ResourceWindow
             {
                 var path = context.FileSystem.GetBackingFileName(Path.Combine(context.XInterfacePath!,
                     "resources.xml"));
-                File.WriteAllText(path!, resources.ToXml());
+                SDLIOStream.WriteAllText(path!, resources.ToXml());
             }
 
             ImGui.BeginTabBar("##tabbar", ImGuiTabBarFlags.None);

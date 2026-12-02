@@ -1,0 +1,255 @@
+--- a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
++++ b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+@@ -6,6 +6,7 @@
+ using System.IO;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
++using System.Security.Cryptography;
+ 
+ namespace LibreLancer
+ {
+@@ -92,7 +93,8 @@
+         return RunPcm(MemoryMarshal.AsBytes(samples.AsSpan()).ToArray(), SDL3AudioFormat.Float32, 2, 48000);
+     }
+ 
+-    public static int RunDecoded(Stream pcm, SDL3AudioFormat format, int channels, int frequency)
++    public static int RunDecoded(Stream pcm, SDL3AudioFormat format, int channels, int frequency,
++        Action? rewind = null, int repetitions = 1)
+     {
+         ArgumentNullException.ThrowIfNull(pcm);
+         var bytesPerSample = format switch
+@@ -103,12 +105,13 @@
+             _ => throw new ArgumentOutOfRangeException(nameof(format))
+         };
+         var blockAlign = checked(channels * bytesPerSample);
+-        if (channels is < 1 or > 2 || frequency <= 0)
+-        {
+-            Console.Error.WriteLine("SDL3 audio decoder smoke failed: invalid decoded PCM format");
+-            return 1;
+-        }
+-        return RunPcm(pcm, format, channels, frequency);
++        if (channels is < 1 or > 2 || frequency <= 0 || blockAlign <= 0 || repetitions is < 1 or > 16 ||
++            (repetitions > 1 && rewind == null))
++        {
++            Console.Error.WriteLine("SDL3 audio decoder smoke failed: invalid format or loop settings");
++            return 1;
++        }
++        return RunPcm(pcm, format, channels, frequency, rewind, repetitions);
+     }
+ 
+     private static unsafe int RunPcm(byte[] pcm, SDL3AudioFormat format, int channels, int frequency)
+@@ -117,7 +120,8 @@
+         return RunPcm(source, format, channels, frequency);
+     }
+ 
+-    private static unsafe int RunPcm(Stream pcm, SDL3AudioFormat format, int channels, int frequency)
++    private static unsafe int RunPcm(Stream pcm, SDL3AudioFormat format, int channels, int frequency,
++        Action? rewind = null, int repetitions = 1)
+     {
+         _ = Platform.GetHintBoolean("librelancer_audioenabled", true);
+         if (!SDL3.Supported)
+@@ -165,8 +169,12 @@
+             var decodedChunk = new byte[chunkBytes];
+             var totalBytes = 0;
+             var chunks = 0;
++            var completedLoops = 0;
++            var currentLoopBytes = 0;
++            byte[]? expectedLoopHash = null;
++            using var loopHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+             bool eof;
+-            while (true)
++            while (completedLoops < repetitions)
+             {
+                 var length = 0;
+                 eof = false;
+@@ -183,31 +191,47 @@
+ 
+                 if (eof && length % blockAlign != 0)
+                     throw new InvalidDataException($"Decoded PCM ended with an incomplete {blockAlign}-byte audio frame ({length} trailing bytes).");
+-                if (length == 0)
+-                    break;
+-
+-                while (SDL3.SDL_GetAudioStreamQueued(stream) > MaxQueuedBytes)
+-                    SDL3.SDL_Delay(10);
+-                fixed (byte* sampleData = decodedChunk)
++                if (length > 0)
+                 {
+-                    if (!SDL3.SDL_PutAudioStreamData(stream, (IntPtr)sampleData, length))
+-                        throw new InvalidOperationException($"SDL_PutAudioStreamData failed: {SDL3.SDL_GetError()}");
++                    while (SDL3.SDL_GetAudioStreamQueued(stream) > MaxQueuedBytes)
++                        SDL3.SDL_Delay(10);
++                    fixed (byte* sampleData = decodedChunk)
++                    {
++                        if (!SDL3.SDL_PutAudioStreamData(stream, (IntPtr)sampleData, length))
++                            throw new InvalidOperationException($"SDL_PutAudioStreamData failed: {SDL3.SDL_GetError()}");
++                    }
++                    loopHash.AppendData(decodedChunk.AsSpan(0, length));
++                    totalBytes += length;
++                    currentLoopBytes += length;
++                    chunks++;
++                    if (chunks == 1)
++                    {
++                        var queuedBytes = SDL3.SDL_GetAudioStreamQueued(stream);
++                        if (queuedBytes < length)
++                            throw new InvalidOperationException($"SDL audio stream queued only {queuedBytes} of {length} first-chunk bytes");
++                        if (!SDL3.SDL_ResumeAudioStreamDevice(stream))
++                            throw new InvalidOperationException($"SDL_ResumeAudioStreamDevice failed: {SDL3.SDL_GetError()}");
++                    }
+                 }
+-                totalBytes += length;
+-                chunks++;
+-                if (chunks == 1)
++
++                if (eof)
+                 {
+-                    var queuedBytes = SDL3.SDL_GetAudioStreamQueued(stream);
+-                    if (queuedBytes < length)
+-                        throw new InvalidOperationException($"SDL audio stream queued only {queuedBytes} of {length} first-chunk bytes");
+-                    if (!SDL3.SDL_ResumeAudioStreamDevice(stream))
+-                        throw new InvalidOperationException($"SDL_ResumeAudioStreamDevice failed: {SDL3.SDL_GetError()}");
++                    if (currentLoopBytes == 0)
++                        throw new InvalidDataException($"Audio decoder loop {completedLoops + 1} produced no PCM frames.");
++                    var loopDigest = loopHash.GetHashAndReset();
++                    if (expectedLoopHash == null)
++                        expectedLoopHash = loopDigest;
++                    else if (!CryptographicOperations.FixedTimeEquals(expectedLoopHash, loopDigest))
++                        throw new InvalidDataException($"Audio decoder loop {completedLoops + 1} did not reproduce identical PCM.");
++                    completedLoops++;
++                    if (completedLoops == repetitions)
++                        break;
++                    rewind!();
++                    currentLoopBytes = 0;
+                 }
+-                if (eof)
+-                    break;
+             }
+ 
+-            if (totalBytes == 0 || chunks < 2)
++            if (totalBytes == 0 || chunks < 2 || completedLoops != repetitions)
+                 throw new InvalidDataException($"Decoded PCM stream was empty or too short for incremental playback ({totalBytes} bytes in {chunks} chunks).");
+ 
+             var drainAttempts = 0;
+@@ -217,7 +241,7 @@
+             if (remaining != 0)
+                 throw new TimeoutException($"SDL audio stream did not drain; {remaining} bytes remain queued");
+ 
+-            Console.WriteLine($"SDL3 incremental audio stream smoke passed: device={device}, decoded={totalBytes} bytes while playing, chunks={chunks}, drained={remaining}, format={format}/{channels}ch/{frequency}Hz");
++            Console.WriteLine($"SDL3 incremental audio stream smoke passed: device={device}, decoded={totalBytes} bytes while playing, loops={completedLoops}, chunks={chunks}, loopPcmIdentical={(repetitions > 1 ? "yes" : "not-tested")}, drained={remaining}, format={format}/{channels}ch/{frequency}Hz");
+             return 0;
+         }
+         catch (Exception e)
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -612,8 +612,9 @@
+     [STAThread]
+     public static void Main(string[] args)
+     {
+-        if (args.Length == 1 && args[0] == "--sdl3-audio-decoder-smoke")
+-        {
++        if (args.Length == 1 && args[0] is "--sdl3-audio-decoder-smoke" or "--sdl3-audio-loop-smoke")
++        {
++            var loopSmoke = args[0] == "--sdl3-audio-loop-smoke";
+             using var source = typeof(Bell).Assembly.GetManifestResourceStream("LibreLancer.ImUI.bell.ogg");
+             if (source == null)
+             {
+@@ -629,7 +630,9 @@
+                 _ => throw new InvalidOperationException($"Unsupported decoder format: {decoder.Format}")
+             };
+             var channels = decoder.Format is LdFormat.Mono8 or LdFormat.Mono16 ? 1 : 2;
+-            Environment.ExitCode = SDL3AudioSmoke.RunDecoded(decoder, format, channels, decoder.Frequency);
++            Action? reset = loopSmoke ? () => decoder.Seek(0, SeekOrigin.Begin) : null;
++            Environment.ExitCode = SDL3AudioSmoke.RunDecoded(decoder, format, channels, decoder.Frequency,
++                reset, loopSmoke ? 3 : 1);
+             return;
+         }
+         if (args.Length == 1 && args[0] == "--sdl3-audio-smoke")
+@@ -864,6 +867,8 @@
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-context-smoke (live IRenderContext clear, presentation, and screenshot readback)");
+             Console.WriteLine("       Renderer backend diagnostic: --gl-render-context-smoke (OpenGL Renderer2D, text, texture, and screenshot readback)");
++            Console.WriteLine("       Audio diagnostic: --sdl3-audio-decoder-smoke (incremental Vorbis decode to SDL3 audio stream)");
++            Console.WriteLine("       Audio diagnostic: --sdl3-audio-loop-smoke (three decoder passes queued through one SDL3 audio stream)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dds-upload-smoke (compressed two-mip DDS upload and retirement test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR and Basic_FVF in-cone/out-of-cone pixel checks)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1976,7 +1976,11 @@
+ track. Playback resumes after the first chunk; the remainder is decoded and
+ queued in 13 frame-aligned chunks under backpressure. The embedded Vorbis
+ fixture drained to zero on the bundled Linux SDL3 runtime with the dummy output
+-driver. This still does not test the OpenAL replacement features. The source audit is recorded in [SDL3 data/audio feasibility]
++driver. A separate loop smoke rewinds the decoder twice and sends all three
++passes into one stream: 300,996 bytes in 39 chunks, identical PCM digest per
++pass, and zero bytes queued after drain. This verifies queue continuity and
++decoder replay, not audible loop-edge quality or the OpenAL replacement
++features. The source audit is recorded in [SDL3 data/audio feasibility]
+ (evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+ 
+ ### Linux SDL3 bundle build (2026-11-01)
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -37,9 +37,10 @@
+ 
+ 1. Record a concrete SDL3 path/storage requirement before adding a new VFS
+    provider; preserve the existing archive and NAP overlay order.
+-2. Prototype SDL3 audio behind the existing audio-manager boundary. The basic
+-   device/stream path is covered; next add looping and concurrent decode/music
+-   streaming before spatial sound and device-loss recovery.
++2. Prototype SDL3 audio behind the existing audio-manager boundary. Device,
++   incremental decode/feed and repeated-loop queueing are covered; next add
++   concurrent source/music streaming before spatial sound and device-loss
++   recovery.
+ 3. Compare decoded samples, loop continuity, 3D attenuation, device changes and
+    output latency against the current OpenAL backend on each target OS.
+ 
+@@ -53,9 +54,9 @@
+ sample format, submits multiple chunks with queue backpressure, and waits for
+ the queue to drain. It is separate from `AudioManager`: it verifies decoding,
+ device/stream lifecycle, queued PCM acceptance and stream draining, not audible
+-hardware output, concurrent source mixing, 3D attenuation, looping, music
+-crossfades, hotplug recovery or latency parity. Keep OpenAL as the production
+-backend until those behaviors are implemented and compared.
++hardware output, concurrent source mixing, 3D attenuation, music crossfades,
++hotplug recovery or latency parity. Keep OpenAL as the production backend until
++those behaviors are implemented and compared.
+ 
+ The initial Release smoke passed against the bundled Linux x64 SDL3 runtime with
+ `SDL_AUDIO_DRIVER=dummy`; it returned exit code 0 and reported 38,400 queued
+@@ -63,15 +64,20 @@
+ Neither run captures physical output.
+ 
+ The decoder smoke also passed against the bundled runtime and dummy driver.
+-It now passes the production `AudioDecoder` stream directly to SDL's bounded
+-queue feeder instead of copying the full decoded track into memory first. SDL
+-playback resumes after the first chunk; decoding and queue submission then
+-continue in 13 frame-aligned chunks under queue backpressure. The embedded
+-Vorbis fixture produced 100,332 bytes of signed 16-bit stereo PCM at 44.1 kHz,
+-and the queued data drained to zero; the command exited 0. This validates
+-incremental single-track decode/feed while the output queue is active. It does
+-not validate concurrent decoder threads, long-form music, looping, multiple
+-sources, physical output or hardware latency.
++It passes the production `AudioDecoder` stream directly to SDL's bounded queue
++feeder instead of copying the full decoded track into memory first. SDL playback
++resumes after the first chunk; decoding and queue submission continue in
++frame-aligned chunks under queue backpressure. The one-pass fixture produced
++100,332 bytes of signed 16-bit stereo PCM at 44.1 kHz in 13 chunks, then drained
++to zero.
++
++`lancer --sdl3-audio-loop-smoke` additionally rewinds that decoder twice at EOF
++and submits all three passes to the same SDL stream without clearing its queue.
++It streamed 300,996 bytes in 39 chunks, drained to zero, and matched the
++incremental SHA-256 digest for every pass. This verifies deterministic decoder
++replay and uninterrupted queue submission, not audible loop-edge quality on a
++physical device. Concurrent source mixing, long-form music, device hotplug and
++hardware latency remain untested.
+ 
+ The bindings are declared in a focused file instead of enabling the generated
+ `SDL3_FULL` audio header block, which also exposes unrelated APIs. No SDL3
+--- a/patches/series
++++ b/patches/series
+@@ -669,3 +669,4 @@
+ client 2824-verify-legacy-spotlight-production-readback.patch
+ client 2825-run-live-sdl-gpu-context-offscreen.patch
+ client 2826-stream-audio-decoder-incrementally-into-sdl3.patch
++client 2827-smoke-sdl3-audio-decoder-looping.patch

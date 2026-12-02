@@ -431,23 +431,33 @@ namespace LibreLancer.Server
             nc.SetDestroyedParts(sg.Player.DestroyedParts);
             c.UpdateCostume(sg.Player.Costume!);
             c.UpdateComCostume(sg.Player.ComCostume!);
-            c.UpdatePosition(sg.Player.Base, sg.Player.System!, sg.Player.Position, Quaternion.Identity);
+            c.UpdatePosition(sg.Player.Base, sg.Player.System!, sg.Player.Position,
+                MathHelper.QuatFromEulerDegrees(sg.Player.Rotate));
             c.UpdateRank((uint)sg.Player.Rank);
             c.UpdateTime(sg.Time?.Seconds ?? 0);
+            var resolvedEquipment = 0;
+            var resolvedCargo = 0;
             foreach (var eq in sg.Player.Equip)
             {
                 var hp = eq.Hardpoint;
                 if (string.IsNullOrEmpty(hp)) hp = "internal";
                 var equip = game.GameData.Items.Equipment.Get(eq.Item);
                 if (equip != null)
+                {
                     c.AddCargo(equip, hp, 1);
+                    resolvedEquipment++;
+                }
             }
             foreach (var cg in sg.Player.Cargo)
             {
                 var equip = game.GameData.Items.Equipment.Get(cg.Item);
                 if (equip != null)
+                {
                     c.AddCargo(equip, null, cg.Count, cg.IsMissionCargo);
+                    resolvedCargo++;
+                }
             }
+            FLLog.Info("Save", $"Loaded inventory from SaveGame: equipment={sg.Player.Equip.Count}/{resolvedEquipment}, cargo={sg.Player.Cargo.Count}/{resolvedCargo}.");
             foreach (var rep in RepFromSave(game, sg))
             {
                 c.UpdateReputation(rep.fac, rep.rep);
@@ -504,8 +514,12 @@ namespace LibreLancer.Server
         public static void SaveToDbCharacter(GameServer game, SaveGame sg, Character db) =>
             FromSaveGameInternal(game, sg, db);
 
-        public static NetCharacter OpenSaveGame(GameServer game, SaveGame sg) =>
-            FromSaveGameInternal(game, sg);
+        public static NetCharacter OpenSaveGame(GameServer game, SaveGame sg, long characterId = 0)
+        {
+            var character = FromSaveGameInternal(game, sg);
+            character.charId = characterId;
+            return character;
+        }
 
         public static async Task<NetCharacter> FromDb(long id, GameServer game)
         {
@@ -611,10 +625,10 @@ namespace LibreLancer.Server
             {
                 Id = charId,
                 Rank = (int)Rank,
-                Ship = Ship!.Nickname,
-                Name = Name!,
+                Ship = Ship?.Nickname ?? string.Empty,
+                Name = Name ?? string.Empty,
                 Funds = Credits,
-                Location = gData.Items.Bases.Get(Base)!.System!
+                Location = gData.Items.Bases.Get(Base)?.System ?? System ?? string.Empty
             };
             return selectable;
         }

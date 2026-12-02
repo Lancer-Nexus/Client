@@ -1,20 +1,38 @@
+#include "includes/NormalMap.hlsl"
 #include "includes/Lighting.hlsl"
+#include "includes/Modulate.hlsl"
+#ifndef PBR_VIEW_VECTOR
 #include "includes/Camera.hlsl"
+#endif
+#include "includes/OutputColor.hlsl"
 
-Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
-SamplerState DtSampler : register(s0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState DtSampler : register(s0, TEXTURE_SPACE);
 
-Texture2D<float4> EtTexture : register(t1, TEXTURE_SPACE);
-SamplerState EtSampler : register(s1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> EtTexture : register(t1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState EtSampler : register(s1, TEXTURE_SPACE);
 
-Texture2D<float4> NtTexture : register(t2, TEXTURE_SPACE);
-SamplerState NtSampler : register(s2, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> NtTexture : register(t2, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState NtSampler : register(s2, TEXTURE_SPACE);
 
-Texture2D<float4> MtTexture : register(t3, TEXTURE_SPACE);
-SamplerState MtSampler : register(s3, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> MtTexture : register(t3, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState MtSampler : register(s3, TEXTURE_SPACE);
 
-Texture2D<float4> RtTexture : register(t4, TEXTURE_SPACE);
-SamplerState RtSampler : register(s4, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> RtTexture : register(t4, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState RtSampler : register(s4, TEXTURE_SPACE);
+
+[[vk::combinedImageSampler]] Texture2D<float4> BtTexture : register(t8, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState BtSampler : register(s8, TEXTURE_SPACE);
+
+[[vk::combinedImageSampler]] Texture2D<float4> B2Texture : register(t9, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState B2Sampler : register(s9, TEXTURE_SPACE);
+
+#ifdef ENVMAP
+[[vk::combinedImageSampler]] TextureCube<float4> EnvTexture : register(t5, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] TextureCube<float4> EnvDiffuseTexture : register(t7, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState EnvSampler : register(s5, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState EnvDiffuseSampler : register(s7, TEXTURE_SPACE);
+#endif
 
 #define M_PI 3.141592653589793
 #define c_MinRoughness 0.04
@@ -31,6 +49,16 @@ struct Input
 #endif
     float4 color: TEXCOORD4;
     float4 viewPosition: TEXCOORD5;
+#ifdef PBR_VIEW_VECTOR
+    float3 cameraToSurface: TEXCOORD11;
+#endif
+#ifdef VERTEX_LIGHTING
+    float3 diffuseTermFront: TEXCOORD6;
+    float3 diffuseTermBack: TEXCOORD7;
+    float3 ambientTermFront: TEXCOORD8;
+    float3 ambientTermBack: TEXCOORD9;
+#endif
+    bool frontFacing: SV_IsFrontFace;
 };
 
 cbuffer PBRParameters : register(b3, UNIFORM_SPACE)
@@ -40,17 +68,30 @@ cbuffer PBRParameters : register(b3, UNIFORM_SPACE)
     float Oc;
     float Roughness;
     float Metallic;
+    float NormalStrength;
+    float EnvMipCount;
+    float EnvMapStrength;
+    float EnvPrefiltered;
+    float EnvDiffuseEnabled;
+    float FeatureFlags;
+    float3 PBRPadding;
+    float4 DetailMapParameters;
+    float3 AmbientScale;
+    float AmbientPadding;
+    float4 TexCoordSelectors1;
+    float4 TexCoordSelectors2;
+    float2 FadeRange;
+    float2 FadePadding;
 };
 
-cbuffer TexCoordSelectors : register(b5, UNIFORM_SPACE)
+bool HasFeature(uint feature)
 {
-    int4 TexCoordSelectors1;
-    int4 TexCoordSelectors2;
-};
+    return (((uint)FeatureFlags) & feature) != 0;
+}
 
 float2 GetTexCoord(int index, Input input)
 {
-    int selector = index > 3
+    float selector = index > 3
         ? TexCoordSelectors2[index - 4]
         : TexCoordSelectors1[index];
     return selector > 0 ? input.texCoord2 : input.texCoord1;
@@ -59,11 +100,8 @@ float2 GetTexCoord(int index, Input input)
 #ifdef NORMALMAP
 float3 getNormal(Input input)
 {
-    float3 n = NtTexture.Sample(NtSampler, GetTexCoord(2, input)).xyz;
-    n.xy = (n.xy * 2.0 - 1.0);
-    n.z = sqrt(1.0 - dot(n.xy, n.xy));
-    n = normalize(n);
-    return normalize(mul(input.tbn, n));
+    float3 n = DecodeBc5Normal(NtTexture.Sample(NtSampler, GetTexCoord(2, input)).xy, NormalStrength);
+    return TransformNormalMap(n, input.tbn);
 }
 #else
 float3 getNormal(Input input)
@@ -152,26 +190,113 @@ float microfacetDistribution(PBRInfo pbrInputs)
     return roughnessSq / (M_PI * f * f);
 }
 
-float4 SRGBtoLinear(float4 srgbIn)
+#ifdef ENVMAP
+// Analytic approximation of the split-sum specular BRDF integral (Epic Games).
+float2 IntegrateEnvironmentBrdfApprox(float NdotV, float roughness)
 {
-    float3 bLess = step((float3)0.04045,srgbIn.xyz);
-    float3 linOut = lerp( srgbIn.xyz/(float3)12.92, pow((srgbIn.xyz+(float3)0.055)/(float3)1.055,(float3)2.4), bLess );
-    return float4(linOut, srgbIn.a);
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    return float2(-1.04, 1.04) * a004 + r.zw;
 }
+#endif
 
 float fquadratic(float x, float3 params)
 {
     return x * x * params.x + x * params.y + params.z;
 }
 
+#ifdef DEPTH_ONLY
+float4 main(Input input) : SV_Target0
+{
+    if (PBRPadding.x > 0.5)
+    {
+        float alpha = DtTexture.Sample(DtSampler, GetTexCoord(0, input)).a;
+        if (alpha < 0.5)
+            discard;
+    }
+    return 0;
+}
+#else
 float4 main(Input input) : SV_Target0
 {
     float3 n = getNormal(input);
-    float metallic = getMetallic(input);
-    float perceptualRoughness = getRoughness(input);
+#ifdef SHADOWMAP
+#endif
+    if (!input.frontFacing)
+        n = -n;
+    float metallic = saturate(getMetallic(input));
+    float perceptualRoughness = clamp(getRoughness(input), c_MinRoughness, 1.0);
     float alphaRoughness = perceptualRoughness * perceptualRoughness;
+    float3 ambientScale = SRGBToLinearOutput(float4(AmbientScale, 1.0)).rgb;
 
-    float4 baseColor = SRGBtoLinear(DtTexture.Sample(DtSampler, GetTexCoord(0, input)) * Dc);
+    float2 baseUv = GetTexCoord(0, input);
+    if (HasFeature(4))
+    {
+        if (DetailMapParameters.y > 0.5) baseUv.x = 1.0 - baseUv.x;
+        if (DetailMapParameters.z > 0.5) baseUv.y = 1.0 - baseUv.y;
+    }
+    float4 baseTexture = SRGBToLinearOutput(DtTexture.Sample(DtSampler, baseUv));
+#ifdef SHADOWMAP
+    if (ShadowDebugVisibility > 3.5)
+    {
+        float3 comparison = DirectionalShadowComparison(input.worldPosition);
+        return float4(ToDisplayOutput(float4(comparison, 1.0)).rgb, baseTexture.a);
+    }
+    if (ShadowDebugVisibility > 2.5)
+    {
+        float3 projectedSample = DirectionalShadowReceiverSample(input.worldPosition);
+        return float4(ToDisplayOutput(float4(projectedSample, 1.0)).rgb, baseTexture.a);
+    }
+    if (ShadowDebugVisibility > 1.5)
+    {
+        float3 coordinates = DirectionalShadowCoordinates(input.worldPosition);
+        return float4(ToDisplayOutput(float4(coordinates, 1.0)).rgb, baseTexture.a);
+    }
+    if (ShadowDebugVisibility > 0.5)
+    {
+        float visibility = DirectionalShadowVisibility(input.worldPosition);
+        return float4(ToDisplayOutput(float4(visibility.xxx, baseTexture.a)).rgb, baseTexture.a);
+    }
+#endif
+    float4 illuminationTexture = baseTexture;
+    float4 illuminationSample = 0;
+    if (HasFeature(2))
+    {
+        float2 detailUv = GetTexCoord(5, input);
+        float tileRate = 1.0;
+        if (HasFeature(4))
+        {
+            if (DetailMapParameters.y > 0.5) detailUv.x = 1.0 - detailUv.x;
+            if (DetailMapParameters.z > 0.5) detailUv.y = 1.0 - detailUv.y;
+            tileRate = DetailMapParameters.x;
+        }
+        float4 detailSample = BtTexture.Sample(BtSampler, detailUv * tileRate);
+        if (HasFeature(8))
+        {
+            if (baseTexture.a >= 0.99)
+                detailSample = B2Texture.Sample(B2Sampler, detailUv * DetailMapParameters.w);
+        }
+        float3 detail = SRGBToLinearOutput(detailSample).rgb;
+        float3 detailedBase = Mod2x(baseTexture.rgb, detail);
+        baseTexture.rgb = HasFeature(64)
+            ? lerp(baseTexture.rgb, detailedBase, baseTexture.a < 0.99 ? 1.0 : 0.0)
+            : detailedBase;
+
+        if (HasFeature(16))
+        {
+            float4 illuminationDetail = SRGBToLinearOutput(
+                B2Texture.Sample(B2Sampler, detailUv * DetailMapParameters.w));
+            illuminationSample = Mod2x(illuminationDetail, illuminationTexture);
+        }
+    }
+    if (PBRPadding.x > 0.5 && baseTexture.a < 0.5)
+        discard;
+    float4 vertexColor = HasFeature(32)
+        ? SRGBToLinearOutput(input.color)
+        : float4(1.0, 1.0, 1.0, 1.0);
+    float4 baseColor = baseTexture * SRGBToLinearOutput(Dc) * vertexColor;
 
     float3 f0 = 0.04;
     float3 diffuseColor = baseColor.rgb * ((float3)1.0 - f0);
@@ -188,7 +313,11 @@ float4 main(Input input) : SV_Target0
     float3 specularEnvironmentR90 = float3(1.0, 1.0, 1.0) * reflectance90;
 
     float3 color = 0;
+#ifdef PBR_VIEW_VECTOR
+    float3 v = normalize(input.cameraToSurface);
+#else
     float3 v = normalize(CameraPosition - input.worldPosition);
+#endif
 
     for(int i = 0; i < MAX_LIGHTS; i++)
     {
@@ -205,7 +334,7 @@ float4 main(Input input) : SV_Target0
         else
         {
             surfaceToLight = normalize(Lights[i].Position - input.worldPosition);
-            float distanceToLight = length(surfaceToLight);
+            float distanceToLight = length(Lights[i].Position - input.worldPosition);
             float3 curve = Lights[i].Attenuation;
             attenuation = Lights[i].Type == 1.0
                 ? 1.0 / (curve.x + curve.y * distanceToLight + curve.z * (distanceToLight * distanceToLight))
@@ -214,20 +343,20 @@ float4 main(Input input) : SV_Target0
             {
                 float rho = dot(surfaceToLight, -Lights[i].Direction);
                 float spotlightFactor = pow(clamp((rho - Lights[i].Phi) / (Lights[i].Theta - Lights[i].Phi),0.,1.), Lights[i].Falloff);
-                float NdotL = max(dot(n, Lights[i].Direction), 0.0);
-                if (NdotL > 0.0)
-                {
-                    attenuation *= spotlightFactor;
-                }
-                else
-                {
-                    attenuation = 0.0;
-                }
+                attenuation *= spotlightFactor;
             }
         }
         float3 l = surfaceToLight;
         float3 h = normalize(l+v);
-        float NdotL = clamp(dot(n, l), 0.001, 1.0);
+        float NdotL = max(dot(n, l), 0.0);
+        if (NdotL <= 0.0) continue;
+#ifdef SHADOWMAP
+        float shadowVisibility = (Lights[i].Shadow > 0.5 && ShadowDebugVisibility <= 0.5)
+            ? DirectionalShadowVisibility(input.worldPosition)
+            : 1.0;
+#else
+        float shadowVisibility = 1.0;
+#endif
         float NdotV = clamp(abs(dot(n, v)), 0.001, 1.0);
         float NdotH = clamp(dot(n, h), 0.0, 1.0);
         float LdotH = clamp(dot(l, h), 0.0, 1.0);
@@ -253,13 +382,64 @@ float4 main(Input input) : SV_Target0
         // Calculation of analytical lighting contribution
         float3 diffuseContrib = (1.0 - F) * diffuseLambert(pbrInputs);
         float3 specContrib = F * G * D / (4.0 * NdotL * NdotV);
-        color += NdotL * Lights[i].Diffuse * attenuation * (diffuseContrib + specContrib);
+        float3 lightDiffuse = SRGBToLinearOutput(float4(Lights[i].Diffuse, 1.0)).rgb;
+        float3 lightAmbient = SRGBToLinearOutput(float4(Lights[i].Ambient, 1.0)).rgb;
+        color += NdotL * lightDiffuse * attenuation * shadowVisibility * specContrib;
+        color += NdotL * lightDiffuse * attenuation * shadowVisibility * diffuseContrib;
+        color += diffuseColor * lightAmbient * attenuation * ambientScale;
     }
-    color += AmbientColor.xyz * baseColor.xyz;
+#ifdef ENVMAP
+    // Environment cubes are world-aligned; do not rotate their lookup with the camera.
+    float3 reflection = reflect(-v, n);
+    reflection.z = -reflection.z;
+    float envMip = EnvPrefiltered > 0.5 ? perceptualRoughness * EnvMipCount : 0.0;
+    float4 environmentSample = EnvTexture.SampleLevel(EnvSampler, reflection, envMip);
+    float3 envColor = PBRPadding.y > 0.5
+        ? environmentSample.rgb
+        : SRGBToLinearOutput(environmentSample).rgb;
+    float NdotV = saturate(abs(dot(n, v)));
+    float3 envFresnel = specularColor + (1.0 - specularColor) * pow(1.0 - NdotV, 5.0);
+    float2 envBrdf = IntegrateEnvironmentBrdfApprox(NdotV, perceptualRoughness);
+    color += envColor * (specularColor * envBrdf.x + envBrdf.y) * EnvMapStrength;
+    // Surface metadata can provide cosine-convolved irradiance (stored as E/pi).
+    // Older catalogs retain the low-frequency final-mip fallback.
+    if (HasFeature(1))
+    {
+        float4 diffuseEnvironmentSample = EnvDiffuseEnabled > 0.5
+            ? EnvDiffuseTexture.SampleLevel(EnvDiffuseSampler, n, 0.0)
+            : EnvTexture.SampleLevel(EnvSampler, n, EnvMipCount);
+        float3 diffuseEnvironment = (EnvDiffuseEnabled > 0.5 ? PBRPadding.z : PBRPadding.y) > 0.5
+            ? diffuseEnvironmentSample.rgb
+            : SRGBToLinearOutput(diffuseEnvironmentSample).rgb;
+        color += diffuseColor * diffuseEnvironment * (1.0 - envFresnel) * EnvMapStrength * ambientScale;
+    }
+#endif
+    // PBR already evaluates its specular BRDF per pixel, so evaluate diffuse
+    // and ambient light here as well instead of using legacy vertex-light sums.
+    color += diffuseColor * SRGBToLinearOutput(float4(AmbientColor.xyz, 1.0)).rgb * ambientScale;
 
     #ifdef ET_ENABLED
-    color += SRGBtoLinear(float4(Ec.rgb * EtTexture.Sample(EtSampler, GetTexCoord(1, input)).rgb, 1)).rgb;
+    float3 emissiveColor = SRGBToLinearOutput(float4(Ec.rgb, 1.0)).rgb;
+    float3 emissiveTexture = SRGBToLinearOutput(float4(
+        EtTexture.Sample(EtSampler, GetTexCoord(1, input)).rgb, 1.0)).rgb;
+    color += emissiveColor * emissiveTexture;
     #endif
 
-    return  float4(pow(color,(float3)1.0/2.2), baseColor.a);
+    if (HasFeature(16))
+        color = lerp(color, illuminationSample.rgb, illuminationSample.a);
+
+    // Match the legacy material path: fog attenuates the fully lit and emissive
+    // surface in linear scene space before HDR tone mapping or LDR encoding.
+    if (FogMode > 0)
+        color = ApplyFogLinear(input.viewPosition, color);
+
+    float outputAlpha = HasFeature(8) || HasFeature(16) || HasFeature(128) ? 1.0 : baseColor.a;
+    float fadeFactor = 1.0;
+    if (FadeRange.y > FadeRange.x)
+    {
+        float dist = length(input.viewPosition.xyz);
+        fadeFactor = saturate((FadeRange.y - dist) / (FadeRange.y - FadeRange.x));
+    }
+    return ToDisplayOutput(float4(color, outputAlpha * Oc * fadeFactor));
 }
+#endif

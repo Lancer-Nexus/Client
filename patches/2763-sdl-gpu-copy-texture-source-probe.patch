@@ -1,0 +1,111 @@
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -532,6 +532,7 @@
+         var fvfTargetControl = !skinnedDfm && realVmeshVertices == null &&
+                                Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_TARGET_CONTROL") == "1";
+         var fvfHdrTextureControl = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_HDR_TEXTURE_CONTROL") == "1";
++        var fvfPbrTextureControl = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_PBR_TEXTURE_CONTROL") == "1";
+         var copyFixtureTextureControl = !skinnedDfm &&
+                                         Environment.GetEnvironmentVariable("LANCER_SDL_GPU_COPY_TEXTURE_CONTROL") == "1";
+         if (realVmeshVertices != null || skinnedDfm)
+@@ -1017,6 +1018,13 @@
+                 {
+                     transfer_buffer = readbackBuffer, offset = 40, pixels_per_row = 0, rows_per_layer = 0
+                 });
++            var fixtureProbe = prePbrProbe;
++            fixtureProbe.texture = pbrDiffuseTexture;
++            SDL3.SDL_DownloadFromGPUTexture(copyPass, fixtureProbe,
++                new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = readbackBuffer, offset = 44, pixels_per_row = 0, rows_per_layer = 0
++                });
+             SDL3.SDL_EndGPUCopyPass(copyPass);
+             copyPass = IntPtr.Zero;
+ 
+@@ -1243,15 +1251,20 @@
+                 vertexBindings[0].buffer = vertexBuffer;
+                 vertexBindings[0].offset = (uint)(3 * 8 * sizeof(float));
+                 SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 1);
++                var fvfControlTexture = fvfHdrTextureControl ? hdrSceneTexture :
++                    fvfPbrTextureControl ? pbrDiffuseTexture : diffuseTexture;
++                var fvfControlTextureName = fvfHdrTextureControl ? "HDR RGBA16F" :
++                    fvfPbrTextureControl ? "RGBA8 fixture" : "BC5 normal";
+                 textureBindings[0] = new SDL3.SDL_GPUTextureSamplerBinding
+                 {
+-                    texture = fvfHdrTextureControl ? hdrSceneTexture : diffuseTexture,
++                    texture = fvfControlTexture,
+                     sampler = normalSampler
+                 };
+                 SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
+                 SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+                 SDL3.SDL_EndGPURenderPass(renderPass);
+                 renderPass = IntPtr.Zero;
++                Console.WriteLine($"Direct FVF texture-source control bound {fvfControlTextureName}.");
+                 Console.WriteLine(fvfHdrTextureControl
+                     ? "Rendered the direct FVF3 shader from the HDR scene texture into the readable target."
+                     : "Rendered a direct FVF3 diagnostic shader draw into the readable target.");
+@@ -1406,8 +1419,8 @@
+             if (fvfTargetControl)
+             {
+                 var controlPixel = centerPixel;
+-                controlPixel.x = (uint)(width * 0.30f);
+-                controlPixel.y = (uint)(height * 0.80f);
++                controlPixel.x = width / 2;
++                controlPixel.y = height / 2;
+                 pixelDestination.offset = 52;
+                 SDL3.SDL_DownloadFromGPUTexture(copyPass, controlPixel, pixelDestination);
+             }
+@@ -1468,10 +1481,15 @@
+             var prePbrCenterB = Marshal.ReadByte(mappedPixel, 38);
+             var prePbrCenterA = Marshal.ReadByte(mappedPixel, 39);
+             var sceneProbeHalf = new ReadOnlySpan<Half>((void*)IntPtr.Add(mappedPixel, 40), 4);
++            var fixtureR = Marshal.ReadByte(mappedPixel, 44);
++            var fixtureG = Marshal.ReadByte(mappedPixel, 45);
++            var fixtureB = Marshal.ReadByte(mappedPixel, 46);
++            var fixtureA = Marshal.ReadByte(mappedPixel, 47);
+             Console.WriteLine($"SDL_GPU pre-PBR probes: readable corner=({prePbrR},{prePbrG},{prePbrB},{prePbrA}), " +
+                               $"center=({prePbrCenterR},{prePbrCenterG},{prePbrCenterB},{prePbrCenterA}), " +
+                               $"HDR scene=({(float)sceneProbeHalf[0]:F3},{(float)sceneProbeHalf[1]:F3}," +
+-                              $"{(float)sceneProbeHalf[2]:F3},{(float)sceneProbeHalf[3]:F3}).");
++                              $"{(float)sceneProbeHalf[2]:F3},{(float)sceneProbeHalf[3]:F3}), " +
++                              $"uploaded RGBA fixture=({fixtureR},{fixtureG},{fixtureB},{fixtureA}).");
+             if (fvfTargetControl)
+                 Console.WriteLine($"SDL_GPU direct FVF target probe: ({Marshal.ReadByte(mappedPixel, 52)}," +
+                                   $"{Marshal.ReadByte(mappedPixel, 53)},{Marshal.ReadByte(mappedPixel, 54)},{Marshal.ReadByte(mappedPixel, 55)}).");
+diff --git a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -64,6 +64,16 @@
+ application manifest. The capture is
+ `Data/NAP/QA/sdl-gpu-slot-binding-20261031/pbr-alpha-shadow-offscreen-readback.ppm`.
+ 
++Patch 2763 adds a direct readback of the uploaded opaque RGBA fixture alongside
++the offscreen and HDR probes. This distinguishes fixture upload contents from
++copy-fragment sampling, but its GPU result is pending: the current host has no
++SDL3 native library, so `--sdl-gpu-smoke` exits before SDL initialization with
++`SDL_GPU smoke requires SDL3`. The standalone and cluster-enabled Release builds
++both compile successfully; no runtime pixel result is claimed for patch 2763.
++The SDL3-independent production shader audit also passes: 27 bundles and 3,496
++variants parse with binding and uniform-block metadata. It does not include the
++separate copy-smoke bundle or establish GPU sampling behavior.
++
+ Patch 2760 recognizes `SeparateSampler` resources as SDL sampler slots. The production PBR diagnostic now accepts the reflected sampler map for paired separate-image/sampler SPIR-V; unpaired separate images remain outside the sampler binding contract.
+ Patch 2761 replaces the invalid internal opaque blend pair with valid disabled-blend factors in SDL pipeline descriptors. The verified active-NAP skinned-DFM run on Vulkan/RTX 5060 creates the PBR pipelines and records production PBR draws without a Vulkan/device error. Reflection reports vertex storage binding `set 0, binding 9 -> SDL slot 0`; the 1,792-byte bone buffer is passed through that slot.
+ 
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -697,3 +697,4 @@
+ | 2760 | Bind paired SDL_GPU separate samplers by reflection |
+ | 2761 | Set valid disabled SDL_GPU blend factors |
+ | 2762 | Use readable color targets for SDL_GPU production smoke readback |
++| 2763 | Probe uploaded SDL_GPU copy-source texture data |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -605,3 +605,4 @@
+ client 2760-bind-sdl-gpu-separate-samplers.patch
+ client 2761-set-valid-sdl-gpu-disabled-blend-factors.patch
+ client 2762-sdl-gpu-dfm-readable-target-probe.patch
++client 2763-sdl-gpu-copy-texture-source-probe.patch

@@ -5,6 +5,7 @@
 using System;
 using System.Numerics;
 using LibreLancer.Data;
+using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Graphics;
 using LibreLancer.Resources;
@@ -16,10 +17,11 @@ namespace LibreLancer.Render
     {
         private const float BASE_SIZE = 10f;
         private Vector3 pos;
-        private Vector3 forward;
+        private Vector3 forward = Vector3.UnitZ;
 
         private SystemRenderer? sys;
         private LightEquipment equip;
+        private readonly DynamicLight emittedLight = new();
         internal GameObject? OcclusionOwner { get; set; }
         public bool LightOn = true;
         private static Random rnd = new();
@@ -77,7 +79,7 @@ namespace LibreLancer.Render
                 0,
                 SortLayers.CORONA,
                 BlendMode.Additive,
-                depthTest: false
+                depthTest: true
             );
         }
 
@@ -130,7 +132,7 @@ namespace LibreLancer.Render
                 0,
                 SortLayers.CORONA,
                 BlendMode.Additive,
-                depthTest: false
+                depthTest: true
             );
 
         }
@@ -154,18 +156,23 @@ namespace LibreLancer.Render
             return MathHelper.Clamp((cosAngle - cosEnd) / (cosStart - cosEnd), 0f, 1f);
         }
 
-
         private double timer = 0;
         private bool lt_on = true;
         private Color3f colorBulb;
         private Color3f colorGlow;
 
-        public override void Update(double time, Vector3 position, Matrix4x4 transform)
+        public void SetTransform(Transform3D transform)
+        {
+            pos = transform.Position;
+            if (equip.FlareCone != null)
+                forward = Vector3.Transform(new(0,0,-1), transform.Orientation);
+        }
+
+        public override void Update(double time, Transform3D transform)
         {
             if (!LightOn || sys == null)
                 return;
-            pos = position;
-            forward = transform.GetForward();
+
             if (equip.Animated)
             {
                 timer -= time;
@@ -190,8 +197,21 @@ namespace LibreLancer.Render
             }
         }
 
-        public override bool PrepareRender(ICamera camera, NebulaRenderer nr, SystemRenderer sys, bool forceCull)
+        internal static bool ShouldEmitRangeLight(bool forceCull, bool lightOn, bool showLight,
+            float emitRange, bool rangeIntersectsView, bool emitterOccluded = false) =>
+            !forceCull && lightOn && showLight && float.IsFinite(emitRange) && emitRange > 0 &&
+            rangeIntersectsView && !emitterOccluded;
+
+        public override bool PrepareRender(ICamera camera, NebulaRenderer? nr, SystemRenderer sys, bool forceCull)
         {
+            this.sys = sys;
+            var showLight = !equip.Animated || !lt_on;
+            var emitRange = equip.EmitRange;
+            var rangeIntersectsView = float.IsFinite(emitRange) && emitRange > 0 &&
+                                      camera.FrustumCheck(new BoundingSphere(pos, emitRange));
+            var emitRangeCandidate = ShouldEmitRangeLight(forceCull, LightOn, showLight, emitRange,
+                rangeIntersectsView);
+
             var visible = (
                 !forceCull &&
                 LightOn &&
@@ -199,10 +219,10 @@ namespace LibreLancer.Render
                 camera.FrustumCheck(new BoundingSphere(pos, equip.BulbSize * 3)) &&
                 GetViewConeFade(forward, camera.Position - pos, equip.FlareCone) > 0
             );
-            this.sys = sys;
-            var showLight = !equip.Animated || !lt_on;
 
-            if (visible && sys.World.Physics is { } physics)
+            var checkOcclusion = visible || emitRangeCandidate;
+            var emitterOccluded = false;
+            if (checkOcclusion && sys.World.Physics is { } physics)
             {
                 var toLight = pos - camera.Position;
                 var distance = toLight.Length();
@@ -214,14 +234,27 @@ namespace LibreLancer.Render
                         allowDynAsteroids: true,
                         out _, out _, out _))
                 {
-                    visible = false;
+                    emitterOccluded = true;
                 }
             }
 
-            if (equip.EmitRange > 0 && showLight && camera.FrustumCheck(new BoundingSphere(pos, equip.EmitRange)))
+            if (ShouldEmitRangeLight(forceCull, LightOn, showLight, emitRange, rangeIntersectsView,
+                    emitterOccluded))
             {
-                // sys.PointLightDX(pos, equip.EmitRange, new Color4(equip.GlowColor, 1), equip.EmitAttenuation);
+                emittedLight.LightGroup = OcclusionOwner?.RenderComponent?.LightGroup ?? 0;
+                emittedLight.Active = true;
+                emittedLight.Light = new RenderLight
+                {
+                    Kind = LightKind.Point,
+                    Position = pos,
+                    Attenuation = equip.EmitAttenuation,
+                    Color = colorGlow,
+                    Range = emitRange
+                };
+                sys.SystemLighting.AddFrameLight(emittedLight, true);
             }
+
+            visible &= !emitterOccluded;
 
             if (visible)
             {

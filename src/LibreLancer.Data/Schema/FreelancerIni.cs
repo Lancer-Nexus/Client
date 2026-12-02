@@ -1,10 +1,11 @@
-﻿// MIT License - Copyright (c) Malte Rupprecht, Callum McGing
+// MIT License - Copyright (c) Malte Rupprecht, Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
 using System;
 using System.Collections.Generic;
 using System.IO;
+using LibreLancer;
 using LibreLancer.Data.Dll;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.IO;
@@ -18,6 +19,7 @@ public class FreelancerIni
     public List<string> StartupMovies { get; private set; }
 
     public string DataPath { get; private set; } = null!;
+    public List<string> SurfaceMapPaths { get; } = [];
     public List<string> SolarPaths { get; private set; }
     public string? UniversePath { get; private set; }
     public string? HudPath { get; private set; }
@@ -47,6 +49,8 @@ public class FreelancerIni
     public string? BodypartsPath { get; private set; }
     public string? CostumesPath { get; private set; }
     public string? EffectShapesPath { get; private set; }
+    public string? JumpEffectsPath { get; private set; }
+    public string? GateTunnelsPath { get; private set; }
     //Extended. Not in vanilla
     public string? DacomPath { get; private set; } = @"EXE\dacom.ini";
 
@@ -88,6 +92,22 @@ public class FreelancerIni
 
     private static string FindIni(FileSystem vfs) => vfs.FileExists("librelancer.ini") ? "librelancer.ini" : @"EXE\freelancer.ini";
 
+    private static string? FindResourceDll(FileSystem vfs, string name, bool isLibrelancer)
+    {
+        var path = isLibrelancer ? name : "EXE\\" + name;
+        if (vfs.FileExists(path))
+            return path;
+
+        if (isLibrelancer && !name.StartsWith("EXE\\", StringComparison.OrdinalIgnoreCase))
+        {
+            path = "EXE\\" + name;
+            if (vfs.FileExists(path))
+                return path;
+        }
+
+        return null;
+    }
+
     private static string EndInSep(string path)
     {
         if (path[path.Length - 1] == '/' || path[path.Length - 1] == '\\')
@@ -103,8 +123,8 @@ public class FreelancerIni
         if (IsLibrelancer)
         {
             DacomPath = null;
-            NewPlayerPath = "newplayer.fl";
-            MpNewCharacterPath = "mpnewcharacter.fl";
+            NewPlayerPath = @"EXE\newplayer.fl";
+            MpNewCharacterPath = @"EXE\mpnewcharacter.fl";
         }
 
         EquipmentPaths = [];
@@ -155,10 +175,10 @@ public class FreelancerIni
                     Resources = [];
                     //NOTE: Freelancer hardcodes resources.dll
                     //Not hardcoded for librelancer.ini as it will break
-                    string start = IsLibrelancer ? "" : "EXE\\";
-                    string? resdll = start + "resources.dll";
-                    if (!IsLibrelancer) {
-                        if (vfs.FileExists(resdll))
+                    if (!IsLibrelancer)
+                    {
+                        var resdll = FindResourceDll(vfs, "resources.dll", isLibrelancer: false);
+                        if (resdll != null)
                         {
                             using var stream = vfs.Open(resdll);
                             Resources.Add(ResourceDll.FromStream(stream, vfs.GetBackingFileName(resdll)));
@@ -172,8 +192,8 @@ public class FreelancerIni
                     {
                         if (e.Name.ToLowerInvariant () != "dll")
                             continue;
-                        string dllname = start + e[0];
-                        if (vfs.FileExists(dllname))
+                        var dllname = FindResourceDll(vfs, e[0].ToString(), IsLibrelancer);
+                        if (dllname != null)
                         {
                             using var stream = vfs.Open(dllname);
                             Resources.Add(ResourceDll.FromStream(stream, vfs.GetBackingFileName(dllname)));
@@ -196,7 +216,7 @@ public class FreelancerIni
                         switch(e.Name.ToLowerInvariant())
                         {
                             case "xinterface":
-                                if (Directory.Exists(e[0].ToString()))
+                                if (SDLIOStream.DirectoryExists(e[0].ToString()))
                                     XInterfacePath = e[0].ToString();
                                 else
                                     XInterfacePath = DataPath + e[0];
@@ -221,6 +241,12 @@ public class FreelancerIni
                 case "data":
                     foreach (Entry e in s) {
                         switch (e.Name.ToLowerInvariant ()) {
+                            case "surface_maps":
+                                if (e.Count == 1 && SurfaceMapsIni.IsRelativeAssetPath(e[0].ToString()))
+                                    SurfaceMapPaths.Add(DataPath + e[0]);
+                                else
+                                    FLLog.Warning("Surface", "Invalid surface_maps path; expected one relative INI path");
+                                break;
                             case "solar":
                                 SolarPaths.Add(DataPath + e[0]);
                                 break;
@@ -262,6 +288,12 @@ public class FreelancerIni
                                 break;
                             case "effects":
                                 EffectPaths.Add(DataPath + e[0]);
+                                break;
+                            case "jump_effect":
+                                JumpEffectsPath = DataPath + e[0];
+                                break;
+                            case "gate_tunnels":
+                                GateTunnelsPath = DataPath + e[0];
                                 break;
                             case "explosions":
                                 ExplosionPaths.Add(DataPath + e[0]);
@@ -319,8 +351,49 @@ public class FreelancerIni
             }
         }
 
+        ResolveDiscoveryPaths(vfs);
+
         if (string.IsNullOrEmpty(MousePath)) MousePath = DataPath + "mouse.ini";
         if (string.IsNullOrEmpty(CamerasPath)) CamerasPath = DataPath + "cameras.ini";
         if (string.IsNullOrEmpty(ConstantsPath)) ConstantsPath = DataPath + "constants.ini";
+    }
+
+    // Discovery renamed most retail snake_case data files to CamelCase without
+    // underscores (light_equip.ini -> LightEquip.ini, voices_mission01.ini ->
+    // VoicesMission01.ini). The VFS is case-insensitive but not
+    // underscore-insensitive, so retry each listed path with underscores removed
+    // instead of silently falling back to a stale retail copy.
+    private void ResolveDiscoveryPaths(FileSystem vfs)
+    {
+        foreach (var list in new List<string>?[]
+                 {
+                     StartupMovies, SurfaceMapPaths, SolarPaths, EquipmentPaths, LoadoutPaths,
+                     ShiparchPaths, GoodsPaths, MarketsPaths, SoundPaths, GraphPaths, EffectPaths,
+                     ExplosionPaths, AsteroidPaths, RichFontPaths, FontPaths, PetalDbPaths,
+                     FusePaths, NewCharDBPaths, VoicePaths, MBasesPaths
+                 })
+        {
+            if (list == null)
+                continue;
+            for (var i = 0; i < list.Count; i++)
+            {
+                var path = list[i];
+                if (vfs.FileExists(path))
+                    continue;
+                // Only the file name is renamed in Discovery; directories keep their
+                // underscores (fx\hull_hits\hull_hits_ale.ini -> fx\hull_hits\HullHitsAle.ini).
+                var dir = vfs.RemovePathComponent(path);
+                var name = path.Substring(dir.Length);
+                var strippedName = name.Replace("_", "");
+                if (strippedName != name && vfs.FileExists(dir + strippedName))
+                {
+                    list[i] = dir + strippedName;
+                    continue;
+                }
+                var strippedPath = path.Replace("_", "");
+                if (strippedPath != path && vfs.FileExists(strippedPath))
+                    list[i] = strippedPath;
+            }
+        }
     }
 }

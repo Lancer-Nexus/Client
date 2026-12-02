@@ -1,0 +1,253 @@
+diff --git a/src/LibreLancer/GameSettings.cs b/src/LibreLancer/GameSettings.cs
+index e52875c82..8fbfeb484 100644
+--- a/src/LibreLancer/GameSettings.cs
++++ b/src/LibreLancer/GameSettings.cs
+@@ -106,6 +106,8 @@ namespace LibreLancer
+         public bool RenderProjectileBeams = true;
+         [Entry("render_particle_effects")]
+         public bool RenderParticleEffects = true;
++        [Entry("space_dust_detail")]
++        public float SpaceDustDetail = 1f;
+         [Entry("render_jump_gate_effects")]
+         public bool RenderJumpGateEffects = true;
+         [Entry("render_transient_effect_lights")]
+@@ -165,7 +167,8 @@ namespace LibreLancer
+             name.StartsWith("surface_", StringComparison.OrdinalIgnoreCase) ||
+             name.StartsWith("pbr_", StringComparison.OrdinalIgnoreCase) ||
+             name is "anisotropy" or "antialias" or "lod_multiplier" or "per_pixel_lighting" or
+-                "dynamic_lighting" or "dynamic_light_budget" or "transient_effect_light_budget";
++                "dynamic_lighting" or "dynamic_light_budget" or "transient_effect_light_budget" or
++                "space_dust_detail";
+ 
+         public void ApplyFreelancerRendererOptions(Section section, ISet<string>? explicitLocalSettings = null)
+         {
+@@ -219,6 +222,7 @@ namespace LibreLancer
+         int IRendererSettings.BloomKernelPairs => BloomKernelPairs;
+         bool IRendererSettings.RenderProjectileBeams => RenderProjectileBeams;
+         bool IRendererSettings.RenderParticleEffects => RenderParticleEffects;
++        float IRendererSettings.SpaceDustDetail => SpaceDustDetail;
+         bool IRendererSettings.RenderTransientEffectLights => RenderTransientEffectLights;
+         bool IRendererSettings.RenderWeaponMuzzleLights => RenderWeaponMuzzleLights;
+ 
+@@ -286,6 +290,7 @@ namespace LibreLancer
+             writer.WriteLine($"render_bloom_kernel_pairs = {BloomKernelPairs}");
+             writer.WriteLine($"render_projectile_beams = {RenderProjectileBeams.ToString().ToLowerInvariant()}");
+             writer.WriteLine($"render_particle_effects = {RenderParticleEffects.ToString().ToLowerInvariant()}");
++            writer.WriteLine($"space_dust_detail = {SpaceDustDetail.ToString("R", CultureInfo.InvariantCulture)}");
+             writer.WriteLine($"render_jump_gate_effects = {RenderJumpGateEffects.ToString().ToLowerInvariant()}");
+             writer.WriteLine($"render_transient_effect_lights = {RenderTransientEffectLights.ToString().ToLowerInvariant()}");
+             writer.WriteLine($"render_weapon_muzzle_lights = {RenderWeaponMuzzleLights.ToString().ToLowerInvariant()}");
+@@ -350,6 +355,7 @@ namespace LibreLancer
+                 BloomKernelPairs = BloomKernelPairs,
+                 RenderProjectileBeams = RenderProjectileBeams,
+                 RenderParticleEffects = RenderParticleEffects,
++                SpaceDustDetail = SpaceDustDetail,
+                 RenderJumpGateEffects = RenderJumpGateEffects,
+                 RenderTransientEffectLights = RenderTransientEffectLights,
+                 RenderWeaponMuzzleLights = RenderWeaponMuzzleLights
+@@ -412,6 +418,7 @@ namespace LibreLancer
+             BloomKernelPairs = other.BloomKernelPairs;
+             RenderProjectileBeams = other.RenderProjectileBeams;
+             RenderParticleEffects = other.RenderParticleEffects;
++            SpaceDustDetail = other.SpaceDustDetail;
+             RenderJumpGateEffects = other.RenderJumpGateEffects;
+             RenderTransientEffectLights = other.RenderTransientEffectLights;
+             RenderWeaponMuzzleLights = other.RenderWeaponMuzzleLights;
+@@ -419,6 +426,12 @@ namespace LibreLancer
+ 
+         public void Validate()
+         {
++            var spaceDustDetail = NormalizeSpaceDustDetail(SpaceDustDetail);
++            if (spaceDustDetail != SpaceDustDetail)
++            {
++                FLLog.Info("Config", $"Space dust detail {SpaceDustDetail} is invalid; using 1.");
++                SpaceDustDetail = spaceDustDetail;
++            }
+             var softParticleDistance = NormalizeSoftParticleDistance(SoftParticleDistance);
+             if (softParticleDistance != SoftParticleDistance)
+             {
+@@ -508,5 +521,8 @@ namespace LibreLancer
+ 
+         internal static float NormalizeSoftParticleDistance(float value) =>
+             float.IsFinite(value) && value is >= 0.05f and <= 20f ? value : 2f;
++
++        internal static float NormalizeSpaceDustDetail(float value) =>
++            float.IsFinite(value) && value >= 0f ? value : 1f;
+     }
+ }
+diff --git a/src/LibreLancer/Render/IRendererSettings.cs b/src/LibreLancer/Render/IRendererSettings.cs
+index 54be56bc8..016d0b07f 100644
+--- a/src/LibreLancer/Render/IRendererSettings.cs
++++ b/src/LibreLancer/Render/IRendererSettings.cs
+@@ -38,6 +38,7 @@ public interface IRendererSettings
+     int BloomKernelPairs => 2;
+     bool RenderProjectileBeams => true;
+     bool RenderParticleEffects => true;
++    float SpaceDustDetail => 1f;
+     bool RenderTransientEffectLights => true;
+     bool RenderWeaponMuzzleLights => true;
+ }
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+index 122fbfdce..df534c5c3 100644
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -250,6 +250,30 @@ namespace LibreLancer
+             if (player == null)
+                 return;
+ 
++            var dustDetail = Math.Clamp(Game.Config.Settings.SpaceDustDetail, 0f, 1f);
++            if (dustDetail <= 0.75f)
++            {
++                RemoveSpaceDustRenderer(previousSpaceDustRenderer);
++                RemoveSpaceDustRenderer(currentSpaceDustRenderer);
++                previousSpaceDustRenderer = null;
++                currentSpaceDustRenderer = null;
++                currentSpaceDustName = null;
++                previousSpaceDustMaxParticles = 0;
++                currentSpaceDustMaxParticles = 0;
++
++                var disabledSystemEffect = sys.Spacedust;
++                systemSpaceDustMaxParticles = Math.Max(0, sys.SpacedustMaxParticles);
++                if (!StringComparer.OrdinalIgnoreCase.Equals(systemSpaceDustName, disabledSystemEffect))
++                {
++                    RemoveSpaceDustRenderer(systemSpaceDustRenderer);
++                    systemSpaceDustRenderer = CreateSpaceDustRenderer(disabledSystemEffect);
++                    systemSpaceDustName = disabledSystemEffect;
++                }
++                if (systemSpaceDustRenderer != null)
++                    systemSpaceDustRenderer.SParam = systemSpaceDustMaxParticles * 0.002f * dustDetail;
++                return;
++            }
++
+             var position = GetCurrentCamera().Position;
+             Zone? dustZone = null;
+             if (world?.Zones is { } zones)
+@@ -308,7 +332,7 @@ namespace LibreLancer
+             }
+ 
+             if (systemSpaceDustRenderer != null)
+-                systemSpaceDustRenderer.SParam = systemSpaceDustMaxParticles * 0.002f;
++                systemSpaceDustRenderer.SParam = systemSpaceDustMaxParticles * 0.002f * dustDetail;
+         }
+ 
+         public bool Dead = false;
+diff --git a/src/LibreLancer.Tests/SurfaceMapProfileTests.cs b/src/LibreLancer.Tests/SurfaceMapProfileTests.cs
+index d1b9a7b1d..f86f1fb30 100644
+--- a/src/LibreLancer.Tests/SurfaceMapProfileTests.cs
++++ b/src/LibreLancer.Tests/SurfaceMapProfileTests.cs
+@@ -156,7 +156,39 @@ public class SurfaceMapProfileTests
+         name.StartsWith("surface_", StringComparison.OrdinalIgnoreCase) ||
+         name.StartsWith("pbr_", StringComparison.OrdinalIgnoreCase) ||
+         name is "anisotropy" or "antialias" or "lod_multiplier" or "per_pixel_lighting" or
+-            "dynamic_lighting" or "dynamic_light_budget" or "transient_effect_light_budget";
++            "dynamic_lighting" or "dynamic_light_budget" or "transient_effect_light_budget" or
++                "space_dust_detail";
++
++
++    [Theory]
++    [InlineData(0f)]
++    [InlineData(0.75f)]
++    [InlineData(1f)]
++    [InlineData(2.5f)]
++    [InlineData(0.0004f)]
++    public void SpaceDustDetailSurvivesCopyApplyAndReload(float detail)
++    {
++        var settings = new GameSettings { SpaceDustDetail = detail };
++        var copy = settings.MakeCopy();
++        Assert.Equal(detail, copy.SpaceDustDetail);
++        var applied = new GameSettings { SpaceDustDetail = 0.25f };
++        applied.Apply(copy);
++        Assert.Equal(detail, applied.SpaceDustDetail);
++        using var writer = new StringWriter();
++        applied.Write(writer);
++        using var stream = new MemoryStream(Encoding.UTF8.GetBytes(writer.ToString()));
++        Assert.True(GameSettings.TryParse(Assert.Single(IniFile.ParseFile("settings.ini", stream)), out var loaded));
++        Assert.Equal(detail, loaded!.SpaceDustDetail);
++    }
++
++    [Theory]
++    [InlineData(-1f)]
++    [InlineData(float.NaN)]
++    [InlineData(float.PositiveInfinity)]
++    public void SpaceDustDetailRejectsNegativeAndNonFinite(float detail)
++    {
++        Assert.Equal(1f, GameSettings.NormalizeSpaceDustDetail(detail));
++    }
+ 
+     [Fact]
+     public void FreelancerIniLoadsGlobalRendererOptionsWithLocalOverrides()
+diff --git a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+index 8be364510..4807c1eb8 100644
+--- a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
++++ b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+@@ -285,3 +285,28 @@ resolved; those values are not claimed as the UI range. At default, the C#
+ renderer behavior matches the scalar's enabled state, but user-adjustable
+ `space_dust_detail` and its non-default system blend remain unimplemented. See
+ the updated QA README and 8-record REA bundle. The setting-range and non-default behavior questions remain open.
++
++### Retail detail callbacks and Client setting implementation (2026-10-24)
++
++A follow-up REA trace found that Retail callback table `0x60fcf0` references
++three accessors: `0x54c3f0` and `0x54c400` both read `-0.6f` at `0x5e0950`,
++while `0x54c410` reads `0.6f` at `0x5e0954`. Their UI roles are unresolved;
++these values are not asserted to be slider bounds. Retail `common.dll`'s
++`DataConfig::startup` loads world and archetype data and does not resolve this
++renderer option. The owning UI and persistence mechanism remain unknown.
++
++Patch 2563 adds a persisted Client `space_dust_detail` float with Retail's
++observed startup value `1.0`, round-trip-safe INI serialization, copy/apply
++support, and finite nonnegative validation. At runtime the zone effects are
++released at or below Retail's observed `0.75` threshold. Above it, the C# zone
++transition remains active. System dust is updated independently and scaled by
++the setting clamped to `[0, 1]`, preserving default behavior. This is a
++practical control approximation; Retail's non-default system interpolation,
++displayed label, accepted range and settings UI placement remain unresolved.
++
++The Retail callback and owner trace is in the 11-record REA bundle
++`retail-space-dust-detail-setting-rea.json` (SHA-256
++`d9b0487d73bb02fa0ebdfc0276d17979b1c004bcffeeb25e934b198117085f59`) and the
++11-record snapshot `retail-space-dust-detail-setting-ghidra.json` (SHA-256
++`20f2d4557d745148211da1e9d200769d5515b76061725deb89f6cd16bdc03166`). The QA
++README records the callback/table/data-loader evidence identifiers.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+index 3568574e7..a67072621 100644
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -407,7 +407,10 @@ Freelancer-Funktion.
+    rendert ein Partikelbild, aber der eingefrorene 2554-Client
+    zeigt an derselben Stelle ähnlichen Dunst; der Effekt ist visuell noch nicht
+    eindeutig Patch 2559 zuzuordnen. Retail-Bildvergleich, exakte Randgewichtung und die Retail-Einstellung
+-   `space_dust_detail` (Standardwert 1, Wertebereich offen) bleiben offen. Siehe
++   `space_dust_detail` (Standardwert 1) ist jetzt als Client-Einstellung mit
++   Retail-Schwelle und unabhängiger Systemstaub-Skalierung eingebunden;
++   Wertebereich, UI-Platzierung und der Retail-Systemblend bei Nichtstandardwerten
++   bleiben offen. Siehe
+    [SpaceDust-Zonenrekonstruktion](evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md).
+    Die konfigurierte Glow-Ring-Sequenz wird nun auch beim
+    Eintreffen am Zieltor gestartet, sofern `render_jump_gate_effects` aktiv ist;
+diff --git a/patches/README.md b/patches/README.md
+index c42709081..70b42702d 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 543 Client patches and two native patches. Each
++The active series contains 544 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -478,3 +478,4 @@ jump-gate route.
+ | 2560 | Keep system SpaceDust active alongside zonal effects |
+ | 2561 | Trace Retail space dust detail control callback and open C# setting parity |
+ | 2562 | Confirm Retail space dust detail default and retain unresolved range |
++| 2563 | Persist and apply Retail SpaceDust detail threshold and system scaling |
+diff --git a/patches/series b/patches/series
+index b2a114052..cb9d4f9b5 100644
+--- a/patches/series
++++ b/patches/series
+@@ -544,3 +544,4 @@ client 2559-zone-spacedust-effects.patch
+ client 2560-independent-system-spacedust.patch
+ client 2561-retail-space-dust-detail-setting.patch
+ client 2562-space-dust-detail-default-evidence.patch
++client 2563-space-dust-detail-setting-implementation.patch

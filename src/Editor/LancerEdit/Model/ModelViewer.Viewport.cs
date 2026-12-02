@@ -58,7 +58,9 @@ namespace LancerEdit
             normalsDebugMaterial = new Material(new NormalDebugMaterial(res));
             lighting = Lighting.Create();
             lighting.Enabled = true;
-            lighting.Ambient = Color3f.Black;
+            // Keep the Lit preview inspectable even when the model surface faces
+            // away from the preview's fixed directional lights.
+            lighting.Ambient = new Color3f(0.25f, 0.25f, 0.25f);
             var src = new SystemLighting();
             src.Lights.Add(new DynamicLight()
             {
@@ -289,7 +291,7 @@ namespace LancerEdit
             imageViewport.DrawRenderTarget(imageWidth, imageHeight);
             var data = new Bgra8[imageWidth * imageHeight];
             imageViewport.RenderTarget.Texture.GetData(data);
-            using var of = File.Create(output);
+            using var of = SDLIOStream.OpenWrite(output);
             LibreLancer.ImageLib.PNG.Save(of, imageWidth, imageHeight, data, true);
         }
 
@@ -429,7 +431,8 @@ namespace LancerEdit
 
         Matrix4x4 GetModelMatrix()
         {
-            return Matrix4x4.CreateRotationX(rotation.Y) * Matrix4x4.CreateRotationY(rotation.X);
+            return Matrix4x4.CreateScale(mirrorX ? -1f : 1f, 1f, 1f) *
+                   Matrix4x4.CreateRotationX(rotation.Y) * Matrix4x4.CreateRotationY(rotation.X);
         }
 
         void DrawWires()
@@ -605,9 +608,11 @@ namespace LancerEdit
                 else if (viewMode == M_LIT)
                 {
                     if (useDistance)
-                        vmsModel.DrawBufferSwitch2(levelDistance, buffer, res, matrix, ref lighting, userData);
+                        vmsModel.DrawBufferSwitch2(levelDistance, buffer, res, matrix, ref lighting, userData,
+                            envMap: PreviewEnvironment);
                     else
-                        vmsModel.DrawBuffer(level, buffer, res, matrix, ref lighting, userData);
+                        vmsModel.DrawBuffer(level, buffer, res, matrix, ref lighting, userData,
+                            envMap: PreviewEnvironment);
                 }
                 else
                 {

@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using LibreLancer.Render;
+using LibreLancer.Render.Materials;
 using LibreLancer.Resources;
 using LibreLancer.Utf.Vms;
 
@@ -52,16 +54,94 @@ public class VMeshResource
     public VertexResource? VertexResource;
     public TMeshHeader[] Meshes = null!;
     public ushort[]? Indices;
+    public VMeshData? SourceData;
 
     public bool IsDisposed => VertexResource?.IsDisposed ?? true;
 
     private Dictionary<VMeshOptimizeInfo, (IndexResource, MeshDrawcall[])?>? optimized;
+    private readonly object tangentSync = new();
+    private readonly Dictionary<(int MeshIndex, int BaseVertex, int UvChannel), TangentEntry> tangentEntries = new();
+
+    private sealed class TangentEntry(Task<TangentMeshGeometry> buildTask)
+    {
+        public Task<TangentMeshGeometry> BuildTask = buildTask;
+        public VertexResource? Resource;
+        public ResourceManager? Owner;
+        public long NextUploadAttemptMs;
+        public bool Failed;
+    }
+
+    public VertexResource? TryGetTangentResource(int meshIndex, int baseVertex, int uvChannel, ResourceManager resources)
+    {
+        var source = SourceData;
+        if (source == null || !VMeshTangentBuilder.Supports(source.VertexFormat)) return null;
+        var key = (meshIndex, baseVertex, uvChannel);
+        lock (tangentSync)
+        {
+            if (!tangentEntries.TryGetValue(key, out var entry))
+            {
+                tangentEntries.Add(key, new TangentEntry(Task.Run(() => VMeshTangentBuilder.Build(source, meshIndex, baseVertex, uvChannel))));
+                return null;
+            }
+            if (entry.Failed) return null;
+            if (entry.Resource is { IsDisposed: false }) return entry.Resource;
+            if (!entry.BuildTask.IsCompleted) return null;
+            if (Environment.TickCount64 < entry.NextUploadAttemptMs) return null;
+            try
+            {
+                var geometry = entry.BuildTask.GetAwaiter().GetResult();
+                entry.Resource = resources.TryAllocateGeneratedTangentVertices(geometry.VertexFormat, geometry.VertexBuffer, geometry.Indices);
+                if (entry.Resource == null)
+                {
+                    entry.NextUploadAttemptMs = Environment.TickCount64 + 1000;
+                    return null;
+                }
+                entry.Owner = resources;
+                return entry.Resource;
+            }
+            catch (Exception ex)
+            {
+                entry.Failed = true;
+                FLLog.Warning("VMesh", $"Unable to prepare tangent mesh {meshIndex}: {ex.GetBaseException().Message}");
+                return null;
+            }
+        }
+    }
+
+    private bool HasGeneratedTangentMaterial(ushort startMesh, ushort endMesh, ResourceManager resources)
+    {
+        if (SourceData == null || !VMeshTangentBuilder.Supports(SourceData.VertexFormat)) return false;
+        for (var i = startMesh; i < endMesh; i++)
+        {
+            var material = resources.FindMaterial(Meshes[i].MaterialCrc);
+            if (material?.Render is BasicMaterial { SurfaceBinding.Normal: not null, NmSampler: null or "" }) return true;
+            if (material?.Render is DetailMapMaterial { SurfaceBinding.Normal: not null }) return true;
+        }
+        return false;
+    }
+
+    public void ClearGeneratedTangentResources()
+    {
+        lock (tangentSync)
+        {
+            foreach (var entry in tangentEntries.Values)
+            {
+                if (entry.Resource == null) continue;
+                if (entry.Owner != null) entry.Owner.ReleaseGeneratedTangentVertices(entry.Resource);
+                else entry.Resource.Dispose();
+                entry.Resource = null;
+                entry.Owner = null;
+                entry.NextUploadAttemptMs = 0;
+            }
+        }
+    }
 
     public (VMeshOptimizeInfo, MeshDrawcall[]?) Optimize(ushort startMesh, ushort endMesh, ushort startVertex,
         ResourceManager resources)
     {
         var vmo = new VMeshOptimizeInfo(true, startMesh, endMesh, startVertex);
-        if (endMesh - startMesh <= 3) return (new VMeshOptimizeInfo(), null);
+        if (endMesh - startMesh <= 3 || HasGeneratedTangentMaterial(startMesh, endMesh, resources))
+            return (new VMeshOptimizeInfo(), null);
 
         if (optimized != null && optimized.TryGetValue(vmo, out var v))
         {
@@ -200,5 +280,8 @@ public class VMeshResource
         }
 
         optimized = null;
+        ClearGeneratedTangentResources();
+        lock (tangentSync)
+            tangentEntries.Clear();
     }
 }

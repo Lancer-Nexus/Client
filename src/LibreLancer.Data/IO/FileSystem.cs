@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using LibreLancer;
 
 namespace LibreLancer.Data.IO;
 
@@ -35,19 +36,19 @@ public class FileSystem
 
     public static FileSystem FromPath(string folder, bool fastInit = false)
     {
-        if (Directory.Exists(folder))
+        if (SDLIOStream.DirectoryExists(folder))
         {
             return fastInit
                 ? new FileSystem(new SysFolderQuickInit(folder))
                 : new FileSystem(new SysFolder(folder));
         }
 
-        if (!File.Exists(folder))
+        if (!SDLIOStream.FileExists(folder))
         {
             throw new DirectoryNotFoundException(folder);
         }
 
-        using var stream = File.OpenRead(folder);
+        using var stream = SDLIOStream.OpenRead(folder);
 
         if (ZipFileSystem.IsZip(stream))
         {
@@ -235,7 +236,7 @@ public sealed class SysFolderQuickInit : IFileProvider
     public Stream? Open(string filename)
     {
         string? fname = Resolve(filename);
-        return fname!= null ? File.OpenRead(fname) : null;
+        return fname != null ? SDLIOStream.OpenRead(fname) : null;
     }
 
     public IEnumerable<string> GetDirectories(string path)
@@ -246,7 +247,7 @@ public sealed class SysFolderQuickInit : IFileProvider
             return Array.Empty<string>();
         }
 
-        return Directory.GetDirectories(directory).Select(Path.GetFileName).ToArray()!;
+        return SDLIOStream.GetDirectories(directory);
     }
 
     public void Refresh()
@@ -265,9 +266,7 @@ public sealed class SysFolderQuickInit : IFileProvider
     public IEnumerable<string> GetFiles(string path)
     {
         var directory = Resolve(path);
-        return (directory == null
-            ? []
-            : Directory.GetFiles(directory).Select(Path.GetFileName).ToArray())!;
+        return directory == null ? [] : SDLIOStream.GetFiles(directory);
 
     }
 
@@ -276,7 +275,7 @@ public sealed class SysFolderQuickInit : IFileProvider
         if (caseSensitive)
         {
             var ogPath = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
-            if (File.Exists(ogPath))
+            if (SDLIOStream.FileExists(ogPath))
             {
                 return ogPath;
             }
@@ -289,7 +288,7 @@ public sealed class SysFolderQuickInit : IFileProvider
             for (int i = 0; i < split.Length - 1; i++)
             {
                 var curr = builder.ToString();
-                if (Directory.Exists(Path.Combine(curr, split[i])))
+                if (SDLIOStream.DirectoryExists(Path.Combine(curr, split[i])))
                 {
                     builder.Append(split[i]).Append(Path.DirectorySeparatorChar);
                 }
@@ -297,7 +296,7 @@ public sealed class SysFolderQuickInit : IFileProvider
                 {
                     bool found = false;
                     var s = split[i].ToLowerInvariant();
-                    foreach (var dir in Directory.GetDirectories(curr))
+                    foreach (var dir in SDLIOStream.GetDirectories(curr))
                     {
                         var nm = Path.GetFileNameWithoutExtension(dir);
 
@@ -319,12 +318,12 @@ public sealed class SysFolderQuickInit : IFileProvider
             }
             //Find if it is a directory
             var finaldir = builder.ToString();
-            if (Directory.Exists(Path.Combine(finaldir, split[split.Length - 1])))
+            if (SDLIOStream.DirectoryExists(Path.Combine(finaldir, split[split.Length - 1])))
             {
                 return builder.Append(split[split.Length - 1]).ToString();
             }
 
-            foreach (var dir in Directory.GetDirectories(finaldir))
+            foreach (var dir in SDLIOStream.GetDirectories(finaldir))
             {
                 var nm = Path.GetFileNameWithoutExtension(dir);
                 if (nm.Equals(split[split.Length - 1], StringComparison.OrdinalIgnoreCase))
@@ -333,18 +332,18 @@ public sealed class SysFolderQuickInit : IFileProvider
                 }
             }
             //Find file
-            if (File.Exists(Path.Combine(finaldir, split[split.Length - 1])))
+            if (SDLIOStream.FileExists(Path.Combine(finaldir, split[split.Length - 1])))
             {
                 return builder.Append(split[split.Length - 1]).ToString();
             }
 
             var toFind = split[split.Length - 1].ToLowerInvariant();
-            foreach (var file in Directory.GetFiles(finaldir))
+            foreach (var file in SDLIOStream.GetFiles(finaldir))
             {
-                var fn = Path.GetFileName(file).ToLowerInvariant();
+                var fn = file.ToLowerInvariant();
                 if (fn == toFind)
                 {
-                    return builder.Append(Path.GetFileName(file)).ToString();
+                    return builder.Append(file).ToString();
                 }
             }
             //File not found
@@ -352,12 +351,12 @@ public sealed class SysFolderQuickInit : IFileProvider
         }
 
         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
-        if (File.Exists(path))
+        if (SDLIOStream.FileExists(path))
         {
             return path;
         }
 
-        return Directory.Exists(path) ? path : null;
+        return SDLIOStream.DirectoryExists(path) ? path : null;
     }
 }
 
@@ -452,38 +451,38 @@ public sealed class SysFolder : BaseFileSystemProvider
             Name = name;
             FullPath = path;
         }
-        public override Stream OpenRead() => File.OpenRead(FullPath);
+        public override Stream OpenRead() => SDLIOStream.OpenRead(FullPath);
         public override string GetBackingFilename() => FullPath;
     }
 
     public override IEnumerable<string> GetFiles(string path)
     {
         var fullPath = Path.Combine(baseFolder, path.Replace('\\', Path.DirectorySeparatorChar));
-        if (caseSensitive && Directory.Exists(fullPath))
+        if (caseSensitive && SDLIOStream.DirectoryExists(fullPath))
         {
-            return Directory.GetFiles(fullPath).Select(Path.GetFileName)
+            return SDLIOStream.GetFiles(fullPath)
                 .Union(base.GetFiles(path), StringComparer.OrdinalIgnoreCase)!;
         }
-        return (Directory.Exists(fullPath) ? Directory.GetFiles(fullPath).Select(Path.GetFileName) : base.GetFiles(path))!;
+        return (SDLIOStream.DirectoryExists(fullPath) ? SDLIOStream.GetFiles(fullPath) : base.GetFiles(path))!;
     }
 
     public override IEnumerable<string> GetDirectories(string path)
     {
         var fullPath = Path.Combine(baseFolder, path.Replace('\\', Path.DirectorySeparatorChar));
-        if (caseSensitive && Directory.Exists(fullPath))
+        if (caseSensitive && SDLIOStream.DirectoryExists(fullPath))
         {
-            return Directory.GetDirectories(fullPath).Select(Path.GetFileName)
+            return SDLIOStream.GetDirectories(fullPath)
                 .Union(base.GetDirectories(path), StringComparer.OrdinalIgnoreCase)!;
         }
-        return (Directory.Exists(fullPath)
-            ? Directory.GetDirectories(fullPath).Select(Path.GetFileName)
+        return (SDLIOStream.DirectoryExists(fullPath)
+            ? SDLIOStream.GetDirectories(fullPath)
             : base.GetDirectories(path))!;
     }
 
     public override bool GetBackingFileName(string path, out string? fileName)
     {
         var fullPath = Path.Combine(baseFolder, path.Replace('\\', Path.DirectorySeparatorChar));
-        if (File.Exists(fullPath) || Directory.Exists(fullPath))
+        if (SDLIOStream.FileExists(fullPath) || SDLIOStream.DirectoryExists(fullPath))
         {
             fileName = fullPath;
             return true;
@@ -513,22 +512,22 @@ public sealed class SysFolder : BaseFileSystemProvider
 
     private void WalkDirContents(string dir, VfsDirectory d, bool recurse)
     {
-        foreach (var f in Directory.EnumerateFiles(dir).Select(Path.GetFileName).ToArray())
-            d.Items[f!] = new SysFile(Path.Combine(dir, f!), f!);
-        var dinfo = new DirectoryInfo(dir);
+        foreach (var f in SDLIOStream.GetFiles(dir))
+            d.Items[f] = new SysFile(Path.Combine(dir, f), f);
 
         if (recurse)
         {
-            foreach (var directory in dinfo.GetDirectories())
+            foreach (var name in SDLIOStream.GetDirectories(dir))
             {
-                var childRecurse = !directory.Attributes.HasFlag(FileAttributes.ReparsePoint);
-                if (d.Items.TryGetValue(directory.Name, out var existing) && existing is VfsDirectory existingDirectory)
+                var fullPath = Path.Combine(dir, name);
+                var childRecurse = !File.GetAttributes(fullPath).HasFlag(FileAttributes.ReparsePoint);
+                if (d.Items.TryGetValue(name, out var existing) && existing is VfsDirectory existingDirectory)
                 {
-                    WalkDirContents(directory.FullName, existingDirectory, childRecurse);
+                    WalkDirContents(fullPath, existingDirectory, childRecurse);
                 }
                 else
                 {
-                    d.Items[directory.Name] = WalkDir(directory.FullName, d, childRecurse);
+                    d.Items[name] = WalkDir(fullPath, d, childRecurse);
                 }
             }
         }
@@ -537,7 +536,7 @@ public sealed class SysFolder : BaseFileSystemProvider
     public override bool FileExists(string filename)
     {
         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
-        if (File.Exists(path))
+        if (SDLIOStream.FileExists(path))
         {
             return true;
         }
@@ -549,9 +548,9 @@ public sealed class SysFolder : BaseFileSystemProvider
     public override Stream? Open(string filename)
     {
         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
-        if (File.Exists(path))
+        if (SDLIOStream.FileExists(path))
         {
-            return File.OpenRead(path);
+            return SDLIOStream.OpenRead(path);
         }
 
         return (caseSensitive ? base.Open(filename) : null) ?? fallback.Open(filename);

@@ -1,0 +1,144 @@
+diff --git a/src/LibreLancer.Data/GameData/Archetypes/Sun.cs b/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
+index 0000000..0000000 100644
+--- a/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
++++ b/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
+@@ -24,6 +24,8 @@ public class Sun : IdentifiableItem
+     public float LensGlowRadiusScale;
+     public float LensGlowFadeInSeconds;
+     public float LensGlowFadeOutSeconds;
++    public float LensFlareZoneFadeInSeconds = 2f;
++    public float LensFlareZoneFadeOutSeconds = 2f;
+     public int LensFlareMinRadius;
+     public int LensFlareMaxRadius;
+     public string? LensFlareShape;
+diff --git a/src/LibreLancer.Data/GameItemDb.cs b/src/LibreLancer.Data/GameItemDb.cs
+index 0000000..0000000 100644
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -2520,7 +2520,9 @@ public class GameItemDb
+             {
+                 Nickname = star.Nickname,
+                 CRC = FLHash.CreateID(star.Nickname),
+-                Radius = star.Radius
++                Radius = star.Radius,
++                LensFlareZoneFadeInSeconds = star.ZoneOcclusionFadeIn ?? 2f,
++                LensFlareZoneFadeOutSeconds = star.ZoneOcclusionFadeOut ?? 2f
+             };
+ 
+             //glow
+diff --git a/src/LibreLancer/Render/SunRenderer.cs b/src/LibreLancer/Render/SunRenderer.cs
+index 0000000..0000000 100644
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -34,7 +34,6 @@ namespace LibreLancer.Render
+         private float lensGlowTargetAlpha;
+         private float lensFlareZoneFade;
+         private float lensFlareZoneTargetFade;
+-        private const float LensFlareZoneFadeSeconds = 2f;
+         private readonly Dictionary<string, SunLensFlareMaterial> lensFlareMaterials = new(StringComparer.OrdinalIgnoreCase);
+         private readonly List<LensFlareDrawCall> lensFlareDrawCalls = [];
+ 
+@@ -143,11 +142,21 @@ namespace LibreLancer.Render
+                     : Math.Max(lensGlowAlpha - step, lensGlowTargetAlpha);
+             }
+ 
+-            var elapsedSecondsForOcclusion = double.IsFinite(elapsed) ? Math.Max(0, elapsed) : 0;
+-            var occlusionStep = (float)(elapsedSecondsForOcclusion / LensFlareZoneFadeSeconds);
+-            lensFlareZoneFade = lensFlareZoneTargetFade > lensFlareZoneFade
+-                ? Math.Min(lensFlareZoneFade + occlusionStep, lensFlareZoneTargetFade)
+-                : Math.Max(lensFlareZoneFade - occlusionStep, lensFlareZoneTargetFade);
++            var zoneFadeSeconds = lensFlareZoneTargetFade > lensFlareZoneFade
++                ? Sun.LensFlareZoneFadeInSeconds
++                : Sun.LensFlareZoneFadeOutSeconds;
++            if (!float.IsFinite(zoneFadeSeconds) || zoneFadeSeconds <= 0)
++            {
++                lensFlareZoneFade = lensFlareZoneTargetFade;
++            }
++            else
++            {
++                var elapsedSecondsForOcclusion = double.IsFinite(elapsed) ? Math.Max(0, elapsed) : 0;
++                var occlusionStep = (float)(elapsedSecondsForOcclusion / zoneFadeSeconds);
++                lensFlareZoneFade = lensFlareZoneTargetFade > lensFlareZoneFade
++                    ? Math.Min(lensFlareZoneFade + occlusionStep, lensFlareZoneTargetFade)
++                    : Math.Max(lensFlareZoneFade - occlusionStep, lensFlareZoneTargetFade);
++            }
+         }
+ 
+         public static int GetVertexCount(Sun sun)
+diff --git a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+index 0000000..0000000 100644
+--- a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
++++ b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+@@ -118,7 +118,11 @@ known gap.
+ ## Retail scene-query radius suppression (2026-10-25)
+ 
+ The `SunEffect` constructor initializes `+0x34` to 0 and initializes the two
+-transition durations at `+0x28` and `+0x2c` to 2 seconds. Render update
++transition durations at `+0x28` and `+0x2c` to 2 seconds. Retail star profiles
++can override these values using `zone_occlusion_fade_in` and
++`zone_occlusion_fade_out`; the loader writes fade-in to the increasing-target
++duration (`+0x2c`) and fade-out to the decreasing-target duration (`+0x28`).
++Render update
+ `0x5124f0` multiplies its flare-radius scalar by `1 - [SunEffect+0x34]` before
+ passing it to `FUN_0050f850`. Update `0x511ca0` moves `+0x34` toward the binary
+ target returned by `0x511b90`, using `+0x60 / +0x2c` when increasing and
+@@ -206,8 +210,10 @@ function entry; its body continues through `0x51244a`, and it calls
+ `FUN_00511b90` at `0x511cfd`. The helper result is compared with object field
+ `+0x34`. When the target is higher, the stored value advances by elapsed time
+ divided by `+0x2c`; when lower, it decreases by elapsed time divided by `+0x28`.
+-Each branch clamps at the target. This confirms the two-second linear fade in
+-both directions described above. The prior REA query at `0x511ca0` reported no
++Each branch clamps at the target. This confirms linear transitions in both
++directions, using the respective profile duration when present and the
++two-second constructor default otherwise. The prior REA query at `0x511ca0`
++reported no
+ function because the function had not yet been established at that entry; the
+ address-level disassembly now resolves that boundary.
+ 
+diff --git a/patches/README.md b/patches/README.md
+index 0000000..0000000 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 564 Client patches and two native patches. Each
++The active series contains 565 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -499,3 +499,4 @@ jump-gate route.
+ | 2581 | Match Retail sphere and ellipsoid zone-intersection boundary semantics |
+ | 2582 | Identify Retail Nebula zone registry and trace probe-visibility update path |
+ | 2583 | Match Retail sun-zone query endpoints, family order and fade scope |
++| 2584 | Use Retail per-star sun-zone fade durations |
+diff --git a/patches/series b/patches/series
+index 0000000..0000000 100644
+--- a/patches/series
++++ b/patches/series
+@@ -565,3 +565,4 @@ client 2580-match-retail-asteroid-zone-sun-occlusion.patch
+ client 2581-match-retail-zone-intersection-boundaries.patch
+ client 2582-identify-retail-nebula-zone-registry-and-probe-visibility.patch
+ client 2583-match-retail-zone-query-endpoints.patch
++client 2584-use-retail-star-occlusion-fade-durations.patch
+diff --git a/docs/evidence/renderer/retail-star-zone-fade-durations-20261025.md b/docs/evidence/renderer/retail-star-zone-fade-durations-20261025.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/retail-star-zone-fade-durations-20261025.md
++++ b/docs/evidence/renderer/retail-star-zone-fade-durations-20261025.md
+@@ -0,0 +1,15 @@
++# Retail star zone fade durations (2026-10-25)
++
++The Retail `[Star]` parser reads `zone_occlusion_fade_in` and
++`zone_occlusion_fade_out` as separate floating-point values. The star loader
++stores fade-in in the duration consumed by the increasing-target branch
++(`+0x2c`) and fade-out in the duration consumed by the decreasing-target
++branch (`+0x28`). The `Sun` model carries both durations, and
++`GameItemDb.InitStars` copies the parsed values, using the Retail constructor
++default of 2 seconds when either entry is absent. `SunRenderer.Update` selects
++the duration for the current transition direction and snaps immediately for a
++non-finite or non-positive duration.
++
++The shipped `DATA/SOLAR/stararch.ini` supplies 1 second for both values on its
++star profiles. This removes the prior 2-second Client fade mismatch for those
++profiles. Runtime timing against a controlled Retail capture remains unverified.

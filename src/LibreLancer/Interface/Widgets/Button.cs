@@ -4,6 +4,7 @@
 
 using System;
 using System.Numerics;
+using System.Text;
 using System.Xml.Schema;
 using LibreLancer;
 using LibreLancer.Graphics;
@@ -426,7 +427,40 @@ namespace LibreLancer.Interface
 
         public void OnClick(WattleScript.Interpreter.Closure handler)
         {
-            Clicked += _ => { handler.Call(); };
+            Clicked += _ =>
+            {
+                try
+                {
+                    handler.Call();
+                }
+                catch (WattleScript.Interpreter.InterpreterException e)
+                {
+                    var message = new StringBuilder();
+                    message.Append("Lua button callback failed; event ignored. Button='")
+                        .Append(ID ?? "(no id)")
+                        .Append("', function='")
+                        .Append(handler.Function.Name)
+                        .Append("': ")
+                        .Append(e.DecoratedMessage ?? e.Message);
+
+                    if (e.CallStack != null)
+                    {
+                        foreach (var frame in e.CallStack)
+                        {
+                            message.AppendLine();
+                            message.Append("  at ").Append(frame.Name ?? "(anonymous)");
+                            if (frame.Location != null)
+                            {
+                                message.Append(" (")
+                                    .Append(frame.Location.FormatLocation(handler.OwnerScript))
+                                    .Append(')');
+                            }
+                        }
+                    }
+
+                    FLLog.Error("UI", message.ToString());
+                }
+            };
         }
 
         [WattleScriptHidden]

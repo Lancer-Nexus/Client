@@ -116,7 +116,7 @@ namespace LibreLancer.Thn
                     ((ModelRenderer) obj.Object.RenderComponent).LightGroup = kv.Value.LightGroup;
                     obj.Entity = kv.Value;
                     Vector3 transform = kv.Value.Position ?? Vector3.Zero;
-                    obj.Object.SetLocalTransform(new Transform3D(transform, obj.Rotate));
+                    obj.Object.SetTransform(new Transform3D(transform, obj.Rotate));
                     obj.HpMount = Cutscene.PlayerShip!.GetHardpoint("HpMount");
                     Cutscene.AddWorldObject(obj.Object);
                     AddObject(objects, kv.Key, sceneKey, obj);
@@ -225,9 +225,12 @@ namespace LibreLancer.Thn
 
                     if (fx?.AlePath != null)
                     {
+                        var renderer = new ParticleEffectRenderer(fx.GetEffect(resman)) { Active = false };
+                        renderer.LightGroup = kv.Value.LightGroup;
+                        renderer.SetEffectLight(fx.DynamicLightAnimation, fx.LightRadius, fx.LightTimeScale);
                         obj.Object = new GameObject
                         {
-                            RenderComponent = new ParticleEffectRenderer(fx.GetEffect(resman)) { Active = false }
+                            RenderComponent = renderer
                         };
                     }
                 }
@@ -251,8 +254,7 @@ namespace LibreLancer.Thn
                     obj.Light = lt;
                     obj.LightDir = lt.Light.Direction;
                     lt.Light.Direction = Vector3.Transform(lt.Light.Direction, obj.Rotate);
-                    if (Cutscene.Renderer != null)
-                        Cutscene.Renderer.SystemLighting.Lights.Add(lt);
+                    Cutscene.AddLight(lt);
                 }
                 else if (kv.Value.Type == EntityTypes.Camera)
                 {
@@ -325,7 +327,7 @@ namespace LibreLancer.Thn
                     if (!obj.PosFromObject)
                     {
                         Vector3 transform = kv.Value.Position ?? Vector3.Zero;
-                        obj.Object.SetLocalTransform(new Transform3D(transform, kv.Value.Rotation));
+                        obj.Object.SetTransform(new Transform3D(transform, kv.Value.Rotation));
                         Cutscene.AddWorldObject(obj.Object);
                     }
                 }

@@ -12,6 +12,18 @@ using LibreLancer.Data.Ini;
 
 namespace LibreLancer.Data.Schema.Save;
 
+internal static class SaveItemHashParser
+{
+    public static HashValue Parse(string value)
+    {
+        if (uint.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unsignedHash))
+            return unsignedHash;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var signedHash))
+            return unchecked((uint)signedHash);
+        return new HashValue(value);
+    }
+}
+
 public class PlayerEquipment
 {
     public HashValue Item;
@@ -20,8 +32,7 @@ public class PlayerEquipment
     public PlayerEquipment() { }
     public PlayerEquipment(Entry e)
     {
-        var s = e[0].ToString();
-        Item = !uint.TryParse(s, out uint hash) ? new HashValue(s) : hash;
+        Item = SaveItemHashParser.Parse(e[0].ToString());
         if (e.Count < 2) return;
         //Extra
         Hardpoint = e[1].ToString();
@@ -47,9 +58,7 @@ public class PlayerCargo
     public PlayerCargo() { }
     public PlayerCargo(Entry e)
     {
-        var s = e[0].ToString();
-        if (!uint.TryParse(s, out uint hash)) Item = new HashValue(s);
-        else Item = hash;
+        Item = SaveItemHashParser.Parse(e[0].ToString());
         Count = e[1].ToInt32();
         if (e.Count > 2 && !string.IsNullOrWhiteSpace(e[2].ToString()))
             PercentageHealth = e[2].ToSingle();

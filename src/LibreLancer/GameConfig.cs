@@ -4,6 +4,7 @@
 
 using LibreLancer.Exceptions;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Xml.Serialization;
@@ -26,12 +27,25 @@ namespace LibreLancer
 		public int BufferHeight = 768;
         [Entry("uuid")]
 		public Guid UUID = Guid.Empty;
+        [Entry("text_language")]
+        public string TextLanguage = "";
+
         [Entry("cluster_gateway_url")]
         public string ClusterGatewayUrl = "";
         [Entry("cluster_target_system")]
         public string ClusterTargetSystem = "li01";
         [Entry("cluster_region")]
         public string ClusterRegion = "eu";
+        [Entry("chat_enabled_channels")]
+        public string ChatEnabledChannels = "World|Region|Guild|Alliance|Party|Whisper";
+        [Entry("chat_channel_colors")]
+        public string ChatChannelColors = "World=FFFFFFFF|Region=6495EDFF|Guild=90EE90FF|Alliance=FFD700FF|Party=9370DBFF|Whisper=FFB6C1FF";
+        [Entry("chat_mention_highlight_color")]
+        public string ChatMentionHighlightColor = "FFD54AFF";
+
+        internal HashSet<string> ExplicitSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public void MarkRendererOptionExplicit(string name) => ExplicitSettings.Add(name);
 
         [XmlIgnore]
 		public Func<FreelancerGame, GameState>? CustomState;
@@ -73,7 +87,8 @@ namespace LibreLancer
                     var overlayDirectory = Path.Combine(AppContext.BaseDirectory, "lib", "data");
                     if (Directory.Exists(overlayDirectory))
                         fs.FileProviders.Add(new Data.IO.FreelancerDataOverlayFileProvider(overlayDirectory));
-                    var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory);
+                    var packageProvider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
+                        SDLIOStream.OpenRead);
                     if (packageProvider is not null)
                         fs.FileProviders.Add(packageProvider);
                     return fs;
@@ -91,6 +106,29 @@ namespace LibreLancer
             throw new InvalidFreelancerDirectory(FreelancerPath);
         }
 
+        internal void ApplyFreelancerRendererOptions(Data.IO.FileSystem vfs)
+        {
+            const string path = @"EXE\Freelancer.ini";
+            if (!vfs.FileExists(path))
+            {
+                FLLog.Info("Config", $"No {path} found for renderer defaults.");
+                return;
+            }
+
+            var sectionFound = false;
+            foreach (var section in IniFile.ParseFile(path, vfs))
+            {
+                if (section.Name.Equals("LancerNexusRender", StringComparison.OrdinalIgnoreCase))
+                {
+                    sectionFound = true;
+                    Settings.ApplyFreelancerRendererOptions(section, ExplicitSettings);
+                    FLLog.Info("Config", $"Read {section.Count} renderer defaults from {vfs.GetBackingFileName(path) ?? path}; explicit local and startup settings take precedence.");
+                }
+            }
+            if (!sectionFound)
+                FLLog.Info("Config", $"No [LancerNexusRender] section found in {path}.");
+        }
+
         public void Validate()
         {
             _ = CreateFreelancerFileSystem();
@@ -104,7 +142,7 @@ namespace LibreLancer
             }
 
 			var cfgpath = (filePath ?? DefaultConfigPath)();
-            if (File.Exists(cfgpath))
+            if (SDLIOStream.FileExists(cfgpath))
             {
                 var allS = IniFile.ParseFile(cfgpath, null, false, null).ToArray();
                 var lS = allS.FirstOrDefault(x => x.Name == "Librelancer");
@@ -124,6 +162,8 @@ namespace LibreLancer
                 {
                     GameSettings.TryParse(set, out var settings);
                     cfg.Settings = settings ?? new();
+                    foreach (var entry in set)
+                        cfg.ExplicitSettings.Add(entry.Name);
                 }
 
                 if (cfg.UUID == Guid.Empty)
@@ -150,17 +190,84 @@ namespace LibreLancer
         {
             Saved?.Invoke(this);
 
-            using var writer = new StreamWriter(filePath());
-            writer.WriteLine("[Librelancer]");
-            writer.WriteLine($"freelancer_path = {FreelancerPath}");
-            writer.WriteLine($"res_width = {BufferWidth}");
-            writer.WriteLine($"res_height = {BufferHeight}");
-            writer.WriteLine($"uuid = {UUID:D}");
-            writer.WriteLine($"cluster_gateway_url = {ClusterGatewayUrl}");
-            writer.WriteLine($"cluster_target_system = {ClusterTargetSystem}");
-            writer.WriteLine($"cluster_region = {ClusterRegion}");
-            writer.WriteLine();
-            Settings.Write(writer);
+            // A save must never destroy values it was not given. When the in-memory
+            // value is empty (config re-created after a failed read, settings applied
+            // from a screen that does not carry cluster fields), keep what the file
+            // already had instead of writing an empty line.
+            var previous = ReadExistingValues();
+            string Keep(string key, string current) =>
+                !string.IsNullOrWhiteSpace(current)
+                    ? current
+                    : previous.TryGetValue(key, out var existing) ? existing : current;
+
+            var target = filePath();
+            var temp = target + ".tmp";
+            using (var writer = new StreamWriter(temp))
+            {
+                writer.WriteLine("[Librelancer]");
+                writer.WriteLine($"freelancer_path = {Keep("freelancer_path", FreelancerPath)}");
+                writer.WriteLine($"res_width = {BufferWidth}");
+                writer.WriteLine($"res_height = {BufferHeight}");
+                writer.WriteLine($"uuid = {UUID:D}");
+                writer.WriteLine($"text_language = {Keep("text_language", TextLanguage)}");
+                writer.WriteLine($"cluster_gateway_url = {Keep("cluster_gateway_url", ClusterGatewayUrl)}");
+                writer.WriteLine($"cluster_target_system = {Keep("cluster_target_system", ClusterTargetSystem)}");
+                writer.WriteLine($"cluster_region = {Keep("cluster_region", ClusterRegion)}");
+                writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
+                writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
+                writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
+                writer.WriteLine();
+                Settings.Write(writer);
+            }
+
+            File.Move(temp, target, true);
+        }
+
+        private Dictionary<string, string> ReadExistingValues()
+        {
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string path;
+            try
+            {
+                path = filePath();
+            }
+            catch
+            {
+                return values;
+            }
+
+            if (!File.Exists(path))
+            {
+                return values;
+            }
+
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(path);
+            }
+            catch
+            {
+                return values;
+            }
+
+            foreach (var line in lines)
+            {
+                var separator = line.IndexOf('=');
+                if (separator <= 0)
+                {
+                    continue;
+                }
+
+                var key = line[..separator].Trim();
+                var value = line[(separator + 1)..].Trim();
+                if (key.Length != 0 && value.Length != 0)
+                {
+                    values[key] = value;
+                }
+            }
+
+            return values;
         }
 
         private static string DefaultConfigPath()

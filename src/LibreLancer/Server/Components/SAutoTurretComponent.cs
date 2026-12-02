@@ -1,10 +1,11 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Numerics;
 using LibreLancer.Data.Schema.Pilots;
 using LibreLancer.Server.Ai;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 
 namespace LibreLancer.Server.Components;
 
@@ -13,10 +14,10 @@ public class SAutoTurretComponent : GameComponent
     private const float FireAlignmentToleranceDegrees = 1f;
     private readonly Func<GunBlock?>? getGunSettings;
     private readonly SnapshotableRandom random = new();
-    private readonly List<GunComponent> turrets = [];
+    private readonly List<Gun> turrets = [];
     private readonly List<GameObject> candidates = [];
-    private readonly HashSet<GunComponent> mountWarnings = [];
-    private readonly HashSet<GunComponent> fireWarnings = [];
+    private readonly HashSet<Gun> mountWarnings = [];
+    private readonly HashSet<Gun> fireWarnings = [];
     private bool inBurst;
     private bool wasReturningToRest;
     private float burstTimer;
@@ -51,9 +52,9 @@ public class SAutoTurretComponent : GameComponent
     public static bool TryAdd(GameObject parent, Func<GunBlock?>? getGunSettings = null)
     {
         var hasAutoTurret = false;
-        foreach (var gun in parent.GetChildComponents<GunComponent>())
+        foreach (var gun in parent.EquipmentOfType<Gun>())
         {
-            if (gun.Object.Def.AutoTurret)
+            if (gun.GunEquipment.Def.AutoTurret)
             {
                 hasAutoTurret = true;
                 break;
@@ -124,19 +125,19 @@ public class SAutoTurretComponent : GameComponent
                otherReputation.IsHostileTo(Parent);
     }
 
-    private void WarnOnce(HashSet<GunComponent> warnings, GunComponent turret, string message)
+    private void WarnOnce(HashSet<Gun> warnings, Gun turret, string message)
     {
         if (!warnings.Add(turret))
             return;
 
         var owner = Parent.Nickname ?? Parent.ArchetypeName ?? Parent.ToString();
-        var mount = turret.Parent.Attachment?.Name ?? "(no hardpoint)";
-        FLLog.Warning("AutoTurret", $"{owner}: auto turret `{turret.Object.Nickname}` on {mount} {message}");
+        var mount = turret.Attachment?.Name ?? "(no hardpoint)";
+        FLLog.Warning("AutoTurret", $"{owner}: auto turret `{turret.GunEquipment.Nickname}` on {mount} {message}");
     }
 
-    private bool CanFireTurret(GunComponent turret)
+    private bool CanFireTurret(Gun turret)
     {
-        if (turret.Parent.Model == null)
+        if (turret.Model == null)
         {
             WarnOnce(fireWarnings, turret, "has no model, so it cannot find HpFire hardpoints.");
             return false;
@@ -149,21 +150,21 @@ public class SAutoTurretComponent : GameComponent
         return false;
     }
 
-    internal GameObject? FindTarget(GunComponent turret, IEnumerable<GameObject> possibleTargets)
+    internal GameObject? FindTarget(Gun turret, IEnumerable<GameObject> possibleTargets)
     {
-        if (!turret.Object.Def.AutoTurret ||
+        if (!turret.GunEquipment.Def.AutoTurret ||
             !Parent.TryGetComponent<SRepComponent>(out var reputation))
         {
             return null;
         }
 
-        if (turret.Parent.Attachment == null)
+        if (turret.Attachment == null)
         {
             WarnOnce(mountWarnings, turret, "is not mounted on a valid parent hardpoint.");
             return null;
         }
 
-        var turretPosition = turret.Parent.WorldTransform.Position;
+        var turretPosition = turret.GetTransform().Position;
         var maxRangeSquared = turret.MaxRange * turret.MaxRange;
         var closestDistanceSquared = float.MaxValue;
         GameObject? closest = null;
@@ -179,7 +180,7 @@ public class SAutoTurretComponent : GameComponent
                 continue;
             }
 
-            var targetPosition = other.WorldTransform.Position;
+            var targetPosition = other.Transform.Position;
             var distanceSquared = Vector3.DistanceSquared(turretPosition, targetPosition);
             if (distanceSquared > maxRangeSquared ||
                 distanceSquared >= closestDistanceSquared ||
@@ -195,18 +196,18 @@ public class SAutoTurretComponent : GameComponent
         return closest;
     }
 
-    internal Vector3 GetAimPosition(GameObject target, GunComponent turret)
+    internal Vector3 GetAimPosition(GameObject target, Gun turret)
     {
         var myPosition = turret.TryGetMuzzleTransform(out var muzzle)
             ? muzzle.Position
-            : turret.Parent.WorldTransform.Position;
+            : turret.GetTransform().Position;
         var myVelocity = Parent.PhysicsComponent?.Body.LinearVelocity ?? Vector3.Zero;
-        var targetPosition = target.PhysicsComponent?.Body.Position ?? target.WorldTransform.Position;
+        var targetPosition = target.PhysicsComponent?.Body.Position ?? target.Transform.Position;
         var targetVelocity = target.PhysicsComponent?.Body.LinearVelocity ?? Vector3.Zero;
 
-        if (turret.Object.Def.MuzzleVelocity > float.Epsilon &&
+        if (turret.GunEquipment.Def.MuzzleVelocity > float.Epsilon &&
             Aiming.GetTargetLeading(targetPosition - myPosition, targetVelocity - myVelocity,
-                turret.Object.Def.MuzzleVelocity, out var time) &&
+                turret.GunEquipment.Def.MuzzleVelocity, out var time) &&
             float.IsFinite(time) && time >= 0)
         {
             return targetPosition + targetVelocity * time;
@@ -219,9 +220,9 @@ public class SAutoTurretComponent : GameComponent
     {
         turrets.Clear();
         var maxRange = 0f;
-        foreach (var gun in Parent.GetChildComponents<GunComponent>())
+        foreach (var gun in Parent.EquipmentOfType<Gun>())
         {
-            if (gun.Object.Def.AutoTurret)
+            if (gun.GunEquipment.Def.AutoTurret)
             {
                 turrets.Add(gun);
                 maxRange = MathF.Max(maxRange, gun.MaxRange);
@@ -239,7 +240,7 @@ public class SAutoTurretComponent : GameComponent
 
         candidates.Clear();
         foreach (var candidate in world.SpatialLookup
-                     .GetNearbyObjects(Parent, Parent.WorldTransform.Position, maxRange))
+                     .GetNearbyObjects(Parent, Parent.Transform.Position, maxRange))
         {
             candidates.Add(candidate);
         }

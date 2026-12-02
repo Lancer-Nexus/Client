@@ -9,7 +9,7 @@ namespace LibreLancer.Tests;
 public class FreelancerIniTests
 {
     [Fact]
-    public void LibrelancerIniUsesFlatPackageSupportFiles()
+    public void LibrelancerIniUsesExePackageSupportFiles()
     {
         var directory = Path.Combine(Path.GetTempPath(), "librelancer-ini-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -21,8 +21,8 @@ public class FreelancerIniTests
             var ini = new FreelancerIni(FileSystem.FromPath(directory));
 
             Assert.Equal("data" + Path.DirectorySeparatorChar, ini.DataPath);
-            Assert.Equal("newplayer.fl", ini.NewPlayerPath);
-            Assert.Equal("mpnewcharacter.fl", ini.MpNewCharacterPath);
+            Assert.Equal(@"EXE\newplayer.fl", ini.NewPlayerPath);
+            Assert.Equal(@"EXE\mpnewcharacter.fl", ini.MpNewCharacterPath);
             Assert.Null(ini.DacomPath);
         }
         finally

@@ -1,9 +1,35 @@
 using System;
+using LibreLancer.Graphics.Vertices;
 
 namespace LibreLancer.Graphics.Backends.OpenGL;
 
 internal static class EnumConversions
 {
+    internal static int ToGL(this DepthFunction function) => function switch
+    {
+        DepthFunction.Less => GL.GL_LESS,
+        DepthFunction.LessEqual => GL.GL_LEQUAL,
+        _ => throw new ArgumentOutOfRangeException(nameof(function), function, null)
+    };
+
+    internal static int ToGL(this VertexElementType type) => type switch
+    {
+        VertexElementType.Float => GL.GL_FLOAT,
+        VertexElementType.UnsignedShort => GL.GL_UNSIGNED_SHORT,
+        VertexElementType.UnsignedByte => GL.GL_UNSIGNED_BYTE,
+        VertexElementType.Short => GL.GL_SHORT,
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, null)
+    };
+
+    internal static int ToGL(this WrapMode mode) => mode switch
+    {
+        WrapMode.ClampToEdge => GL.GL_CLAMP_TO_EDGE,
+        WrapMode.ClampToBorder => GL.GL_CLAMP_TO_BORDER,
+        WrapMode.MirroredRepeat => GL.GL_MIRRORED_REPEAT,
+        WrapMode.Repeat => GL.GL_REPEAT,
+        _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, null)
+    };
+
     public static int ToGL(this CubeMapFace face)
     {
         switch (face)
@@ -52,7 +78,8 @@ internal static class EnumConversions
                 glType = GL.GL_UNSIGNED_SHORT_5_6_5;
                 break;
             case SurfaceFormat.Depth:
-                glInternalFormat = GL.GL_DEPTH_COMPONENT;
+                // DEPTH_COMPONENT32F pairs with FLOAT on desktop GL and GLES 3.1+.
+                glInternalFormat = GL.GL_DEPTH_COMPONENT32F;
                 glFormat = GL.GL_DEPTH_COMPONENT;
                 glType = GL.GL_FLOAT;
                 break;

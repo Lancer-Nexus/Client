@@ -10,5 +10,9 @@ namespace LibreLancer.Graphics;
 public abstract class RenderTarget : IDisposable
 {
     internal IRenderTarget? Target;
+    public bool HasColor => Target?.HasColor ?? false;
+    public SurfaceFormat? ColorFormat => Target?.ColorFormat;
+    public bool HasDepth => Target?.HasDepth ?? false;
+    public bool HasStencil => Target?.HasStencil ?? false;
     public abstract void Dispose();
 }

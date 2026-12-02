@@ -75,36 +75,15 @@ namespace LibreLancer.Fx
             particle.Velocity = n * Pressure!.GetValue(sparam, 0);
         }
 
-        // Different direction to FxCubeEmitter
         private static Vector3 RandomInCone(float minspread, float maxspread)
         {
-            return Vector3.UnitY;
-            /*
-            var direction = Vector3.UnitY;
-            var axis = Vector3.UnitZ;
-
             var angle = FxRandom.NextFloat(minspread, maxspread);
-            var rotation = Quaternion.CreateFromAxisAngle(axis, angle);
-            Vector3 output = Vector3.Transform(direction, rotation);
-            var random = FxRandom.NextFloat(-MathF.PI, MathF.PI);
-            rotation = Quaternion.CreateFromAxisAngle(direction, random);
-            output = Vector3.Transform(output, rotation);
-            return output;
-            */
-        }
-
-        private static Vector3 RandomCube(float minspread, float maxspread)
-        {
-            //(sqrt(1 - z^2) * cosϕ, sqrt(1 - z^2) * sinϕ, z)
-            var halfspread = maxspread / 2;
-
-            float z = FxRandom.NextFloat((float) Math.Cos(halfspread), 1 - (minspread / 2));
-            float t = FxRandom.NextFloat(0, (float) (Math.PI * 2));
+            var azimuth = FxRandom.NextFloat(-MathF.PI, MathF.PI);
+            var radial = MathF.Sin(angle);
             return new Vector3(
-                (float) (Math.Sqrt(1 - z * z) * Math.Cos(t)),
-                (float) (Math.Sqrt(1 - z * z) * Math.Sin(t)),
-                z
-            );
+                radial * MathF.Cos(azimuth),
+                MathF.Cos(angle),
+                radial * MathF.Sin(azimuth));
         }
     }
 }

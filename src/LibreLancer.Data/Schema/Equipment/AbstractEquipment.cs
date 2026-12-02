@@ -27,6 +27,9 @@ public abstract partial class AbstractEquipment
     public int IdsName = -1;
     [Entry("ids_info")]
     public int IdsInfo = -1;
+    // Discovery classifies shields, armor and mounts with an explicit category.
+    [Entry("category")]
+    public string? Category;
     [Entry("lootable")]
     public bool Lootable;
     [Entry("hit_pts")]

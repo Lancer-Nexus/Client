@@ -11,6 +11,7 @@ public class RichTextEngine
     private class BlurgRenderCache : CachedRenderString
     {
         public BlurgResult? Result;
+        public float LineHeight;
     }
 
 
@@ -30,6 +31,13 @@ public class RichTextEngine
 
     private void TextureUpdate(IntPtr userdata, IntPtr buffer, int x, int y, int width, int height)
     {
+        // FreeType produces zero-area bitmaps for whitespace and some control glyphs.
+        // OpenGL treats these atlas updates as no-ops; SDL_GPU correctly rejects an
+        // empty transfer region, so preserve the former behavior at the callback edge.
+        if (width == 0 || height == 0)
+            return;
+        if (width < 0 || height < 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "Text atlas updates cannot have negative dimensions.");
         var tex = textures[(int) userdata];
         tex.SetData(0, new Rectangle(x, y, width, height), buffer);
     }
@@ -52,12 +60,18 @@ public class RichTextEngine
 
     public void Dispose()
     {
-        blurg.Dispose();
+        List<Exception>? errors = null;
+        try { blurg.Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
 
-        for (int i = 0; i < nextTex; i++)
+        for (int i = nextTex - 1; i >= 0; i--)
         {
-            textures[i].Dispose();
+            try { textures[i].Dispose(); }
+            catch (Exception ex) { (errors ??= new()).Add(ex); }
         }
+
+        if (errors != null)
+            throw new AggregateException("Rich text resource shutdown failed", errors);
     }
 
     private void DrawResult(DrawList2D dlist, BlurgResult r, int x, int y)
@@ -299,6 +313,7 @@ public class RichTextEngine
             fmt.DefaultShadow =
                 shadow ? new BlurgShadow { Color = new BlurgColor(128, 0, 0, 255), Pixels = 2 } : default;
             pc.Result = blurg.BuildFormattedText(fmt, false, maxWidth);
+            pc.LineHeight = fnt.LineHeight(size);
         }
     }
 
@@ -329,12 +344,14 @@ public class RichTextEngine
         }
     }
 
-    public Point MeasureStringCached(ref CachedRenderString? cache, string fontName, float size, float maxWidth,
+    public MeasureResult MeasureStringCached(ref CachedRenderString? cache, string fontName, float size, float maxWidth,
         string text,
         bool underline, bool shadow, TextAlignment alignment)
     {
         UpdateCache(ref cache, fontName, size, text, underline, alignment, shadow, maxWidth);
         var pc = (BlurgRenderCache?)cache;
-        return pc?.Result is null ? new Point(0, 0) : new Point((int) pc!.Result.Width, (int) pc.Result.Height);
+        return pc?.Result is null
+            ? default
+            : new(new Point((int)pc.Result.Width, (int)pc.Result.Height), pc.LineHeight);
     }
 }

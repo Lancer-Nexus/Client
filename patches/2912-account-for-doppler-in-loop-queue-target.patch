@@ -1,0 +1,89 @@
+diff --git a/src/LibreLancer.Media/SDL3AudioDevice.cs b/src/LibreLancer.Media/SDL3AudioDevice.cs
+--- a/src/LibreLancer.Media/SDL3AudioDevice.cs
++++ b/src/LibreLancer.Media/SDL3AudioDevice.cs
+@@ -30,6 +30,7 @@
+         public byte[]? LoopLeft { get; } = looping && spatial ? new byte[LoopChunkFrames * sampleBytes * 2] : null;
+         public byte[]? LoopRight { get; } = looping && spatial ? new byte[LoopChunkFrames * sampleBytes * 2] : null;
+         public bool QueueWarningLogged { get; set; }
++        public float PlaybackPitch { get; set; } = Math.Max(0.001f, instance.SetProperties.Pitch);
+     }
+ 
+     private const uint DefaultPlaybackDevice = uint.MaxValue;
+@@ -402,8 +403,13 @@
+     {
+         var channels = voice.Spatial ? 2 : voice.Channels;
+         var streamFrameBytes = channels * voice.SampleBytes;
+-        var pitch = Math.Clamp(voice.Instance.SetProperties.Pitch, 0.1f, 16f);
+-        var bufferedFrames = (int)Math.Ceiling(voice.Data.Frequency * pitch * 0.08);
++        return CalculateLoopQueueTarget(voice.Data.Frequency, voice.PlaybackPitch, streamFrameBytes);
++    }
++
++    internal static int CalculateLoopQueueTarget(int frequency, float playbackPitch, int streamFrameBytes)
++    {
++        var pitch = Math.Clamp(playbackPitch, 0.1f, 16f);
++        var bufferedFrames = (int)Math.Ceiling(frequency * pitch * 0.08);
+         return Math.Clamp(bufferedFrames * streamFrameBytes,
+             MinimumLoopQueuedBytes, MaximumLoopQueuedBytes);
+     }
+@@ -528,6 +534,8 @@
+                            SDL3.SDL3Audio_SetAudioStreamFrequencyRatio(voice.RightStream, ratio);
+         if (!leftSuccess || !rightSuccess)
+             FLLog.Warning("Audio", $"SDL3 source pitch update failed: {SDL3.SDL_GetError()}");
++        else
++            voice.PlaybackPitch = ratio;
+     }
+ 
+     public void SetMasterGain(float gain)
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 748 Client entries, five Protocol patches and two
++The active series contains 749 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -875,3 +875,5 @@
+ | 2910 | Compare Doppler pitch predictions with rendered OpenAL sine frequencies |
+ 
+ | 2911 | Measure SDL3 Doppler frequencies from actual postmix output |
++
++| 2912 | Size SDL3 loop queues using the active Doppler-adjusted pitch |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -755,3 +755,4 @@
+ client 2909-check-spatial-doppler-motion-invariants.patch
+ client 2910-measure-rendered-doppler-frequency.patch
+ client 2911-measure-sdl3-postmix-doppler-frequency.patch
++client 2912-account-for-doppler-in-loop-queue-target.patch
+diff --git a/src/LibreLancer.Tests/AudioLoopQueueTargetTests.cs b/src/LibreLancer.Tests/AudioLoopQueueTargetTests.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Tests/AudioLoopQueueTargetTests.cs
+@@ -0,0 +1,23 @@
++using LibreLancer.Media;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public sealed class AudioLoopQueueTargetTests
++{
++    [Fact]
++    public void FasterPlaybackReservesEnoughInputForSameTimeWindow()
++    {
++        // 48 kHz stereo float: preserve 80 ms of input at both playback rates.
++        Assert.Equal(30720, SDL3AudioDevice.CalculateLoopQueueTarget(48000, 1, 8));
++        Assert.Equal(61440, SDL3AudioDevice.CalculateLoopQueueTarget(48000, 2, 8));
++    }
++
++    [Theory]
++    [InlineData(0.001f, 16384)]
++    [InlineData(16f, 262144)]
++    public void QueueBudgetRemainsBounded(float pitch, int expected)
++    {
++        Assert.Equal(expected, SDL3AudioDevice.CalculateLoopQueueTarget(48000, pitch, 8));
++    }
++}

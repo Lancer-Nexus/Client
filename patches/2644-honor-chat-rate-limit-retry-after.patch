@@ -1,0 +1,110 @@
+diff --git a/src/LibreLancer/Net/NexusGatewayLogin.cs b/src/LibreLancer/Net/NexusGatewayLogin.cs
+--- a/src/LibreLancer/Net/NexusGatewayLogin.cs
++++ b/src/LibreLancer/Net/NexusGatewayLogin.cs
+@@ -14,6 +14,12 @@
+ 
+ public sealed class ClientVersionMetadataException(string message, Exception innerException)
+     : Exception(message, innerException);
++
++public sealed class GatewayRateLimitedException(TimeSpan retryAfter)
++    : HttpRequestException("Gateway chat request was rate limited.")
++{
++    public TimeSpan RetryAfter { get; } = retryAfter;
++}
+ 
+ public sealed record NexusGatewayLoginResult(
+     ClientVersionDecision VersionDecision, string? AccessToken, string? RefreshToken,
+@@ -142,6 +148,14 @@
+         using var response = await http.SendAsync(message, cancellationToken);
+         if (response.StatusCode == HttpStatusCode.Unauthorized)
+             throw new UnauthorizedAccessException("Gateway chat request rejected the active session.");
++        if (response.StatusCode == HttpStatusCode.TooManyRequests)
++        {
++            var retryAfter = response.Headers.RetryAfter?.Delta;
++            if (retryAfter is null && response.Headers.RetryAfter?.Date is { } retryDate)
++                retryAfter = retryDate - DateTimeOffset.UtcNow;
++            throw new GatewayRateLimitedException(TimeSpan.FromSeconds(
++                Math.Clamp(Math.Ceiling(retryAfter?.TotalSeconds ?? 5), 1, 60)));
++        }
+         var result = await response.Content.ReadFromJsonAsync<TResponse>(cancellationToken: cancellationToken);
+         if (result is null || !responseValid(result, request))
+             throw new InvalidDataException($"Gateway chat response was empty or invalid (HTTP {(int)response.StatusCode}).");
+diff --git a/src/LibreLancer/Client/CGameSession.cs b/src/LibreLancer/Client/CGameSession.cs
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -588,6 +588,10 @@
+                 }
+                 retryDelay = TimeSpan.FromSeconds(5);
+             }
++            catch (GatewayRateLimitedException error)
++            {
++                retryDelay = error.RetryAfter;
++            }
+             catch (Exception error)
+             {
+                 FLLog.Warning("Chat", $"Gateway chat read failed: {error.Message}");
+diff --git a/src/LibreLancer.Tests/NexusGatewayLoginTests.cs b/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
+--- a/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
++++ b/src/LibreLancer.Tests/NexusGatewayLoginTests.cs
+@@ -373,6 +373,29 @@
+         finally { Directory.Delete(folder, true); }
+     }
+ 
++    [Fact]
++    public async Task ChatRateLimitHonorsRetryAfterWithoutParsingAnErrorBody()
++    {
++        var folder = CreateMetadata();
++        try
++        {
++            var handler = new FakeHandler(false, chatRateLimited: true);
++            using var client = new NexusGatewayLogin(new Uri("https://gateway.example.test"), folder, handler);
++            var request = new ChatReadRequestV1
++            {
++                CorrelationId = Guid.NewGuid(), AccountId = Guid.NewGuid(), SessionId = Guid.NewGuid(),
++                CharacterId = 73,
++                Channels = [new ChatChannelCursorV1 { Channel = ChatChannelKindV1.World }]
++            };
++
++            var error = await Assert.ThrowsAsync<GatewayRateLimitedException>(() =>
++                client.ReadChatAsync("access", request, TestContext.Current.CancellationToken));
++
++            Assert.Equal(TimeSpan.FromSeconds(12), error.RetryAfter);
++        }
++        finally { Directory.Delete(folder, true); }
++    }
++
+     private static string CreateMetadata()
+     {
+         var folder = Path.Combine(Path.GetTempPath(), $"nexus-gateway-{Guid.NewGuid():N}");
+@@ -385,7 +408,8 @@
+     private sealed class FakeHandler(bool updateRequired, bool mismatchedTransferTarget = false,
+         bool includeRosterCharacter = true, bool wrongCharacterPlacementSystem = false,
+         bool unknownRosterSystem = false, bool recoveryFails = false,
+-        bool guildAllianceSupported = false, bool chatSupported = false) : HttpMessageHandler
++        bool guildAllianceSupported = false, bool chatSupported = false,
++        bool chatRateLimited = false) : HttpMessageHandler
+     {
+         private bool recoveredSystem;
+         public List<(string Path, string Body)> Requests { get; } = [];
+@@ -410,6 +434,13 @@
+             }
+             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+             Requests.Add((request.RequestUri!.AbsolutePath, body));
++            if (chatRateLimited && request.RequestUri!.AbsolutePath == "/api/v1/chat/read")
++            {
++                var limited = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
++                limited.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(
++                    TimeSpan.FromSeconds(12));
++                return limited;
++            }
+             var payload = request.RequestUri.AbsolutePath == "/api/v1/client/version"
+                 ? updateRequired
+                     ? """{"status":"update_required","sessionAllowed":false,"serverProtocolVersion":1,"messageKey":"client_update_required"}"""
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -626,3 +626,4 @@
+ client 2641-start-gateway-chat-after-assignment.patch
+ client 2642-skip-expired-hud-chat-messages.patch
+ protocol 2643-protocol-documentation-sync.patch
++client 2644-honor-chat-rate-limit-retry-after.patch

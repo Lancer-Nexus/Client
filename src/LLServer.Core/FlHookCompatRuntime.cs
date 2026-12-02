@@ -25,6 +25,7 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
     private readonly string basePath;
     private readonly FlHookCompatServerEventHub eventHub;
     private CoordinatorFlHookEventPublisher? clusterEventPublisher;
+    private DurableFlHookEventCapture? durableCapture;
     private readonly object captureSync = new();
     private readonly Channel<FlHookCompatServerEvent> pending = Channel.CreateBounded<FlHookCompatServerEvent>(new BoundedChannelOptions(4096)
     {
@@ -35,10 +36,9 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
     private readonly List<LoadedManagedPlugin> plugins = [];
     private Task? dispatcher;
     private int pluginDispatchOverflowLogged;
-    private int captureFailed;
 
     public bool ClusterEventCaptureReady => !config.FlHookCompatClusterEventsEnabled ||
-        dispatcher is { IsCompleted: false } && Volatile.Read(ref captureFailed) == 0;
+        dispatcher is { IsCompleted: false } && durableCapture?.IsReady == true;
 
     public FlHookCompatRuntime(ServerConfig config, string basePath, string instanceId)
     {
@@ -60,6 +60,11 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
             config.FlHookCompatPluginIds.Distinct(StringComparer.Ordinal).Count() != config.FlHookCompatPluginIds.Length ||
             config.FlHookCompatApprovedCapabilities.Distinct(StringComparer.Ordinal).Count() != config.FlHookCompatApprovedCapabilities.Length)
             throw new InvalidOperationException("FLHookCompat plugin assignments and capabilities must be unique lists.");
+
+        dispatcher = Task.Run(DispatchAsync);
+        if (config.FlHookCompatClusterEventsEnabled)
+            durableCapture = new DurableFlHookEventCapture(eventHub, PublishPluginNotification, exception =>
+                FLLog.Error("FLHookCompat", $"Could not record a server event durably; cluster readiness is false: {exception.Message}"));
 
         if (config.FlHookCompatClusterEventsEnabled)
         {
@@ -93,8 +98,6 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
             ?? throw new InvalidDataException("FLHookCompat trust root is empty.");
         var assignedPlugins = new HashSet<string>(config.FlHookCompatPluginIds, StringComparer.Ordinal);
         var approvedCapabilities = new HashSet<string>(config.FlHookCompatApprovedCapabilities, StringComparer.Ordinal);
-        dispatcher = Task.Run(DispatchAsync);
-
         foreach (var pluginId in config.FlHookCompatPluginIds)
         {
             if (!IsSafeDirectoryName(pluginId))
@@ -127,26 +130,34 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
         }
     }
 
-    /// <summary>Copies only stable identifiers into a bounded queue; plugin callbacks never run on the simulation thread.</summary>
+    /// <summary>Captures stable identifiers; durable disk writes and plugin callbacks run on workers.</summary>
     public void TryPublish(ServerEvent serverEvent)
     {
         var pendingEvent = ConvertEvent(serverEvent);
         if (pendingEvent is null) return;
         lock (captureSync)
         {
-            if (captureFailed != 0) return;
-            // Persist cluster capture before the best-effort plugin notification queue.
+            if (config.FlHookCompatClusterEventsEnabled)
+            {
+                if (durableCapture is null || durableCapture.IsFailed) return;
+                try { durableCapture.Enqueue(pendingEvent.Kind, pendingEvent.PlayerId, pendingEvent.SystemId, pendingEvent.CharacterId); }
+                catch (Exception exception) when (exception is not StackOverflowException and not OutOfMemoryException)
+                {
+                    if (!durableCapture.IsFailed)
+                        FLLog.Error("FLHookCompat", $"Could not queue a server event; cluster readiness is false: {exception.Message}");
+                }
+                return;
+            }
+
             try
             {
                 var recorded = eventHub.Record(pendingEvent.Kind, pendingEvent.PlayerId,
                     pendingEvent.SystemId, pendingEvent.CharacterId);
-                if (!pending.Writer.TryWrite(recorded) && Interlocked.Exchange(ref pluginDispatchOverflowLogged, 1) == 0)
-                    FLLog.Warning("FLHookCompat", "Plugin notification queue is full; local callbacks may be skipped. The cluster event was already recorded.");
+                PublishPluginNotification(recorded);
             }
             catch (Exception exception) when (exception is not StackOverflowException and not OutOfMemoryException)
             {
-                Volatile.Write(ref captureFailed, 1);
-                FLLog.Error("FLHookCompat", $"Could not record a server event durably; cluster readiness is false: {exception.Message}");
+                FLLog.Error("FLHookCompat", $"Could not record a local server event: {exception.Message}");
             }
         }
     }
@@ -170,12 +181,12 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
             case ServerEventType.CharacterConnected:
                 player = serverEvent.GetPayload<CharacterConnectedEventPayload>().ConnectedCharacter;
                 kind = FlHookCompatServerEventKind.CharacterConnected;
-                characterId = player.Character?.ID;
+                characterId = player.StableCharacterId;
                 break;
             case ServerEventType.CharacterDisconnected:
                 player = serverEvent.GetPayload<CharacterDisconnectedEventPayload>().DisconnectedCharacter;
                 kind = FlHookCompatServerEventKind.CharacterDisconnected;
-                characterId = player.Character?.ID;
+                characterId = player.StableCharacterId;
                 break;
             case ServerEventType.PlayerSystemChanged:
                 var changed = serverEvent.GetPayload<PlayerSystemChangedEventPayload>();
@@ -204,8 +215,20 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
         }
     }
 
+    private void PublishPluginNotification(FlHookCompatServerEvent recorded)
+    {
+        if (!pending.Writer.TryWrite(recorded) && Interlocked.Exchange(ref pluginDispatchOverflowLogged, 1) == 0)
+            FLLog.Warning("FLHookCompat", "Plugin notification queue is full; local callbacks may be skipped. The cluster event was already recorded.");
+    }
+
     public async ValueTask DisposeAsync()
     {
+        if (durableCapture is not null)
+        {
+            try { await durableCapture.DisposeAsync(); }
+            catch (Exception exception) { FLLog.Error("FLHookCompat", $"Event capture worker stopped: {exception.Message}"); }
+            durableCapture = null;
+        }
         pending.Writer.TryComplete();
         if (dispatcher is not null)
         {
@@ -276,5 +299,87 @@ internal sealed class FlHookCompatRuntime : IAsyncDisposable
         public void Warning(string eventName, string message) => FLLog.Warning("FLHookCompat/" + eventName, message);
         public void Error(string eventName, string message) => FLLog.Error("FLHookCompat/" + eventName, message);
     }
+}
+
+internal sealed class DurableFlHookEventCapture : IAsyncDisposable
+{
+    private const int DefaultCapacity = 4096;
+    private const int DefaultReadyBacklog = 3072;
+    private readonly Channel<CapturedEvent> queue;
+    private readonly FlHookCompatServerEventHub eventHub;
+    private readonly Action<FlHookCompatServerEvent> onRecorded;
+    private readonly Action<Exception> onFailure;
+    private readonly int readyBacklog;
+    private readonly Task worker;
+    private int failed;
+
+    internal DurableFlHookEventCapture(FlHookCompatServerEventHub eventHub,
+        Action<FlHookCompatServerEvent> onRecorded, Action<Exception> onFailure,
+        int capacity = DefaultCapacity, int? readyBacklog = null)
+    {
+        if (capacity < 1) throw new ArgumentOutOfRangeException(nameof(capacity));
+        this.eventHub = eventHub ?? throw new ArgumentNullException(nameof(eventHub));
+        this.onRecorded = onRecorded ?? throw new ArgumentNullException(nameof(onRecorded));
+        this.onFailure = onFailure ?? throw new ArgumentNullException(nameof(onFailure));
+        this.readyBacklog = Math.Clamp(readyBacklog ?? Math.Min(DefaultReadyBacklog, Math.Max(1, capacity * 3 / 4)), 1, capacity);
+        queue = Channel.CreateBounded<CapturedEvent>(new BoundedChannelOptions(capacity)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false
+        });
+        worker = Task.Run(ProcessAsync);
+    }
+
+    internal bool IsReady => worker is { IsCompleted: false } && Volatile.Read(ref failed) == 0 &&
+        queue.Reader.Count < readyBacklog;
+    internal bool IsFailed => Volatile.Read(ref failed) != 0;
+
+    internal void Enqueue(FlHookCompatServerEventKind kind, string playerId, string? systemId, long? characterId)
+    {
+        if (Volatile.Read(ref failed) != 0)
+            throw new IOException("The durable FLHook event capture worker has failed.");
+        if (queue.Writer.TryWrite(new CapturedEvent(kind, playerId, systemId, characterId))) return;
+
+        var overflow = new IOException("The bounded FLHook event capture queue is full; capture has failed closed.");
+        Fail(overflow);
+        throw overflow;
+    }
+
+    private async Task ProcessAsync()
+    {
+        try
+        {
+            await foreach (var item in queue.Reader.ReadAllAsync())
+            {
+                var recorded = eventHub.Record(item.Kind, item.PlayerId, item.SystemId, item.CharacterId);
+                try { onRecorded(recorded); }
+                catch (Exception exception) when (exception is not StackOverflowException and not OutOfMemoryException)
+                { onFailure(exception); }
+            }
+        }
+        catch (Exception exception) when (exception is not StackOverflowException and not OutOfMemoryException)
+        {
+            Fail(exception);
+        }
+    }
+
+    private void Fail(Exception exception)
+    {
+        if (Interlocked.Exchange(ref failed, 1) != 0) return;
+        queue.Writer.TryComplete(exception);
+        try { onFailure(exception); }
+        catch (Exception callbackError) when (callbackError is not StackOverflowException and not OutOfMemoryException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        queue.Writer.TryComplete();
+        await worker.ConfigureAwait(false);
+    }
+
+    private sealed record CapturedEvent(FlHookCompatServerEventKind Kind, string PlayerId,
+        string? SystemId, long? CharacterId);
 }
 #endif

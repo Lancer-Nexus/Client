@@ -7,6 +7,7 @@ public sealed class TransferSnapshotImport
 {
     public Guid TransferId { get; set; }
     public Guid AccountId { get; set; }
+    public Guid? SessionId { get; set; }
     public long CharacterId { get; set; }
     public string SourceInstanceId { get; set; } = "";
     public string TargetInstanceId { get; set; } = "";

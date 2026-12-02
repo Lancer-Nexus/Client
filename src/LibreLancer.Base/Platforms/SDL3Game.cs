@@ -11,6 +11,7 @@ using LibreLancer.Dialogs;
 using LibreLancer.Graphics;
 using LibreLancer.Graphics.Backends;
 using LibreLancer.Graphics.Backends.OpenGL;
+using LibreLancer.Graphics.Backends.SDL3Gpu;
 
 namespace LibreLancer.Platforms;
 
@@ -19,6 +20,7 @@ internal class SDL3Game : IGame
     private int height;
     private double totalTime;
     private readonly bool allowScreensaver;
+    private readonly GraphicsBackend requestedGraphicsBackend;
     private bool running = false;
     private string title = "LibreLancer";
     private IntPtr windowptr;
@@ -35,21 +37,25 @@ internal class SDL3Game : IGame
     public string? Renderer { get; private set; }
 
     private const string ARRAY_MIMETYPE = "application/x-librelancer-array";
+    // The pointer table borrows its UTF-8 payload for every future clipboard call.
+    private static readonly NativeBuffer _arrayMimeType;
     private static readonly NativeBuffer _mimeTypes;
 
     static unsafe SDL3Game()
     {
         _mimeTypes = UnsafeHelpers.Allocate(IntPtr.Size);
-        var arrayMimetypeNative1 = UnsafeHelpers.StringToNativeUTF8(ARRAY_MIMETYPE);
-        *((IntPtr*)(IntPtr)_mimeTypes) = (IntPtr)arrayMimetypeNative1;
+        _arrayMimeType = UnsafeHelpers.StringToNativeUTF8(ARRAY_MIMETYPE);
+        *((IntPtr*)(IntPtr)_mimeTypes) = (IntPtr)_arrayMimeType;
     }
 
-    public unsafe SDL3Game(int w, int h, bool allowScreensaver)
+    public unsafe SDL3Game(int w, int h, bool allowScreensaver,
+        GraphicsBackend graphicsBackend = GraphicsBackend.OpenGL)
     {
         Width = w;
         height = h;
         mythread = Environment.CurrentManagedThreadId;
         this.allowScreensaver = allowScreensaver;
+        requestedGraphicsBackend = graphicsBackend;
         windowsCb = WindowsCallback;
     }
 
@@ -68,6 +74,28 @@ internal class SDL3Game : IGame
 
     public float DpiScale { get; set; } = 1;
     public int Width { get; private set; }
+
+    public void SetWindowSizeForSmoke(int width, int height) => SDL3.SDL_SetWindowSize(windowptr, width, height);
+
+    public string GetWindowSizeForSmoke()
+    {
+        SDL3.SDL_GetWindowSize(windowptr, out var windowWidth, out var windowHeight);
+        SDL3.SDL_GetWindowSizeInPixels(windowptr, out var pixelWidth, out var pixelHeight);
+        var resizable = (SDL3.SDL_GetWindowFlags(windowptr) & SDL3.SDL_WindowFlags.SDL_WINDOW_RESIZABLE) != 0;
+        return $"window={windowWidth}x{windowHeight}, pixels={pixelWidth}x{pixelHeight}, resizable={resizable}";
+    }
+
+    public void SetWindowMinimizedForSmoke(bool minimized)
+    {
+        var succeeded = minimized
+            ? SDL3.SDL_MinimizeWindow(windowptr)
+            : SDL3.SDL_RestoreWindow(windowptr);
+        if (!succeeded)
+            throw new InvalidOperationException($"SDL3 could not {(minimized ? "minimize" : "restore")} the smoke window: {SDL3.SDL_GetError()}");
+    }
+
+    public bool IsWindowMinimizedForSmoke() =>
+        (SDL3.SDL_GetWindowFlags(windowptr) & SDL3.SDL_WindowFlags.SDL_WINDOW_MINIMIZED) != 0;
 
     public unsafe void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data)
     {
@@ -225,9 +253,17 @@ internal class SDL3Game : IGame
     }
 
     public double RenderFrequency => renderFrequency;
+    public double FrameWorkTime => lastFrameWorkTime;
+    public double FrameUpdateTime => lastFrameUpdateTime;
+    public double FrameDrawEndTime => lastFrameDrawEndTime;
+    public double FrameInterval => lastFrameInterval;
     public double FrameTime => frameTime;
 
     private double frameTime;
+    private double lastFrameWorkTime;
+    private double lastFrameUpdateTime;
+    private double lastFrameDrawEndTime;
+    private double lastFrameInterval;
 
     public void QueueUIThread(Action work)
     {
@@ -246,12 +282,10 @@ internal class SDL3Game : IGame
         _screenshot = true;
     }
 
-    private unsafe void TakeScreenshot()
+    private void TakeScreenshot()
     {
-        GL.ReadBuffer(GL.GL_BACK);
         var colordata = new Bgra8[Width * height];
-        fixed (Bgra8* ptr = colordata)
-            GL.ReadPixels(0, 0, Width, height, GL.GL_BGRA, GL.GL_UNSIGNED_BYTE, (IntPtr)ptr);
+        RenderContext.ReadBackbuffer(colordata, Width, height);
         for (int i = 0; i < colordata.Length; i++)
         {
             colordata[i].A = 0xFF;
@@ -361,7 +395,7 @@ internal class SDL3Game : IGame
 
         wakeEvent = SDL3.SDL_RegisterEvents(1);
         SDL3.SDL_SetHint(SDL3.SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
-        //Set GL states
+        // SDL GL attributes apply only when the corresponding GL window flag is used.
         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_RED_SIZE, 8);
         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_GREEN_SIZE, 8);
         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_BLUE_SIZE, 8);
@@ -369,14 +403,20 @@ internal class SDL3Game : IGame
         //Create Window
 
         var hiddenFlag = loop.Splash ? SDL3.SDL_WindowFlags.SDL_WINDOW_HIDDEN : 0;
-        var flags = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL | SDL3.SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
-                    SDL3.SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY |
-                    hiddenFlag;
+        var windowFlags = SDL3.SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
+                          SDL3.SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY | hiddenFlag;
         if (IsFullScreen)
-            flags |= SDL3.SDL_WindowFlags.SDL_WINDOW_FULLSCREEN;
-        var sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, flags);
-        if(Platform.RunningOS != OS.Windows)
-            FileDialog.Sdl3Handle = sdlWin; //NFD currently handles windows better than SDL3. May change in future.
+            windowFlags |= SDL3.SDL_WindowFlags.SDL_WINDOW_FULLSCREEN;
+        var windowGraphicsFlag = requestedGraphicsBackend == GraphicsBackend.SDLGpuVulkan
+            ? SDL3.SDL_WindowFlags.SDL_WINDOW_VULKAN
+            : SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
+        var sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
+        if (sdlWin == IntPtr.Zero && requestedGraphicsBackend == GraphicsBackend.SDLGpuVulkan)
+        {
+            FLLog.Warning("Graphics", $"SDL_GPU Vulkan window creation failed; falling back to OpenGL: {SDL3.SDL_GetError()}");
+            windowGraphicsFlag = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
+            sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
+        }
         Platform.Init(SDL3.SDL_GetCurrentVideoDriver());
         //Cursors
         curArrow = SDL3.SDL_CreateSystemCursor(SDL3.SDL_SystemCursor.SDL_SYSTEM_CURSOR_DEFAULT);
@@ -402,11 +442,35 @@ internal class SDL3Game : IGame
 
         SDL3.SDL_SetEventEnabled((uint)SDL3.SDL_EventType.SDL_EVENT_DROP_FILE, true);
         windowptr = sdlWin;
-        IRenderContext? renderBackend = GLRenderContext.Create(sdlWin);
+        IRenderContext? renderBackend;
+        if (windowGraphicsFlag == SDL3.SDL_WindowFlags.SDL_WINDOW_VULKAN)
+        {
+            try
+            {
+                renderBackend = SDL3GpuRenderContext.Create(sdlWin, debugMode: false, driver: "vulkan");
+            }
+            catch (Exception exception)
+            {
+                FLLog.Warning("Graphics", $"SDL_GPU Vulkan initialization failed; falling back to OpenGL: {exception.Message}");
+                SDL3.SDL_DestroyWindow(sdlWin);
+                windowGraphicsFlag = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
+                sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
+                windowptr = sdlWin;
+                if (sdlWin != IntPtr.Zero && minWindowSize != Point.Zero)
+                    SDL3.SDL_SetWindowMinimumSize(sdlWin, minWindowSize.X, minWindowSize.Y);
+                renderBackend = sdlWin == IntPtr.Zero ? null : GLRenderContext.Create(sdlWin);
+            }
+        }
+        else
+        {
+            renderBackend = GLRenderContext.Create(sdlWin);
+        }
+        if (sdlWin != IntPtr.Zero && Platform.RunningOS != OS.Windows)
+            FileDialog.Sdl3Handle = sdlWin; //NFD currently handles windows better than SDL3. May change in future.
         if (renderBackend == null)
         {
-            CrashWindow.Run("Librelancer", "Failed to create OpenGL context",
-                "Your driver or gpu does not support at least OpenGL 3.2 or OpenGL ES 3.1\n" +
+            CrashWindow.Run("Librelancer", "Failed to create graphics context",
+                "Your driver or gpu does not support the selected renderer or the OpenGL fallback\n" +
                 SDL3.SDL_GetError() ?? "");
             return;
         }
@@ -440,7 +504,7 @@ internal class SDL3Game : IGame
             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 750);
             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 250);
             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (long)(
-                SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL | SDL3.SDL_WindowFlags.SDL_WINDOW_BORDERLESS
+                windowGraphicsFlag | SDL3.SDL_WindowFlags.SDL_WINDOW_BORDERLESS
             ));
             var win2 = SDL3.SDL_CreateWindowWithProperties(props);
             SDL3.SDL_DestroyProperties(props);
@@ -530,7 +594,14 @@ internal class SDL3Game : IGame
                 {
                     case SDL3.SDL_EventType.SDL_EVENT_QUIT:
                     {
-                        if (loop.OnWillClose())
+                        if (running && loop.OnWillClose())
+                            running = false;
+                        break;
+                    }
+                    case SDL3.SDL_EventType.SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    case SDL3.SDL_EventType.SDL_EVENT_WINDOW_DESTROYED:
+                    {
+                        if (e.window.windowID == SDL3.SDL_GetWindowID(sdlWin) && running && loop.OnWillClose())
                             running = false;
                         break;
                     }
@@ -617,12 +688,16 @@ internal class SDL3Game : IGame
 
             totalTime = timer.Elapsed.TotalSeconds;
             loop.OnUpdate(elapsed);
+            var updateWorkTime = timer.Elapsed.TotalSeconds - totalTime;
             if (!running)
                 break;
             loop.OnDraw(elapsed);
             RenderContext.EndFrame();
             //Frame time before, FPS after
             var tk = timer.Elapsed.TotalSeconds - totalTime;
+            lastFrameWorkTime = tk;
+            lastFrameUpdateTime = updateWorkTime;
+            lastFrameDrawEndTime = tk - updateWorkTime;
             frameTime = CalcAverageTime(tk);
             if (_screenshot)
             {
@@ -633,6 +708,7 @@ internal class SDL3Game : IGame
             RenderContext.Backend.SwapWindow(sdlWin, isVsync, IsFullScreen);
 
             elapsed = timer.Elapsed.TotalSeconds - last;
+            lastFrameInterval = elapsed;
             renderFrequency = (1.0 / CalcAverageTick(elapsed));
             last = timer.Elapsed.TotalSeconds;
             totalTime = timer.Elapsed.TotalSeconds;
@@ -646,7 +722,8 @@ internal class SDL3Game : IGame
         events?.Dispose();
         events = null;
         FileDialog.Sdl3Handle = IntPtr.Zero;
-        loop.OnCleanup();
+        try { loop.OnCleanup(); }
+        finally { RenderContext.Dispose(); }
         Platform.Shutdown();
         SDL3.SDL_Quit();
     }

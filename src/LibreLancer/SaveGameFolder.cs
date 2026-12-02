@@ -62,7 +62,7 @@ namespace LibreLancer
             this.infocards = infocards;
             this.folder = folder;
 
-            if (Directory.Exists(folder))
+            if (SDLIOStream.DirectoryExists(folder))
             {
                 files = LoadFiles(folder).OrderByDescending(x => x.Timestamp.HasValue)
                     .ThenByDescending(x => x.Timestamp).ToList();
@@ -85,8 +85,11 @@ namespace LibreLancer
 
         private static IEnumerable<MetaSave> LoadFiles(string folder)
         {
-            foreach (var f in Directory.GetFiles(folder, "*.fl"))
+            foreach (var name in SDLIOStream.GetFiles(folder))
             {
+                if (!Path.GetExtension(name).Equals(".fl", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var f = Path.Combine(folder, name);
                 MetaSave? sg;
 
                 try
@@ -112,7 +115,7 @@ namespace LibreLancer
 
             try
             {
-                File.Delete(files[index].Filename!);
+                SDLIOStream.RemovePath(files[index].Filename!);
                 files.RemoveAt(index);
                 Selected = -1;
             }

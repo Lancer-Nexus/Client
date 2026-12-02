@@ -103,17 +103,6 @@ public partial class FuseDamageRoot : FuseAction
 }
 
 [ParsedSection]
-public partial class FuseDamageGroup : FuseAction
-{
-    [Entry("group_name")]
-    public string? GroupName;
-    [Entry("damage_type")]
-    public string? DamageType;
-    [Entry("hitpoints")]
-    public float Hitpoints;
-}
-
-[ParsedSection]
 public partial class FuseMakeInvincible : FuseAction
 {
     [Entry("turn_on")]
@@ -130,14 +119,20 @@ public partial class FuseDumpCargo : FuseAction
 [ParsedSection]
 public partial class FuseTumble : FuseAction
 {
-    [Entry("ang_drag_scale")]
-    public float AngularDragScale = 1;
-    [Entry("turn_throttle_x", MinMax = true)]
-    public Vector2 TurnThrottleX;
-    [Entry("turn_throttle_y", MinMax = true)]
-    public Vector2 TurnThrottleY;
-    [Entry("turn_throttle_z", MinMax = true)]
-    public Vector2 TurnThrottleZ;
-    [Entry("throttle", MinMax = true)]
-    public Vector2 Throttle;
+    [Entry("ang_drag_scale")] public float AngularDragScale = 1;
+    [Entry("turn_throttle_x", MinMax = true)] public Vector2 TurnThrottleX;
+    [Entry("turn_throttle_y", MinMax = true)] public Vector2 TurnThrottleY;
+    [Entry("turn_throttle_z", MinMax = true)] public Vector2 TurnThrottleZ;
+    [Entry("throttle", MinMax = true)] public Vector2 Throttle;
+}
+
+[ParsedSection]
+public partial class FuseDamageGroup : FuseAction
+{
+    [Entry("group_name")]
+    public string? GroupName;
+    [Entry("damage_type")]
+    public string? DamageType;
+    [Entry("hitpoints")]
+    public float Hitpoints;
 }

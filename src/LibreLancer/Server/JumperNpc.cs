@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -15,6 +15,7 @@ using LibreLancer.Net.Protocol;
 using LibreLancer.Server.Components;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 using Pilot = LibreLancer.Data.GameData.Pilot;
 
 namespace LibreLancer.Server;
@@ -74,14 +75,10 @@ public class JumperNpc
             npc.Health = health.CurrentHealth;
         }
 
-        foreach (var item in go.GetComponents<EquipmentComponent>())
+        foreach (var item in go.AllEquipment)
         {
-            ld.Items.Add(item.GetLoadoutItem());
-        }
-
-        foreach (var item in go.GetChildComponents<EquipmentComponent>())
-        {
-            ld.Items.Add(item.GetLoadoutItem());
+            if (item.TryGetLoadoutItem(out var lditem))
+                ld.Items.Add(lditem);
         }
 
         if (go.TryGetComponent<SNPCCargoComponent>(out var cargo))
@@ -93,7 +90,7 @@ public class JumperNpc
         }
 
         npc.Loadout = ld;
-        var transform = go.WorldTransform;
+        var transform = go.Transform;
         if (go.Formation is { } formation)
         {
             npc.SourceFormationId = formation.ID;
@@ -130,6 +127,7 @@ public class JumperNpc
                          directiveTarget.TryGetComponent<SNPCComponent>(out var targetNpc) && targetNpc.NpcId != Guid.Empty
             ? targetNpc.NpcId
             : (Guid?)null;
+        var displayName = go.Name?.GetName(world.Server.GameData, transform.Position);
         var runtime = new NpcRuntimeStateV1
         {
             Position = ToProtocol(transform.Position),
@@ -142,18 +140,16 @@ public class JumperNpc
             AngularVelocity = ToProtocol(physics?.AngularVelocity ?? Vector3.Zero),
             Health = healthComponent?.CurrentHealth ?? 0,
             LoadoutArchetype = ld.Archetype,
-            Equipment = go.GetComponents<EquipmentComponent>().Concat(go.GetChildComponents<EquipmentComponent>())
+            Equipment = go.AllEquipment
                 .Select(equipment => new NpcEquipmentState
                 {
                     EquipmentId = equipment.Equipment.Nickname,
-                    Hardpoint = equipment.Parent.Attachment?.Name ?? "internal",
-                    Health = equipment.Parent.Attachment != null &&
-                             equipment.Parent.TryGetComponent<SHealthComponent>(out var equipmentHealth) &&
-                             equipmentHealth.MaxHealth > 0
-                        ? Math.Clamp(equipmentHealth.CurrentHealth / equipmentHealth.MaxHealth, 0, 1)
+                    Hardpoint = equipment.Attachment?.Name ?? "internal",
+                    Health = equipment.MaxHealth > 0
+                        ? Math.Clamp(equipment.Health / equipment.MaxHealth, 0, 1)
                         : 1,
-                    Energy = equipment.Equipment is LibreLancer.Data.GameData.Items.PowerEquipment powerEquipment &&
-                             equipment.Parent.TryGetComponent<PowerCoreComponent>(out var powerCore) &&
+                    Energy = equipment is PowerCore powerCore &&
+                             equipment.Equipment is LibreLancer.Data.GameData.Items.PowerEquipment powerEquipment &&
                              powerEquipment.Def.Capacity > 0
                         ? Math.Clamp(powerCore.CurrentEnergy / powerEquipment.Def.Capacity, 0, 1)
                         : 1,
@@ -189,7 +185,7 @@ public class JumperNpc
             },
             CurrentTargetNpcId = aiTargetId,
             Nickname = npc.Nickname,
-            DisplayName = go.Name?.GetName(world.Server.GameData, transform.Position) ?? npc.Nickname,
+            DisplayName = string.IsNullOrWhiteSpace(displayName) ? npc.Nickname : displayName,
             FactionId = npc.Faction?.Nickname ?? "",
             PilotId = npc.Pilot?.Nickname ?? "",
             StateGraphId = npc.StateGraph?.Description?.Name ?? "",
@@ -212,25 +208,21 @@ public class JumperNpc
         return npc;
     }
 
-    private static byte[] CaptureEquipmentExtension(EquipmentComponent equipment, GameWorld world)
+    private static byte[] CaptureEquipmentExtension(EquipmentObject equipment, GameWorld world)
     {
-        var hasShield = equipment.Parent.TryGetComponent<SShieldComponent>(out var shield);
-        var hasWeapon = equipment.Parent.TryGetComponent<WeaponComponent>(out var weapon);
-        var hasPowerCore = equipment.Parent.TryGetComponent<PowerCoreComponent>(out var powerCore);
-        if (!hasShield && !hasWeapon && !hasPowerCore)
+        var shield = equipment as Shield;
+        var weapon = equipment as AbstractWeapon;
+        var powerCore = equipment as PowerCore;
+        if (shield is null && weapon is null && powerCore is null)
             return [];
         return JsonSerializer.SerializeToUtf8Bytes(new NpcEquipmentTransferExtensionV1
         {
-            Shield = hasShield ? shield.CaptureTransferState(world) : null,
-            WeaponCooldownSeconds = hasWeapon ? weapon.CurrentCooldown : null,
-            WeaponAngles = hasWeapon
-                ? new NpcWeaponAnglesTransferStateV1(weapon.Angles.X, weapon.Angles.Y)
-                : null,
-            ThrustCapacityFraction = hasPowerCore
-                ? powerCore.Equip.ThrustCapacity > 0
-                    ? Math.Clamp(powerCore.CurrentThrustCapacity / powerCore.Equip.ThrustCapacity, 0, 1)
-                    : 0
-                : null
+            Shield = shield?.CaptureTransferState(),
+            WeaponCooldownSeconds = weapon?.CurrentCooldown,
+            WeaponAngles = weapon is null ? null : new NpcWeaponAnglesTransferStateV1(weapon.Angles.X, weapon.Angles.Y),
+            ThrustCapacityFraction = powerCore is null || powerCore.Equipment.Def.ThrustCapacity <= 0
+                ? null
+                : Math.Clamp(powerCore.CurrentThrustCapacity / powerCore.Equipment.Def.ThrustCapacity, 0, 1)
         });
     }
 

@@ -5,6 +5,15 @@ namespace LibreLancer.Tests;
 
 public sealed class ModelRendererLodTests
 {
+    [Theory]
+    [InlineData(5f, 18f, 90f)]
+    [InlineData(5f, -2f, 10f)]
+    [InlineData(5f, 0f, 0f)]
+    public void BoundsUseAbsoluteRenderScale(float radius, float renderScale, float expected)
+    {
+        Assert.Equal(expected, ModelRenderer.ScalePartRadius(radius, renderScale));
+    }
+
     [Fact]
     public void UsesMeshSwitchDistancesWhenTheyDifferFromArchetypeRanges()
     {

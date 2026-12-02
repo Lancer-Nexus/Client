@@ -46,17 +46,18 @@ namespace LibreLancer.Fx
         {
             var count = instance.Buffer.GetCount(nodeIdx);
             TextureHandler.Update(Texture, instance.Resources);
-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
+            var node_tr = instance.NodeTransforms[node.NodeIdx];
             for (int i = 0; i < count; i++)
             {
                 ref var particle = ref instance.Buffer[nodeIdx, i];
                 var time = particle.TimeAlive / particle.LifeSpan;
 
-                var c = Color.GetValue(sparam, time);
-                var a = Alpha.GetValue(sparam, time);
                 var q = particle.Orientation * Transform.GetDeltaRotation(sparam,
                     (float)instance.LastTime, (float)instance.GlobalTime);
                 particle.Orientation = q;
+                var a = Alpha.GetValue(sparam, time);
+                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
+                    continue;
                 var p = TransformPosition(particle.Position, q, node_tr);
                 if (!PassesVisibilityFields(node, instance, p, sparam))
                     continue;
@@ -65,6 +66,7 @@ namespace LibreLancer.Fx
                 var n = GetDirection(p - p2, fallbackDirection);
                 if (ViewingAngleFade)
                     a *= GetViewingAngleFade(n, instance.Pool.Camera.Position - p);
+                var c = Color.GetValue(sparam, time);
                 instance.Pool.AddParticle(
                     TextureHandler,
                     p,

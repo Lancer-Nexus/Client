@@ -1,0 +1,294 @@
+From: Lancer Nexus
+Subject: [PATCH 2729] Verify HDR MSAA resolve and tone mapping in OpenGL smoke
+
+This follow-up retains the LDR edge-coverage and resize checks, initializes
+screen viewport state after the first swap, and verifies RGBA16F MSAA resolve
+and ACES output with a magenta backbuffer sentinel.
+
+--- a/src/lancer/GLRenderTargetResizeSmoke.cs
++++ b/src/lancer/GLRenderTargetResizeSmoke.cs
+@@ -5,7 +5,7 @@
+ 
+ namespace lancer;
+ 
+-/// <summary>OpenGL MSAA allocation, resolve-pixel, and replacement runtime probe.</summary>
++/// <summary>OpenGL MSAA allocation, resolve-pixel, HDR tone-map, and replacement runtime probe.</summary>
+ internal static class GLRenderTargetResizeSmoke
+ {
+     public static int Run()
+@@ -34,66 +34,30 @@
+         ];
+ 
+         private static readonly Color4 clearColor = Color4.Black;
++        private static readonly Color4 hdrClearColor = new(0.5f, 0.5f, 0.5f, 1f);
++        private bool viewportPrimed;
+         public int ExitCode { get; private set; } = 1;
+ 
+         protected override void Draw(double elapsed)
+         {
++            if (!viewportPrimed)
++            {
++                // SwapWindow refreshes the drawable height used to convert screen viewports and scissors.
++                RenderContext.PushViewport(0, 0, 128, 96);
++                viewportPrimed = true;
++                return;
++            }
++
+             try
+             {
+-                RenderContext.PushViewport(0, 0, 128, 96);
+                 var pixels = new Bgra8[128 * 96];
+-                for (var index = 0; index < cases.Length; index++)
+-                {
+-                    var (width, height, x, y) = cases[index];
+-                    using (var target = new AntialiasTarget(RenderContext, width, height,
+-                               AntialiasMode.MSAA2x))
+-                    {
+-                        if (target.Samples != 2 || !target.HasColor || !target.HasDepth || target.HasStencil)
+-                            throw new InvalidOperationException(
+-                                $"MSAA target contract failed at {width}x{height}: samples={target.Samples}, " +
+-                                $"color={target.HasColor}, depth={target.HasDepth}, stencil={target.HasStencil}.");
++                foreach (var (width, height, x, y) in cases)
++                    CheckLdrMsaaTarget(width, height, x, y, pixels);
+ 
+-                        RenderContext.RenderTarget = target;
+-                        RenderContext.ClearColor = clearColor;
+-                        RenderContext.ClearAll();
+-                        var edgeX = width / 2 + 0.5f;
+-                        RenderContext.PushViewport(0, 0, width, height);
+-                        try
+-                        {
+-                            var draw = RenderContext.Renderer2D.CreateDrawList();
+-                            draw.FillRectangleColors(new RectangleF(edgeX, 0, width - edgeX, height),
+-                                Color4.White, Color4.White, Color4.White, Color4.White);
+-                            draw.Render();
+-                        }
+-                        finally
+-                        {
+-                            RenderContext.PopViewport();
+-                        }
+-                        RenderContext.RenderTarget = null;
+-                        target.BlitToScreen(new Point(x, y));
+-                        RenderContext.ReadBackbuffer(pixels, 128, 96);
+-                        var row = (y + height / 2) * 128 + x;
+-                        var boundary = width / 2;
+-                        var dark = pixels[row + boundary - 1];
+-                        var edge = pixels[row + boundary];
+-                        var bright = pixels[row + boundary + 2];
+-                        if (dark.R > 2 || dark.G > 2 || dark.B > 2 ||
+-                            bright.R < 253 || bright.G < 253 || bright.B < 253 ||
+-                            edge.R is < 16 or > 239 || edge.G is < 16 or > 239 || edge.B is < 16 or > 239 ||
+-                            Math.Abs(edge.R - edge.G) > 1 || Math.Abs(edge.G - edge.B) > 1 || edge.A != 255)
+-                            throw new InvalidOperationException(
+-                                $"MSAA edge resolve failed at {width}x{height}: " +
+-                                $"dark=({dark.R},{dark.G},{dark.B}), edge=({edge.R},{edge.G},{edge.B},{edge.A}), " +
+-                                $"bright=({bright.R},{bright.G},{bright.B}).");
++                CheckHdrMsaaToneMap(pixels);
+ 
+-                        Console.WriteLine($"MSAA edge {width}x{height}: dark={dark.R}, coverage={edge.R}, bright={bright.R}.");
+-
+-                        RenderContext.CompletePendingGpuWork();
+-                    }
+-                }
+-
+-                Console.WriteLine("OpenGL MSAA targets passed 2x allocation, depth contract, edge-coverage resolve, " +
+-                                  "resize replacement, and GPU completion checks at 128x96, 95x63, and 65x47.");
++                Console.WriteLine("OpenGL render targets passed LDR MSAA allocation, edge-coverage resolve, " +
++                                  "resize replacement, HDR RGBA16F resolve, ACES tone-map, and GPU completion checks.");
+                 ExitCode = 0;
+             }
+             catch (Exception exception)
+@@ -103,5 +67,96 @@
+             }
+             Exit();
+         }
++
++        private void CheckLdrMsaaTarget(int width, int height, int x, int y, Bgra8[] pixels)
++        {
++            using var target = new AntialiasTarget(RenderContext, width, height, AntialiasMode.MSAA2x);
++            if (target.Samples != 2 || !target.HasColor || !target.HasDepth || target.HasStencil ||
++                target.HdrOutputEnabled ||
++                target.MultisampleStorageFormat == SystemRenderAttachmentFormat.Rgba16Float)
++                throw new InvalidOperationException(
++                    $"LDR MSAA target contract failed at {width}x{height}: samples={target.Samples}, " +
++                    $"format={target.MultisampleStorageFormat}, color={target.HasColor}, " +
++                    $"depth={target.HasDepth}, stencil={target.HasStencil}.");
++
++            RenderContext.RenderTarget = target;
++            RenderContext.ColorWrite = true;
++            RenderContext.ClearColor = clearColor;
++            RenderContext.ClearAll();
++            var edgeX = width / 2 + 0.5f;
++            RenderContext.PushViewport(0, 0, width, height);
++            try
++            {
++                var draw = RenderContext.Renderer2D.CreateDrawList();
++                draw.FillRectangleColors(new RectangleF(edgeX, 0, width - edgeX, height),
++                    Color4.White, Color4.White, Color4.White, Color4.White);
++                draw.Render();
++            }
++            finally
++            {
++                RenderContext.PopViewport();
++            }
++
++            RenderContext.RenderTarget = null;
++            target.BlitToScreen(new Point(x, y));
++            RenderContext.ReadBackbuffer(pixels, 128, 96);
++            var row = (y + height / 2) * 128 + x;
++            var boundary = width / 2;
++            var dark = pixels[row + boundary - 1];
++            var edge = pixels[row + boundary];
++            var bright = pixels[row + boundary + 2];
++            if (dark.R > 2 || dark.G > 2 || dark.B > 2 ||
++                bright.R < 253 || bright.G < 253 || bright.B < 253 ||
++                edge.R is < 16 or > 239 || edge.G is < 16 or > 239 || edge.B is < 16 or > 239 ||
++                Math.Abs(edge.R - edge.G) > 1 || Math.Abs(edge.G - edge.B) > 1 || edge.A != 255)
++                throw new InvalidOperationException(
++                    $"MSAA edge resolve failed at {width}x{height}: " +
++                    $"dark=({dark.R},{dark.G},{dark.B}), edge=({edge.R},{edge.G},{edge.B},{edge.A}), " +
++                    $"bright=({bright.R},{bright.G},{bright.B}).");
++
++            Console.WriteLine($"MSAA edge {width}x{height}: dark={dark.R}, coverage={edge.R}, bright={bright.R}.");
++            RenderContext.CompletePendingGpuWork();
++        }
++
++        private void CheckHdrMsaaToneMap(Bgra8[] pixels)
++        {
++            using var target = new AntialiasTarget(RenderContext, 128, 96,
++                AntialiasMode.MSAA2x, hdrOutput: true);
++            if (target.Samples != 2 || !target.HasColor || !target.HasDepth || target.HasStencil ||
++                !target.HdrOutputEnabled ||
++                target.MultisampleStorageFormat != SystemRenderAttachmentFormat.Rgba16Float)
++                throw new InvalidOperationException(
++                    $"HDR MSAA target contract failed: samples={target.Samples}, " +
++                    $"format={target.MultisampleStorageFormat}, color={target.HasColor}, " +
++                    $"depth={target.HasDepth}, stencil={target.HasStencil}.");
++
++            RenderContext.RenderTarget = target;
++            RenderContext.ColorWrite = true;
++            RenderContext.ClearColor = hdrClearColor;
++            RenderContext.ClearAll();
++            RenderContext.RenderTarget = null;
++
++            // A magenta sentinel proves the tone-map pass replaced the backbuffer.
++            RenderContext.ColorWrite = true;
++            RenderContext.ClearColor = Color4.Magenta;
++            RenderContext.ClearColorOnly();
++            target.BlitToScreen(Point.Zero);
++            RenderContext.ReadBackbuffer(pixels, 128, 96);
++
++            var row = 48 * 128;
++            var dark = pixels[row + 32];
++            var center = pixels[row + 64];
++            var bright = pixels[row + 96];
++            if (dark.R is < 151 or > 156 || center.R is < 151 or > 156 || bright.R is < 151 or > 156 ||
++                dark.G != dark.R || dark.B != dark.R || center.G != center.R || center.B != center.R ||
++                bright.G != bright.R || bright.B != bright.R || dark.A != 255 || center.A != 255 || bright.A != 255)
++                throw new InvalidOperationException(
++                    $"HDR MSAA tone-map failed: dark=({dark.R},{dark.G},{dark.B},{dark.A}), " +
++                    $"center=({center.R},{center.G},{center.B},{center.A}), " +
++                    $"bright=({bright.R},{bright.G},{bright.B},{bright.A}).");
++
++            Console.WriteLine($"HDR MSAA tone-map 128x96: dark={dark.R}, center={center.R}, bright={bright.R}.");
++            RenderContext.CompletePendingGpuWork();
++        }
+     }
+ }
+
+--- a/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
++++ b/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
+@@ -19,19 +19,28 @@
+ 
+ ## Checks and result
+ 
+-The probe created and released four consecutive 2x `AntialiasTarget` instances
+-at 128x96, 95x63, 65x47, and 128x96. For each target it checked color/depth
+-presence, absence of stencil, cleared the multisample target, resolved it to
+-the default framebuffer, and read back pixels around an opaque white rectangle
+-edge crossing a pixel center at a half-pixel coordinate. The pixel before the
+-edge stayed black, the edge pixel had intermediate grayscale coverage, and the
+-pixel after the edge stayed white. This exercises actual MSAA edge coverage
+-and resolve averaging rather than only a uniform clear. It drained GPU work
+-before disposing each target. Each size returned dark=0, coverage=128, and
+-bright=255. All checks passed and the process exited with code 0.
++The first draw is a warm-up frame. `GLRenderContext` refreshes the drawable
++height during `SwapWindow`, which the probe needs before reading back screen
++viewport output. The next frame created and released four consecutive 2x LDR
++`AntialiasTarget` instances at 128x96, 95x63, 65x47, and 128x96. For each
++target it checked color/depth presence, absence of stencil, cleared the
++multisample target, resolved it to the default framebuffer, and read back
++pixels around an opaque white rectangle edge crossing a pixel center at a
++half-pixel coordinate. Each size returned dark=0, coverage=128, and bright=255.
++This exercises actual MSAA edge coverage and resolve averaging rather than
++only a uniform clear.
+ 
+-This exercises allocation, framebuffer completeness, edge coverage, color
+-resolve, readback, resize replacement, and GPU completion on one Mesa/Intel
+-driver. It does not inject hardware allocation failure, resize the actual
+-window, exercise the full `SystemRenderer` frame graph, test HDR format
+-resolution, or establish behavior on other drivers.
++After the LDR resize sequence, a 2x HDR target checked RGBA16F multisample
++storage, color resolve, and the production ACES tone-map pass. The sRGB clear
++value 0.5 was read back from the linear HDR scene as 0.2140; the backbuffer
++returned grayscale 154 at three positions after tone mapping. The test first
++cleared the backbuffer magenta, so the readback confirms that tone mapping
++replaced it. GPU work was drained before disposing each target. All checks
++passed and the process exited with code 0.
++
++This exercises allocation, framebuffer completeness, LDR edge coverage, LDR
++and HDR color resolve, HDR tone mapping, readback, target replacement, and GPU
++completion on one Mesa/Intel driver. It does not inject hardware allocation
++failure, resize the actual window, exercise the full `SystemRenderer` frame
++graph, test HDR resizing at multiple dimensions, or establish behavior on
++other drivers.
+
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 565 Client entries, five Protocol patches and two
++The active series contains 566 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -663,3 +663,4 @@
+ | 2726 | Allocate the multisample scene target through the plan |
+ | 2727 | Wait for GPU completion before replacing renderer targets |
+ | 2728 | Add native OpenGL MSAA resize and resolve smoke |
++| 2729 | Verify OpenGL HDR MSAA resolve and tone mapping in the native smoke |
+
+--- a/patches/series
++++ b/patches/series
+@@ -571,3 +571,4 @@
+ client 2726-allocate-multisample-scene-through-render-plan.patch
+ client 2727-retire-renderer-targets-before-replacement.patch
+ client 2728-opengl-msaa-resize-resolve-smoke.patch
++client 2729-opengl-msaa-hdr-tone-map-smoke.patch
+
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -652,12 +652,16 @@
+    das alte Set synchron entsorgt und Speicher für einen Ersatz angefordert;
+    bei fehlgeschlagenem Wait bleibt das aktuelle Set installiert. Tests prüfen
+    die Reihenfolge, Retry-Zustand und einen nicht schließenden Retirement-Drain.
+-   Patch 2728 protokolliert einen assetfreien OpenGL-4.6-Lauf auf Mesa/Intel:
+-   vier 2x-MSAA-Ziele in geraden und ungeraden Größen bestanden Clear, Resolve,
+-   Readback und GPU-Drain. Kantenmittelung, echtes Fenster-Resize,
+-   `SystemRenderer`-Framegraph und Hardware-Fehlerinjektion bleiben offen.
+-   Weitere Subressourcen wie Mip-/Layer-Bereiche sowie eine native
+-   Laufzeitabnahme des GPU-Retirement-Verhaltens sind noch nicht abgedeckt.
++   Patch 2728/2729 protokolliert einen assetfreien OpenGL-4.6-Lauf auf
++   Mesa/Intel. Nach einem Warm-up-Frame bestanden vier 2x-LDR-MSAA-Ziele in
++   geraden und ungeraden Größen Clear, Pixel-Readback, echte Kantenmittelung
++   (0/128/255) und GPU-Drain. Ein zusätzliches 2x-HDR-MSAA-Ziel meldete
++   RGBA16F-Speicher, bestand Resolve und ACES-Tonemapping und lieferte den
++   erwarteten Grauwert 154. Das prüft den HDR-Ausgabepfad auf diesem Treiber,
++   aber nicht mehrere HDR-Resize-Größen. Echtes Fenster-Resize,
++   `SystemRenderer`-Framegraph, Hardware-Fehlerinjektion und native GPU-
++   Retirement-Laufzeit bleiben offen. Weitere Subressourcen wie Mip-/Layer-
++   Bereiche sind ebenfalls nicht abgedeckt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die

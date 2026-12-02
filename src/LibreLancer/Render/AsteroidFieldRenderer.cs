@@ -4,7 +4,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using LibreLancer.Data;
@@ -23,16 +22,20 @@ namespace LibreLancer.Render
     {
         private const int SIDES = 20;
 
+        private sealed class BandRenderData
+        {
+            public required AsteroidBand Band;
+            public required Zone Zone;
+            public required AsteroidBandMaterial Material;
+        }
+
         private AsteroidField field;
-        private bool renderBand = false;
-        private Matrix4x4 bandTransform;
+        private readonly List<BandRenderData> bands = [];
         private OpenCylinder bandCylinder = null!;
         private Vector3 cameraPos;
-        private float lightingRadius;
         private float renderDistSq;
         private Random rand = new();
         private SystemRenderer sys;
-        private AsteroidBandMaterial bandMaterial = null!;
         private AsteroidCubeMesh cubeMesh = null!;
 
         private TextureShape billboardShape;
@@ -62,22 +65,29 @@ namespace LibreLancer.Render
                 cubeMesh = new AsteroidCubeMeshBuilder().CreateMesh(sys.RenderContext, field, sys.ResourceManager);
             }
 
-            // Set up band
-            if (field.Band == null ||
-                (field.Zone.Shape != ShapeKind.Sphere && field.Zone.Shape != ShapeKind.Ellipsoid))
-            {
-                return;
-            }
+            // Set up the main band and any zone-specific exclusion bands.
+            AddBand(field.Band, field.Band?.Zone ?? field.Zone);
+            foreach (var band in field.ExclusionBands)
+                AddBand(band, band.Zone);
+            if (bands.Count > 0)
+                bandCylinder = sys.ResourceManager.GetOpenCylinder(SIDES);
+        }
 
-            bandMaterial = new AsteroidBandMaterial(sys.ResourceManager)
+        private void AddBand(AsteroidBand? band, Zone? zone)
+        {
+            if (band == null || zone == null ||
+                (zone.Shape != ShapeKind.Sphere && zone.Shape != ShapeKind.Ellipsoid))
+                return;
+
+            var material = new AsteroidBandMaterial(sys.ResourceManager)
             {
-                Texture = field.Band.Shape!,
-                ColorShift = field.Band.ColorShift,
-                TextureAspect = field.Band.TextureAspect
+                Texture = band.Shape!,
+                ColorShift = band.ColorShift,
+                TextureAspect = band.TextureAspect,
+                FadeDistances = AsteroidBandFadeMath.ScaleDistances(band.Fade, band.Height)
             };
 
-            renderBand = true;
-            bandCylinder = sys.ResourceManager.GetOpenCylinder(SIDES);
+            bands.Add(new BandRenderData { Band = band, Zone = zone, Material = material });
         }
 
         private void SetBillboardShape()
@@ -103,6 +113,13 @@ namespace LibreLancer.Render
 
         public void Update(ICamera camera)
         {
+            // Fixed updates can run more than once before Draw. Complete any cull
+            // that still owns the shared result buffers before reusing them.
+            asteroidsTask?.GetAwaiter().GetResult();
+            billboardTask?.GetAwaiter().GetResult();
+            asteroidsTask = null;
+            billboardTask = null;
+
             _camera = camera;
             cameraPos = camera.Position;
 
@@ -119,9 +136,6 @@ namespace LibreLancer.Render
                 }
             }
         }
-
-        private AsteroidExclusionZone? GetExclusionZone(Vector3 pt) =>
-            field.ExclusionZones.FirstOrDefault(f => f.Zone!.ContainsPoint(pt));
 
         private struct AsteroidBillboard : IComparable<AsteroidBillboard>
         {
@@ -154,8 +168,9 @@ namespace LibreLancer.Render
         private AsteroidBillboard[] calculatedBillboards = null!;
         private AsteroidBillboard[] billboardBuffer = new AsteroidBillboard[9000];
         private int billboardCount = 0;
-        private Task billboardTask = null!;
+        private Task? billboardTask;
         private bool warnedTooManyBillboards = false;
+        private bool warnedMissingBillboardTexture = false;
 
         private void CalculateBillboards(ICamera camera)
         {
@@ -163,6 +178,7 @@ namespace LibreLancer.Render
             var position = camera.Position;
             var close = AsteroidFieldShared.GetCloseCube(position, (int) (field.FillDist * 2));
             var checkRad = field.FillDist + field.BillboardSize.Y;
+            var centerCullDistance = field.FillDist + checkRad;
             var checkCount = 0;
 
             for (var x = -1; x <= 1; x++)
@@ -174,7 +190,8 @@ namespace LibreLancer.Render
                         var center = close + new Vector3(x, y, z) * (field.FillDist * 2);
 
                         // early bail for billboards too far
-                        if (Vector3.Distance(position, center) - checkRad > field.FillDist)
+                        if (centerCullDistance < 0 ||
+                            Vector3.DistanceSquared(position, center) > centerCullDistance * centerCullDistance)
                         {
                             continue;
                         }
@@ -195,11 +212,24 @@ namespace LibreLancer.Render
                             var spritepos = center + Vector3.Transform(billboardCube[i].Position, rotation);
 
                             // cull individual billboards too far
-                            if (Vector3.Distance(position, spritepos) > field.FillDist)
+                            if (field.FillDist < 0 ||
+                                Vector3.DistanceSquared(position, spritepos) > field.FillDist * field.FillDist)
                             {
                                 continue;
                             }
 
+                            if (!AsteroidFieldShared.TryGetBillboardDensity(
+                                    spritepos,
+                                    field.BillboardDensity,
+                                    field.ExclusionZones,
+                                    out var billboardDensity) ||
+                                AsteroidFieldShared.PositionHash(spritepos) >= billboardDensity)
+                            {
+                                continue;
+                            }
+
+                            if (checkCount >= billboardBuffer.Length)
+                                Array.Resize(ref billboardBuffer, checked(billboardBuffer.Length * 2));
                             billboardBuffer[checkCount] = billboardCube[i];
                             billboardBuffer[checkCount].Position = spritepos;
                             billboardBuffer[checkCount++].Distance = Vector3.DistanceSquared(center, position);
@@ -248,7 +278,7 @@ namespace LibreLancer.Render
             }
         }
 
-        private Task asteroidsTask = null!;
+        private Task? asteroidsTask;
         private int cubeCount = -1;
         private CalculatedCube[] cubes;
 
@@ -259,6 +289,9 @@ namespace LibreLancer.Render
             var close = AsteroidFieldShared.GetCloseCube(cameraPos, field.CubeSize);
             var amountCubes = (int) Math.Floor((field.FillDist / field.CubeSize)) + 1;
 
+            var maximumCubeDistance = Math.Min(field.FillDist, lastFog) + cubeMesh.Radius;
+            var maximumCubeDistanceSquared = maximumCubeDistance * maximumCubeDistance;
+
             for (var x = -amountCubes; x <= amountCubes; x++)
             {
                 for (var y = -amountCubes; y <= amountCubes; y++)
@@ -266,14 +299,21 @@ namespace LibreLancer.Render
                     for (var z = -amountCubes; z <= amountCubes; z++)
                     {
                         var center = close + new Vector3(x, y, z) * field.CubeSize;
-                        var closestDistance = (Vector3.Distance(center, position) - cubeMesh.Radius);
-
-                        if (closestDistance >= field.FillDist || closestDistance >= lastFog)
+                        if (maximumCubeDistance <= 0 ||
+                            Vector3.DistanceSquared(center, position) >= maximumCubeDistanceSquared)
                         {
                             continue;
                         }
 
                         if (!field.Zone!.ContainsPoint(center))
+                        {
+                            continue;
+                        }
+
+                        if (!AsteroidFieldShared.TryGetCommonAsteroidDensity(
+                                center, field.BillboardDensity, field.ExclusionZones, out var commonDensity) ||
+                            AsteroidFieldShared.PositionHash(center + new Vector3(0.173f, 0.317f, 0.719f)) >=
+                            commonDensity)
                         {
                             continue;
                         }
@@ -285,16 +325,15 @@ namespace LibreLancer.Render
                             continue;
                         }
 
-                        if (!AsteroidFieldShared.CubeExists(center, field.EmptyCubeFrequency, out var tval))
+                        if (!AsteroidFieldShared.TryGetEmptyCubeFrequency(
+                                center, field.EmptyCubeFrequency, field.ExclusionZones, out var emptyFrequency) ||
+                            !AsteroidFieldShared.CubeExists(center, emptyFrequency, out var tval))
                         {
                             continue;
                         }
 
-                        if (GetExclusionZone(center) != null)
-                        {
-                            continue;
-                        }
-
+                        if (cubeCount >= cubes.Length)
+                            Array.Resize(ref cubes, checked(cubes.Length * 2));
                         cubes[cubeCount++] =
                             new CalculatedCube(center, new Transform3D(center, field.CubeRotation!.GetRotation(tval)));
                     }
@@ -327,7 +366,7 @@ namespace LibreLancer.Render
                         return;
                     }
 
-                    asteroidsTask.Wait();
+                    asteroidsTask?.GetAwaiter().GetResult();
                     var lt = RenderHelpers.ApplyLights(lighting, 0, cameraPos, field.FillDist, nr);
                     lt.Ambient += field.AmbientIncrease.Rgb;
                     lt.Ambient *= field.AmbientColor.Rgb;
@@ -341,24 +380,25 @@ namespace LibreLancer.Render
                         lastFog = float.MaxValue;
                     }
 
-                    var fadeCount = 0;
-                    var regCount = 0;
+                    foreach (var drawcall in cubeMesh.Drawcalls)
+                        drawcall.MaterialAnim?.Update((float) sys.Game.TotalTime);
 
                     for (var j = 0; j < cubeCount; j++)
                     {
                         var center = cubes[j].pos;
                         var z = RenderHelpers.GetZ(cameraPos, center);
+                        var renderOpaque = Vector3.Distance(center, cameraPos) + cubeMesh.Radius < fadeNear;
 
                         for (var i = 0; i < cubeMesh.Drawcalls.Length; i++)
                         {
                             var dc = cubeMesh.Drawcalls[i];
                             var mat = res.FindMaterial(dc.MaterialCrc);
 
-                            if ((Vector3.Distance(center, cameraPos) + cubeMesh.Radius) < fadeNear)
+                            if (renderOpaque)
                             {
                                 buffer.AddCommand(
                                     mat!.Render,
-                                    null,
+                                    dc.MaterialAnim,
                                     buffer.WorldBuffer.SubmitMatrix(ref cubes[j].tr),
                                     lt,
                                     cubeMesh.VertexBuffer,
@@ -370,7 +410,6 @@ namespace LibreLancer.Render
                                     SortLayers.OBJECT,
                                     0, null, 0, BasicMaterial.SetDc(field.DiffuseColor)
                                 );
-                                regCount++;
                             }
                             else
                             {
@@ -385,9 +424,8 @@ namespace LibreLancer.Render
                                     dc.Count / 3,
                                     SortLayers.OBJECT,
                                     new Vector2(fadeNear, fadeFar),
-                                    z, 0, BasicMaterial.SetDc(field.DiffuseColor)
+                                    z, 0, BasicMaterial.SetDc(field.DiffuseColor), dc.MaterialAnim
                                 );
-                                fadeCount++;
                             }
                         }
                     }
@@ -397,107 +435,136 @@ namespace LibreLancer.Render
                 {
                     var cameraLights = RenderHelpers.ApplyLights(lighting, 0, cameraPos, 1, nr);
 
+                    billboardTask?.GetAwaiter().GetResult();
+
                     if (billboardTex == null || billboardTex.IsDisposed)
                     {
                         billboardTex = (Texture2D?) res.FindTexture(billboardShape.Texture);
                     }
 
-                    billboardTask.Wait();
-
-                    for (var i = 0; i < billboardCount; i++)
+                    if (billboardTex == null || billboardTex.IsDisposed)
                     {
-                        var alpha = BillboardAlpha(Vector3.Distance(calculatedBillboards[i].Position, cameraPos));
-
-                        if (alpha <= 0)
+                        if (!warnedMissingBillboardTexture)
                         {
-                            continue;
+                            warnedMissingBillboardTexture = true;
+                            FLLog.Warning("Asteroids", $"Billboard texture '{billboardShape.Texture}' is unavailable for field {field.Zone!.Nickname}; skipping billboards.");
                         }
+                    }
+                    else
+                    {
+                        for (var i = 0; i < billboardCount; i++)
+                        {
+                            var alpha = BillboardAlpha(Vector3.Distance(calculatedBillboards[i].Position, cameraPos));
 
-                        var coords = billboardCoords[calculatedBillboards[i].Texture];
-                        sys.Billboards.DrawTri(
-                            billboardTex!,
-                            calculatedBillboards[i].Position,
-                            calculatedBillboards[i].Size,
-                            new Color4(field.BillboardTint * cameraLights.Ambient, alpha),
-                            coords[0], coords[2], coords[1],
-                            0,
-                            SortLayers.OBJECT
-                        );
+                            if (alpha <= 0)
+                            {
+                                continue;
+                            }
+
+                            var coords = billboardCoords[calculatedBillboards[i].Texture];
+                            sys.Billboards.DrawTri(
+                                billboardTex,
+                                calculatedBillboards[i].Position,
+                                calculatedBillboards[i].Size,
+                                new Color4(field.BillboardTint * cameraLights.Ambient, alpha),
+                                coords[0], coords[2], coords[1],
+                                0,
+                                SortLayers.OBJECT
+                            );
+                        }
                     }
                 }
 
             }
 
-            // Band is last
-            if (renderBand)
+            // Bands are last
+            foreach (var band in bands)
+                DrawBand(band, lighting, buffer, nr);
+        }
+
+        private void DrawBand(BandRenderData bandData, SystemLighting lighting, CommandBuffer buffer,
+            NebulaRenderer nr)
+        {
+            var band = bandData.Band;
+            var zone = bandData.Zone;
+            var transform = CalculateBandTransform(band, zone, out var lightingRadius);
+            if (!_camera.FrustumCheck(new BoundingSphere(zone.Position, lightingRadius)))
+                return;
+
+            var bandHandle = buffer.WorldBuffer.SubmitMatrix(ref transform);
+            var partCount = Math.Clamp(band.RenderParts, 1, SIDES / 2);
+            for (var part = 0; part < partCount; part++)
             {
-                CalculateBandTransform();
+                var firstSide = part * SIDES / partCount;
+                var endSide = (part + 1) * SIDES / partCount;
+                var middleSide = firstSide + (endSide - firstSide) / 2;
+                var p = bandCylinder.GetSidePosition(middleSide);
+                var zcoord = RenderHelpers.GetZ(transform, cameraPos, p);
+                p = Vector3.Transform(p, transform);
+                var lt = RenderHelpers.ApplyLights(lighting, 0, p, lightingRadius, nr);
 
-                if (!_camera.FrustumCheck(new BoundingSphere(field.Zone.Position, lightingRadius)))
+                var canFogCullBand = lt.FogMode == FogModes.Linear &&
+                                     (nr == null || nr.FogTransitionOpacity() >= 1f);
+
+                var visible = !canFogCullBand;
+                var maximumFogDistance = lightingRadius + lt.FogRange.Y;
+                for (var side = firstSide; canFogCullBand && side < endSide && !visible; side++)
                 {
-                    return;
+                    var sidePosition = Vector3.Transform(bandCylinder.GetSidePosition(side), transform);
+                    visible = Vector3.DistanceSquared(cameraPos, sidePosition) <=
+                              maximumFogDistance * maximumFogDistance;
                 }
 
-                var bandHandle = buffer.WorldBuffer.SubmitMatrix(ref bandTransform);
-
-                for (var i = 0; i < SIDES; i++)
-                {
-                    var p = bandCylinder.GetSidePosition(i);
-                    var zcoord = RenderHelpers.GetZ(bandTransform, cameraPos, p);
-                    p = Vector3.Transform(p, bandTransform);
-                    var lt = RenderHelpers.ApplyLights(lighting, 0, p, lightingRadius, nr);
-
-                    var canFogCullBand = lt.FogMode == FogModes.Linear &&
-                                         (nr == null || nr.FogTransitionOpacity() >= 1f);
-
-                    if (!canFogCullBand || Vector3.DistanceSquared(cameraPos, p) <=
-                        (lightingRadius + lt.FogRange.Y) * (lightingRadius + lt.FogRange.Y))
-                    {
-                        buffer.AddCommand(bandMaterial, null, bandHandle, lt, bandCylinder.VertexBuffer, 1.0f,
-                            PrimitiveTypes.TriangleList, 0, i * 6, 2, SortLayers.OBJECT, zcoord);
-                    }
-                }
+                if (visible)
+                    buffer.AddCommand(bandData.Material, null, bandHandle, lt, bandCylinder.VertexBuffer, 1.0f,
+                        PrimitiveTypes.TriangleList, 0, firstSide * 6, (endSide - firstSide) * 2,
+                        SortLayers.OBJECT, zcoord);
             }
         }
 
-        private void CalculateBandTransform()
+        private static Matrix4x4 CalculateBandTransform(AsteroidBand band, Zone zone,
+            out float lightingRadius)
         {
-            Vector3 sz = Vector3.Zero;
-
-            if (field.Zone!.Shape == ShapeKind.Sphere)
+            Vector3 sz;
+            if (zone.Shape == ShapeKind.Sphere)
             {
-                sz = new Vector3(field.Zone.Size.X);
+                sz = new Vector3(zone.Size.X);
             }
             else
-            {
-                sz = field.Zone.Size;
-            }
+                sz = zone.Size;
 
-            sz.X -= field.Band!.OffsetDistance;
-            sz.Z -= field.Band.OffsetDistance;
+            sz.X -= band.OffsetDistance;
+            sz.Z -= band.OffsetDistance;
             lightingRadius = Math.Max(sz.X, sz.Z);
-            bandTransform = (
-                Matrix4x4.CreateScale(sz.X, field.Band.Height / 2f, sz.Z) *
-                field.Zone.RotationMatrix *
-                Matrix4x4.CreateTranslation(field.Zone.Position)
-            );
+            return Matrix4x4.CreateScale(sz.X, band.Height, sz.Z) *
+                   zone.RotationMatrix *
+                   Matrix4x4.CreateTranslation(zone.Position);
         }
 
         private float BillboardAlpha(float dist)
         {
+            if (!float.IsFinite(dist) || !float.IsFinite(field.FillDist) ||
+                !float.IsFinite(field.BillboardDistance) || !float.IsFinite(field.BillboardFadePercentage))
+                return 0;
+
             if (dist >= field.BillboardDistance)
             {
                 // Fade out from billboard_distance to filldist
-                return (field.FillDist - dist) / (field.FillDist - field.BillboardDistance);
+                var fadeWidth = field.FillDist - field.BillboardDistance;
+                if (fadeWidth <= 0)
+                    return dist < field.FillDist ? 1 : 0;
+                return Math.Clamp((field.FillDist - dist) / fadeWidth, 0, 1);
             }
 
             // visible from start_dist - start_dist * fade percentage
             var fadeNear = field.BillboardDistance - (field.BillboardDistance * field.BillboardFadePercentage);
+            var fadeWidthNear = field.BillboardDistance * field.BillboardFadePercentage;
+            if (fadeWidthNear <= 0)
+                return dist < field.BillboardDistance ? 1 : 0;
 
             if (dist >= fadeNear)
             {
-                var max = field.BillboardDistance * field.BillboardFadePercentage;
-                return (dist - fadeNear) / max;
+                return Math.Clamp((dist - fadeNear) / fadeWidthNear, 0, 1);
             }
 
             // Too close to the camera: invisible

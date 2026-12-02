@@ -1,11 +1,12 @@
 #include "includes/Lighting.hlsl"
 #include "includes/Modulate.hlsl"
+#include "includes/OutputColor.hlsl"
 
-Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
-SamplerState DtSampler : register(s0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState DtSampler : register(s0, TEXTURE_SPACE);
 
-Texture2D<float4> DmTexture : register(t1, TEXTURE_SPACE);
-SamplerState DmSampler : register(s1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> DmTexture : register(t1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState DmSampler : register(s1, TEXTURE_SPACE);
 
 struct Input
 {
@@ -31,6 +32,7 @@ cbuffer UniformParameters : register(b3, UNIFORM_SPACE)
     float TileRate;
     float FlipU;
     float FlipV;
+    float Opacity;
 };
 
 float4 main(Input input) : SV_Target0
@@ -40,17 +42,18 @@ float4 main(Input input) : SV_Target0
        FlipV > 0 ? 1 - input.texCoord1.y : input.texCoord1.y);
     float4 tex = DtTexture.Sample(DtSampler, uv);
     float4 detail = DmTexture.Sample(DmSampler, uv * TileRate);
+    detail.rgb = LinearizeLegacyInput(detail.rgb);
 
     float4 baseColor;
 #ifdef VERTEX_LIGHTING
-    baseColor = ApplyVertexLighting(Ac, 0, Dc, tex, input.viewPosition,
+    baseColor = ApplyVertexLighting(Ac, 0, Dc, float4(1,1,1,1), tex, input.viewPosition,
         input.frontFacing ? input.diffuseTermFront : input.diffuseTermBack,
         input.frontFacing ? input.ambientTermFront : input.ambientTermBack);
 #else
-    baseColor = ApplyPixelLighting(Ac, 0, Dc, tex, input.worldPosition, input.viewPosition, input.normal, input.frontFacing);
+    baseColor = ApplyPixelLighting(Ac, 0, Dc, float4(1,1,1,1), tex, input.worldPosition, input.viewPosition, input.normal, input.frontFacing);
 #endif
 
     float4 masked = tex.a < 0.99 ? Mod2x(baseColor, detail) : baseColor;
 
-    return float4(masked.rgb, 1.0);
+    return ToLinearSceneOutput(float4(masked.rgb, Opacity));
 };

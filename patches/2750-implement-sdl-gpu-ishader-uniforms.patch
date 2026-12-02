@@ -1,0 +1,470 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+@@ -0,0 +1,126 @@
++using System;
++using System.Text;
++using LibreLancer.Graphics.Backends;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Owns an SDL_GPU shader pair and implements the renderer's uniform-block shader contract.</summary>
++internal sealed class SDL3GpuShader : IShader
++{
++    private readonly SDL3GpuUniformBindingMap vertexUniformBindings;
++    private readonly SDL3GpuUniformBindingMap fragmentUniformBindings;
++    private readonly SDL3GpuUniformBlockSet uniformBlocks;
++    private SDL3GpuOwnedResource? vertexShader;
++    private SDL3GpuOwnedResource? fragmentShader;
++    private bool disposed;
++
++    public SDL3GpuCompiledStage VertexStage { get; }
++    public SDL3GpuCompiledStage FragmentStage { get; }
++    public SDL3GpuUniformBindingMap VertexUniformBindings => vertexUniformBindings;
++    public SDL3GpuUniformBindingMap FragmentUniformBindings => fragmentUniformBindings;
++    public IntPtr VertexHandle => vertexShader?.Handle ?? throw new ObjectDisposedException(nameof(SDL3GpuShader));
++    public IntPtr FragmentHandle => fragmentShader?.Handle ?? throw new ObjectDisposedException(nameof(SDL3GpuShader));
++    public uint VertexUniformSlotCount => vertexUniformBindings.SlotCount;
++    public uint FragmentUniformSlotCount => fragmentUniformBindings.SlotCount;
++
++    public SDL3GpuShader(IntPtr device, SDL3GpuShaderProgram program, SDL3GpuWorkQueue workQueue)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        ArgumentNullException.ThrowIfNull(workQueue);
++        VertexStage = program.Vertex;
++        FragmentStage = program.Fragment;
++        vertexUniformBindings = SDL3GpuUniformBindingMap.Create(VertexStage,
++            SDL3GpuUniformBindingMap.VertexUniformSet);
++        fragmentUniformBindings = SDL3GpuUniformBindingMap.Create(FragmentStage,
++            SDL3GpuUniformBindingMap.FragmentUniformSet);
++        uniformBlocks = new SDL3GpuUniformBlockSet(vertexUniformBindings, fragmentUniformBindings);
++
++        var vertex = CreateShader(device, VertexStage, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_VERTEX);
++        IntPtr fragment;
++        try
++        {
++            fragment = CreateShader(device, FragmentStage, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_FRAGMENT);
++        }
++        catch
++        {
++            SDL3.SDL_ReleaseGPUShader(device, vertex);
++            throw;
++        }
++
++        vertexShader = new SDL3GpuOwnedResource(device, vertex, workQueue, SDL3.SDL_ReleaseGPUShader);
++        fragmentShader = new SDL3GpuOwnedResource(device, fragment, workQueue, SDL3.SDL_ReleaseGPUShader);
++    }
++
++    public bool HasUniformBlock(int index)
++    {
++        ThrowIfDisposed();
++        return uniformBlocks.HasUniformBlock(index);
++    }
++
++    public ref ulong UniformBlockTag(int index)
++    {
++        ThrowIfDisposed();
++        return ref uniformBlocks.UniformBlockTag(index);
++    }
++
++    public void SetUniformBlock<T>(int index, ref T data, bool forceUpdate = false, int forceSize = -1)
++        where T : unmanaged
++    {
++        ThrowIfDisposed();
++        uniformBlocks.SetUniformBlock(index, ref data, forceUpdate, forceSize);
++    }
++
++    public void SetUniformBlock(int index, ReadOnlySpan<byte> data, int forceSize = -1)
++    {
++        ThrowIfDisposed();
++        uniformBlocks.SetUniformBlock(index, data, forceSize);
++    }
++
++    public void PushUniforms(IntPtr commandBuffer)
++    {
++        ThrowIfDisposed();
++        var push = new SDL3GpuUniformPush(commandBuffer, VertexUniformSlotCount, FragmentUniformSlotCount);
++        uniformBlocks.Push(push);
++    }
++
++    public void Dispose()
++    {
++        if (disposed)
++            return;
++        disposed = true;
++        vertexShader?.Dispose();
++        fragmentShader?.Dispose();
++        vertexShader = null;
++        fragmentShader = null;
++    }
++
++    private static unsafe IntPtr CreateShader(IntPtr device, SDL3GpuCompiledStage stage,
++        SDL3.SDL_GPUShaderStage shaderStage)
++    {
++        var entrypoint = Encoding.UTF8.GetBytes(stage.Entrypoint + "\0");
++        fixed (byte* codePtr = stage.Code)
++        fixed (byte* entrypointPtr = entrypoint)
++        {
++            var info = new SDL3.SDL_GPUShaderCreateInfo
++            {
++                code_size = (UIntPtr)stage.Code.Length,
++                code = codePtr,
++                entrypoint = entrypointPtr,
++                format = SDL3.SDL_GPUShaderFormat.SDL_GPU_SHADERFORMAT_SPIRV,
++                stage = shaderStage,
++                num_samplers = stage.Samplers,
++                num_storage_textures = stage.StorageTextures,
++                num_storage_buffers = stage.StorageBuffers,
++                num_uniform_buffers = stage.UniformBuffers
++            };
++            var shader = SDL3.SDL_CreateGPUShader(device, info);
++            if (shader == IntPtr.Zero)
++                throw new InvalidOperationException($"Creating the SDL_GPU {shaderStage} shader failed: {SDL3.SDL_GetError()}");
++            return shader;
++        }
++    }
++
++    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(disposed, this);
++}
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -589,17 +589,15 @@
+         IntPtr pbrHdrPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         IntPtr alphaCasterPipeline = IntPtr.Zero;
++        SDL3GpuShader? pbrShaderOwner = null;
++        SDL3GpuShader? shadowPbrShaderOwner = null;
++        SDL3GpuShader? alphaCasterShaderOwner = null;
+         SDL3GpuBindingRemap[] pbrSamplerBindings = [];
+         SDL3GpuBindingRemap[] shadowPbrSamplerBindings = [];
+         SDL3GpuBindingRemap[] alphaCasterSamplerBindings = [];
+         uint pbrBoneStorageSlot = 0;
+         uint shadowPbrBoneStorageSlot = 0;
+-        SDL3GpuUniformBindingMap? pbrVertexUniformBindings = null;
+-        SDL3GpuUniformBindingMap? pbrFragmentUniformBindings = null;
+-        SDL3GpuUniformBindingMap? shadowPbrVertexUniformBindings = null;
+-        SDL3GpuUniformBindingMap? shadowPbrFragmentUniformBindings = null;
+-        SDL3GpuUniformBindingMap? alphaCasterVertexUniformBindings = null;
+-        SDL3GpuUniformBindingMap? alphaCasterFragmentUniformBindings = null;
++
+         SDL3GpuBuffer? vertexBufferOwner = null;
+         SDL3GpuBuffer? copyVertexBufferOwner = null;
+         SDL3GpuBuffer? indexBufferOwner = null;
+@@ -676,30 +674,27 @@
+             var surfaceFeatures = (realNormalDds != null ? 1u : 0u) |
+                                   (realMetallicDds != null ? 1u << 1 : 0u) |
+                                   (realRoughnessDds != null ? 1u << 2 : 0u);
+-            var pbrShaders = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures, skinnedDfm);
+-            pbrVertexShader = pbrShaders.Vertex;
+-            pbrFragmentShader = pbrShaders.Fragment;
++            var pbrShaders = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures, gpuWorkQueue!, skinnedDfm);
++            pbrShaderOwner = pbrShaders.Shader;
++            pbrVertexShader = pbrShaderOwner.VertexHandle;
++            pbrFragmentShader = pbrShaderOwner.FragmentHandle;
+             pbrSamplerBindings = pbrShaders.SamplerBindings;
+             pbrBoneStorageSlot = pbrShaders.BoneStorageSlot;
+-            pbrVertexUniformBindings = pbrShaders.VertexUniformBindings;
+-            pbrFragmentUniformBindings = pbrShaders.FragmentUniformBindings;
+-            var shadowPbrShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8), skinnedDfm);
+-            shadowPbrVertexShader = shadowPbrShaders.Vertex;
+-            shadowPbrFragmentShader = shadowPbrShaders.Fragment;
++            var shadowPbrShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8), gpuWorkQueue!, skinnedDfm);
++            shadowPbrShaderOwner = shadowPbrShaders.Shader;
++            shadowPbrVertexShader = shadowPbrShaderOwner.VertexHandle;
++            shadowPbrFragmentShader = shadowPbrShaderOwner.FragmentHandle;
+             shadowPbrSamplerBindings = shadowPbrShaders.SamplerBindings;
+             shadowPbrBoneStorageSlot = shadowPbrShaders.BoneStorageSlot;
+-            shadowPbrVertexUniformBindings = shadowPbrShaders.VertexUniformBindings;
+-            shadowPbrFragmentUniformBindings = shadowPbrShaders.FragmentUniformBindings;
+             var uploads = new SDL3GpuUploadBatch(device);
+             uploadBatch = uploads;
+             if (testPbrAlphaShadow)
+             {
+-                var alphaCasterShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 7));
+-                alphaCasterVertexShader = alphaCasterShaders.Vertex;
+-                alphaCasterFragmentShader = alphaCasterShaders.Fragment;
++                var alphaCasterShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 7), gpuWorkQueue!);
++                alphaCasterShaderOwner = alphaCasterShaders.Shader;
++                alphaCasterVertexShader = alphaCasterShaderOwner.VertexHandle;
++                alphaCasterFragmentShader = alphaCasterShaderOwner.FragmentHandle;
+                 alphaCasterSamplerBindings = alphaCasterShaders.SamplerBindings;
+-                alphaCasterVertexUniformBindings = alphaCasterShaders.VertexUniformBindings;
+-                alphaCasterFragmentUniformBindings = alphaCasterShaders.FragmentUniformBindings;
+                 (alphaCutoutTexture, alphaCutoutUploadBuffer) = CreatePbrDiffuseTexture(device, uploads, alphaCutout: true);
+                 alphaCutoutTextureOwner = new SDL3GpuTexture(device, alphaCutoutTexture, gpuWorkQueue!,
+                     SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+@@ -948,7 +943,7 @@
+             renderPass = IntPtr.Zero;
+ 
+             ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture, normalSampler,
+-                colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!, materialDiffuse: realMaterialDiffuse,
++                colorTargets, width, height, pbrShaderOwner!, materialDiffuse: realMaterialDiffuse,
+                 materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                 normalTexture: realNormalTexture, roughnessTexture: realRoughnessTexture,
+                 metallicTexture: realMetallicTexture, normalStrength: realNormalStrength,
+@@ -969,7 +964,7 @@
+             {
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 1.0f);
+                 ExecuteProductionPbrDraw(commandBuffer, alphaCasterPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, 16, 16, alphaCasterVertexUniformBindings!, alphaCasterFragmentUniformBindings!, materialTexture: alphaCutoutTexture,
++                    normalSampler, colorTargets, 16, 16, alphaCasterShaderOwner!, materialTexture: alphaCutoutTexture,
+                     samplerBindings: alphaCasterSamplerBindings, alphaTest: true,
+                     depthStencilTexture: shadowDepthTexture, viewportX: 0.0f, viewportY: 0.0f,
+                     viewportSize: 1.0f);
+@@ -978,12 +973,12 @@
+                 // right texels remain clear. Keep receiver geometry in the same world
+                 // position so its projected shadow coordinates line up with the caster.
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformBindings!, shadowPbrFragmentUniformBindings!, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+                     viewportX: 0.39f, worldMatrix: Matrix4x4.CreateTranslation(0.25f, 0.0f, 0.1f),
+                     samplerBindings: shadowPbrSamplerBindings, outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformBindings!, shadowPbrFragmentUniformBindings!, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+                     viewportX: 0.70f, worldMatrix: Matrix4x4.CreateTranslation(-0.25f, 0.0f, 0.1f),
+                     samplerBindings: shadowPbrSamplerBindings, outputIsSrgb: swapchainIsSrgb);
+@@ -992,7 +987,7 @@
+             {
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 0.6f);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformBindings!, shadowPbrFragmentUniformBindings!, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, viewportX: 0.39f, materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     alphaTest: realMaterialAlphaTest,
+@@ -1006,7 +1001,7 @@
+                     outputIsSrgb: swapchainIsSrgb);
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 0.4f);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformBindings!, shadowPbrFragmentUniformBindings!, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, viewportX: 0.70f, materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     alphaTest: realMaterialAlphaTest,
+@@ -1023,12 +1018,12 @@
+             if (testPbrSpotlight)
+             {
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrShaderOwner!, samplerBindings: pbrSamplerBindings,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.04f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrShaderOwner!, samplerBindings: pbrSamplerBindings,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, 1.0f),
+                     viewportX: 0.70f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
+@@ -1050,13 +1045,13 @@
+                 renderPass = IntPtr.Zero;
+ 
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrShaderOwner!, samplerBindings: pbrSamplerBindings,
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.04f, viewportY: 0.25f, opacity: 1.0f,
+                     outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrShaderOwner!, samplerBindings: pbrSamplerBindings,
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.70f, viewportY: 0.25f, opacity: 0.5f,
+@@ -1079,7 +1074,7 @@
+                 renderPass = IntPtr.Zero;
+ 
+                 ExecuteProductionPbrDraw(commandBuffer, pbrHdrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, pbrVertexUniformBindings!, pbrFragmentUniformBindings!,
++                    normalSampler, colorTargets, width, height, pbrShaderOwner!,
+                     materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     normalTexture: realNormalTexture, roughnessTexture: realRoughnessTexture,
+@@ -1538,6 +1533,15 @@
+                         normalSamplerOwner.Dispose();
+                         normalSampler = IntPtr.Zero;
+                     }
++                    pbrShaderOwner?.Dispose();
++                    pbrShaderOwner = null;
++                    pbrVertexShader = pbrFragmentShader = IntPtr.Zero;
++                    shadowPbrShaderOwner?.Dispose();
++                    shadowPbrShaderOwner = null;
++                    shadowPbrVertexShader = shadowPbrFragmentShader = IntPtr.Zero;
++                    alphaCasterShaderOwner?.Dispose();
++                    alphaCasterShaderOwner = null;
++                    alphaCasterVertexShader = alphaCasterFragmentShader = IntPtr.Zero;
+                     var retirementObserved = false;
+                     gpuWorkQueue?.AfterGpuWork(() => retirementObserved = true);
+                     gpuWorkQueue?.CompleteGpuWork();
+@@ -1656,10 +1660,8 @@
+         }
+     }
+ 
+-    private static unsafe (IntPtr Vertex, IntPtr Fragment, SDL3GpuBindingRemap[] SamplerBindings,
+-        uint BoneStorageSlot, uint VertexUniformBuffers, uint FragmentUniformBuffers,
+-        SDL3GpuUniformBindingMap VertexUniformBindings, SDL3GpuUniformBindingMap FragmentUniformBindings)
+-        CreateProductionPbrShaders(IntPtr device, uint features, bool skinned = false)
++    private static (SDL3GpuShader Shader, SDL3GpuBindingRemap[] SamplerBindings, uint BoneStorageSlot)
++        CreateProductionPbrShaders(IntPtr device, uint features, SDL3GpuWorkQueue workQueue, bool skinned = false)
+     {
+         var gameAssembly = Assembly.Load("LibreLancer");
+         var bundleName = skinned ? "PBR_Skinned.bin" : "PBR.bin";
+@@ -1674,10 +1676,6 @@
+         var program = SDL3GpuShaderProgramReader.Parse(bundle.GetShader(index));
+         var vertex = program.Vertex;
+         var fragment = program.Fragment;
+-        var vertexUniformBindings = SDL3GpuUniformBindingMap.Create(vertex,
+-            SDL3GpuUniformBindingMap.VertexUniformSet);
+-        var fragmentUniformBindings = SDL3GpuUniformBindingMap.Create(fragment,
+-            SDL3GpuUniformBindingMap.FragmentUniformSet);
+         var expectedSamplers = (features & (1u << 7)) != 0
+             ? 1
+             : 3 + BitOperations.PopCount(features & 7) + ((features & (1u << 8)) != 0 ? 1 : 0);
+@@ -1687,14 +1685,13 @@
+                 $"fragment UBOs={fragment.UniformBuffers}, fragment samplers={fragment.Samplers}, " +
+                 $"expected {expectedSamplers}.");
+ 
+-        var vertexHandle = CreateSpirvShader(device, vertex, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_VERTEX);
++        var shader = new SDL3GpuShader(device, program, workQueue);
+         try
+         {
+-            var fragmentHandle = CreateSpirvShader(device, fragment, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_FRAGMENT);
+             Console.WriteLine($"Loaded production PBR variant {features}: vertex UBOs={vertex.UniformBuffers}, " +
+                               $"fragment UBOs={fragment.UniformBuffers}, fragment samplers={fragment.Samplers}; " +
+-                              $"vertex uniform blocks={string.Join(',', vertex.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{vertexUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+-                              $"fragment uniform blocks={string.Join(',', fragment.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{fragmentUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
++                              $"vertex uniform blocks={string.Join(',', vertex.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.VertexUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
++                              $"fragment uniform blocks={string.Join(',', fragment.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.FragmentUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+                               $"fragment binding map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}"))}.");
+             var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2).ToArray();
+             if (samplerBindings.Length != fragment.Samplers)
+@@ -1704,21 +1701,19 @@
+                 : [];
+             if (skinned && (vertex.StorageBuffers != 1 || boneSlots.Length != 1 || boneSlots[0].SdlBinding != 0))
+                 throw new InvalidDataException("Production PBR_Skinned bone storage binding does not match the SDL_GPU slot contract.");
+-            return (vertexHandle, fragmentHandle, samplerBindings,
+-                boneSlots.Length == 1 ? boneSlots[0].SdlBinding : 0,
+-                vertex.UniformBuffers, fragment.UniformBuffers, vertexUniformBindings, fragmentUniformBindings);
++            return (shader, samplerBindings,
++                boneSlots.Length == 1 ? boneSlots[0].SdlBinding : 0);
+         }
+         catch
+         {
+-            SDL3.SDL_ReleaseGPUShader(device, vertexHandle);
++            shader.Dispose();
+             throw;
+         }
+     }
+ 
+     private static unsafe void ExecuteProductionPbrDraw(IntPtr commandBuffer, IntPtr pipeline,
+         IntPtr vertexBuffer, IntPtr texture, IntPtr sampler, Span<SDL3.SDL_GPUColorTargetInfo> colorTargets,
+-        uint width, uint height, SDL3GpuUniformBindingMap vertexUniformBindings,
+-        SDL3GpuUniformBindingMap fragmentUniformBindings,
++        uint width, uint height, SDL3GpuShader shader,
+         bool shadowed = false, IntPtr shadowDepthTexture = default,
+         float viewportX = -1.0f, float[]? materialDiffuse = null, IntPtr materialTexture = default,
+         IntPtr normalTexture = default, IntPtr roughnessTexture = default, IntPtr metallicTexture = default,
+@@ -1820,24 +1815,21 @@
+         colorSpace.Clear();
+         WriteFloat(colorSpace, 0, outputIsSrgb ? 1.0f : 0.0f);
+ 
+-        var uniformPush = new SDL3GpuUniformPush(commandBuffer,
+-            vertexUniformBindings.SlotCount, fragmentUniformBindings.SlotCount);
+-        var uniformBlocks = new SDL3GpuUniformBlockSet(vertexUniformBindings, fragmentUniformBindings);
+-        uniformBlocks.SetUniformBlock(0, transforms);
+-        uniformBlocks.SetUniformBlock(1, camera);
+-        uniformBlocks.SetUniformBlock(4, materialAnimation);
+-        if (fragmentUniformBindings.SlotCount == 1)
++        shader.SetUniformBlock(0, transforms);
++        shader.SetUniformBlock(1, camera);
++        shader.SetUniformBlock(4, materialAnimation);
++        if (shader.FragmentUniformSlotCount == 1)
+         {
+             // The production DEPTH_ONLY variant declares only PBRParameters.
+-            uniformBlocks.SetUniformBlock(3, pbrParameters);
++            shader.SetUniformBlock(3, pbrParameters);
+         }
+         else
+         {
+-            uniformBlocks.SetUniformBlock(2, lighting);
+-            uniformBlocks.SetUniformBlock(3, pbrParameters);
+-            uniformBlocks.SetUniformBlock(6, colorSpace);
+-        }
+-        if (shadowed && fragmentUniformBindings.SlotCount > 3)
++            shader.SetUniformBlock(2, lighting);
++            shader.SetUniformBlock(3, pbrParameters);
++            shader.SetUniformBlock(6, colorSpace);
++        }
++        if (shadowed && shader.FragmentUniformSlotCount > 3)
+         {
+             var shadowParameterValues = new ShadowSmokeParameters
+             {
+@@ -1848,9 +1840,9 @@
+             };
+             Span<byte> shadowParameters = stackalloc byte[Marshal.SizeOf<ShadowSmokeParameters>()];
+             MemoryMarshal.Write(shadowParameters, in shadowParameterValues);
+-            uniformBlocks.SetUniformBlock(7, shadowParameters);
+-        }
+-        uniformBlocks.Push(uniformPush);
++            shader.SetUniformBlock(7, shadowParameters);
++        }
++        shader.PushUniforms(commandBuffer);
+ 
+         colorTargets[0].load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
+         colorTargets[0].store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE;
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1716,3 +1716,6 @@
+ 
+ 
+ Patch 2749 adds `SDL3GpuUniformBlockSet`, a size-aware cache that mirrors `IShader.SetUniformBlock` semantics for reflected SDL_GPU bindings and pushes all declared blocks at draw time. The production PBR standard, shadow and `DEPTH_ONLY` probes now use it and retain their Vulkan readback results. The live `IShader` adapter and stateful per-shader cache remain to be connected.
++
++
++Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -24,7 +24,7 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. Generic shader-side block caching/pushes, storage-buffer updates, render targets and public backend interfaces remain. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+--- a/docs/evidence/renderer/sdl-gpu-uniform-block-metadata-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-uniform-block-metadata-smoke-20261031.md
+@@ -31,3 +31,6 @@
+ the live game renderer or NAP asset rendering. Older version-2 bundles remain
+ readable; they do not carry block-size metadata and cannot use the generic
+ size-aware SDL_GPU uniform path until recompiled.
++
++
++Patch 2750 adds `SDL3GpuShader`, which implements `IShader`, owns the vertex/fragment SDL_GPU shader handles through the queue retirement wrapper, caches blocks at reflected sizes, and exposes `PushUniforms` for draw recording. The production PBR probe now creates and uses this adapter for its standard, shadow and `DEPTH_ONLY` variants. The same alpha/depth/color readbacks passed, and shader handles retired through the queue before device shutdown. The adapter is not yet installed in the live `RenderContext`.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 586 Client entries, five Protocol patches and two
++The active series contains 587 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -684,3 +684,4 @@
+ | 2747 | Drive SDL_GPU PBR uniform pushes from reflected bindings |
+ | 2748 | Record reflected SDL_GPU uniform block sizes in shader metadata |
+ | 2749 | Cache and push size-aware SDL_GPU uniform blocks |
++| 2750 | Implement SDL_GPU IShader ownership and uniform pushes |
+--- a/patches/series
++++ b/patches/series
+@@ -592,3 +592,4 @@
+ client 2747-drive-sdl-gpu-uniform-pushes-from-bindings.patch
+ client 2748-record-sdl-gpu-uniform-block-sizes.patch
+ client 2749-cache-sdl-gpu-uniform-blocks.patch
++client 2750-implement-sdl-gpu-ishader-uniforms.patch

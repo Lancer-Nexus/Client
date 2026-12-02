@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -25,7 +25,7 @@ public partial class SpacePopulationManager
         if (leader == null)
             return;
 
-        var directives = BuildDirectives(group, leader.WorldTransform.Position);
+        var directives = BuildDirectives(group, leader.Transform.Position);
         if (directives.Length == 0)
             return;
 
@@ -46,7 +46,7 @@ public partial class SpacePopulationManager
         var members = ships.Where(Alive).ToArray();
         if (members.Length == 0)
             return;
-        var position = members[0].WorldTransform.Position;
+        var position = members[0].Transform.Position;
         if (zones.Count == 0)
         {
             transferredGroups.Add(members);
@@ -87,9 +87,9 @@ public partial class SpacePopulationManager
         var leader = group.Ships.FirstOrDefault(x => x.Formation is null || x.Formation.LeadShip == x) ?? group.Ships[0];
         leader.GetComponent<DirectiveRunnerComponent>()?.SetDirectives(
             group.Fleeing
-                ? BuildFriendlyEscapeRoute(group, leader.WorldTransform.Position,
+                ? BuildFriendlyEscapeRoute(group, leader.Transform.Position,
                     leader.GetComponent<SRepComponent>()?.Faction)
-                : BuildTradeCargoDirectives(group.Ships, leader.WorldTransform.Position, arrivalObject) is { Length: > 0 } cargoRoute
+                : BuildTradeCargoDirectives(group.Ships, leader.Transform.Position, arrivalObject) is { Length: > 0 } cargoRoute
                     ? cargoRoute
                     : BuildTradeDirectives(state), world.GameWorld);
     }
@@ -143,7 +143,7 @@ public partial class SpacePopulationManager
         var leader = members.FirstOrDefault(obj => obj.Formation is null || obj.Formation.LeadShip == obj) ?? members[0];
         if (zones.Count > 0)
         {
-            var state = zones.OrderBy(candidate => candidate.Zone.DistanceToEdge(leader.WorldTransform.Position)).First();
+            var state = zones.OrderBy(candidate => candidate.Zone.DistanceToEdge(leader.Transform.Position)).First();
             var group = new PopGroup(state, null!)
             {
                 IsTransferred = true, PersistDistance = DefaultPersistDistance, ArrivalObject = failedGate
@@ -154,11 +154,11 @@ public partial class SpacePopulationManager
             BindTraderCombatReactions(group);
             leader.GetComponent<DirectiveRunnerComponent>()?.SetDirectives(
                 group.Fleeing
-                    ? BuildFriendlyEscapeRoute(group, leader.WorldTransform.Position,
+                    ? BuildFriendlyEscapeRoute(group, leader.Transform.Position,
                         leader.GetComponent<SRepComponent>()?.Faction) is { Length: > 0 } escapeRoute
                         ? escapeRoute
                         : BuildWanderDirectives(state.Zone)
-                    : BuildTradeCargoDirectives(group.Ships, leader.WorldTransform.Position, failedGate) is { Length: > 0 } cargoRoute
+                    : BuildTradeCargoDirectives(group.Ships, leader.Transform.Position, failedGate) is { Length: > 0 } cargoRoute
                         ? cargoRoute
                         : BuildTradeDirectives(state), world.GameWorld);
         }
@@ -167,10 +167,10 @@ public partial class SpacePopulationManager
             transferredGroups.Add(members);
             BindStandaloneTraderCombatReactions(members);
             var gate = world.GameWorld.GetObject(failedGate);
-            var away = gate is null ? Vector3.UnitZ : leader.WorldTransform.Position - gate.WorldTransform.Position;
+            var away = gate is null ? Vector3.UnitZ : leader.Transform.Position - gate.Transform.Position;
             if (away.LengthSquared() < 1)
                 away = Vector3.UnitZ;
-            var target = leader.WorldTransform.Position + Vector3.Normalize(away) * 5000;
+            var target = leader.Transform.Position + Vector3.Normalize(away) * 5000;
             leader.GetComponent<DirectiveRunnerComponent>()?.SetDirectives(
                 [new GotoVecDirective { Target = target, CruiseKind = GotoKind.GotoCruise, Range = 750, MaxThrottle = 100 }],
                 world.GameWorld);
@@ -462,7 +462,7 @@ public partial class SpacePopulationManager
                 continue;
             }
 
-            var distance = Vector3.DistanceSquared(currentPosition, obj.WorldTransform.Position);
+            var distance = Vector3.DistanceSquared(currentPosition, obj.Transform.Position);
             if (distance > maxDistanceSquared || distance >= nearestDistance)
                 continue;
 
@@ -490,7 +490,7 @@ public partial class SpacePopulationManager
                 continue;
             }
 
-            var distance = Vector3.DistanceSquared(currentPosition, obj.WorldTransform.Position);
+            var distance = Vector3.DistanceSquared(currentPosition, obj.Transform.Position);
             if (distance < nearestDistance)
             {
                 nearestDistance = distance;
@@ -521,7 +521,7 @@ public partial class SpacePopulationManager
                 continue;
             }
 
-            var distance = Vector3.DistanceSquared(currentPosition, obj.WorldTransform.Position);
+            var distance = Vector3.DistanceSquared(currentPosition, obj.Transform.Position);
             if (distance >= nearestDistance)
                 continue;
 
@@ -574,7 +574,7 @@ public partial class SpacePopulationManager
             if (runner is not { Active: false })
                 continue;
 
-            var position = leader.WorldTransform.Position;
+            var position = leader.Transform.Position;
             if (ships.Any(ship => ship.GetComponent<SNPCComponent>()?.PopulationFleeing == true))
             {
                 var faction = leader.GetComponent<SRepComponent>()?.Faction;

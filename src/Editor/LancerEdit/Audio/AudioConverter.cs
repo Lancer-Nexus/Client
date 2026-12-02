@@ -2,6 +2,7 @@
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LibreLancer;
 using LibreLancer.ContentEdit;
 
 namespace LancerEdit.Audio;
@@ -12,7 +13,7 @@ public static class AudioConverter
     {
         try
         {
-            using var stream = File.OpenRead(path);
+            using var stream = SDLIOStream.OpenRead(path);
             return AudioImporter.Analyze(stream);
         }
         catch
@@ -84,7 +85,7 @@ public static class AudioConverter
     {
         token.ThrowIfCancellationRequested();
 
-        using var output = File.Create(job.OutputPath);
+        using var output = SDLIOStream.OpenWrite(job.OutputPath);
         AudioImporter.ImportMp3(job.InputPath, output, job.Info.Trim, job.Info.Samples);
 
         return job.OutputPath.AsResult();
@@ -93,7 +94,7 @@ public static class AudioConverter
     {
         token.ThrowIfCancellationRequested();
 
-        using var output = File.Create(job.OutputPath);
+        using var output = SDLIOStream.OpenWrite(job.OutputPath);
         AudioImporter.ImportMp3(job.InputPath, output, job.ManualTrimStart, job.ManualTrimEnd);
 
         return job.OutputPath.AsResult();
@@ -106,8 +107,8 @@ public static class AudioConverter
     {
         token.ThrowIfCancellationRequested();
 
-        using var input = File.OpenRead(job.InputPath);
-        using var output = File.Create(job.OutputPath);
+        using var input = SDLIOStream.OpenRead(job.InputPath);
+        using var output = SDLIOStream.OpenWrite(job.OutputPath);
 
         Mp3EncodePreset preset = job.UseBitrate
             ? Mp3EncodePreset.Bitrate

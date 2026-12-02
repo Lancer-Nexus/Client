@@ -20,6 +20,8 @@ public partial class NewCharPilot
     public string? Voice;
     [Entry("body.anim")]
     public string? BodyAnim;
+    [Entry("thumb")]
+    public string? Thumb;
     [Entry("comm.anim")]
     public string[]? CommAnim;
 }

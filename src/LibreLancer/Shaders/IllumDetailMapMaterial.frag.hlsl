@@ -1,14 +1,15 @@
 #include "includes/Lighting.hlsl"
 #include "includes/Modulate.hlsl"
+#include "includes/OutputColor.hlsl"
 
-Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
-SamplerState DtSampler : register(s0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> DtTexture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState DtSampler : register(s0, TEXTURE_SPACE);
 
-Texture2D<float4> Dm0Texture : register(t1, TEXTURE_SPACE);
-SamplerState Dm0Sampler : register(s1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> Dm0Texture : register(t1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState Dm0Sampler : register(s1, TEXTURE_SPACE);
 
-Texture2D<float4> Dm1Texture : register(t2, TEXTURE_SPACE);
-SamplerState Dm1Sampler : register(s2, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> Dm1Texture : register(t2, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState Dm1Sampler : register(s2, TEXTURE_SPACE);
 
 cbuffer MaterialParameters : register(b3, UNIFORM_SPACE)
 {
@@ -18,6 +19,7 @@ cbuffer MaterialParameters : register(b3, UNIFORM_SPACE)
     float TileRate1;
     float FlipU;
     float FlipV;
+    float4 Padding;
 };
 
 struct Input
@@ -47,19 +49,23 @@ float4 main(Input input) : SV_Target0
     float4 tex = DtTexture.Sample(DtSampler, uv);
     float4 detail0 = Dm0Texture.Sample(Dm0Sampler, uv * TileRate0);
     float4 detail1 = Dm1Texture.Sample(Dm1Sampler, uv * TileRate1);
+    detail0.rgb = LinearizeLegacyInput(detail0.rgb);
+    detail1.rgb = LinearizeLegacyInput(detail1.rgb);
+    float4 illumTexture = tex;
+    illumTexture.rgb = LinearizeLegacyInput(illumTexture.rgb);
 
     float4 baseColor;
 #ifdef VERTEX_LIGHTING
-    baseColor = ApplyVertexLighting(Ac, 0, Dc, tex, input.viewPosition,
+    baseColor = ApplyVertexLighting(Ac, 0, Dc, float4(1,1,1,1), tex, input.viewPosition,
         input.frontFacing ? input.diffuseTermFront : input.diffuseTermBack,
         input.frontFacing ? input.ambientTermFront : input.ambientTermBack);
 #else
-    baseColor = ApplyPixelLighting(Ac, 0, Dc, tex, input.worldPosition, input.viewPosition, input.normal, input.frontFacing);
+    baseColor = ApplyPixelLighting(Ac, 0, Dc, float4(1,1,1,1), tex, input.worldPosition, input.viewPosition, input.normal, input.frontFacing);
 #endif
 
     baseColor = Mod2x(detail0, baseColor);
 
-    float4 illum = Mod2x(detail1, tex);
+    float4 illum = Mod2x(detail1, illumTexture);
 
-    return float4(lerp(baseColor.rgb, illum.rgb, illum.a), 1.0);
+    return ToLinearSceneOutput(float4(lerp(baseColor.rgb, illum.rgb, illum.a), Padding.x));
 }

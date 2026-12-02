@@ -1,0 +1,130 @@
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -608,8 +608,9 @@
+    Target-Erzeugung und prüft, dass das Teilresultat entsorgt wird. Patch 2711
+    typisiert Fehler aus Backend-Target-Allokationen; Bloom kann diese gezielt
+    abfangen und den Frame ohne Bloom fortsetzen, während die betroffene
+-   Ressource und Backend-Ausnahme erhalten bleiben. Der Null-Backend-Test prüft
+-   die Fehlerzuordnung. Der Intel-Iris-Xe-Lauf bestätigt den OpenGL-Pfad auf
++   Ressource und Backend-Ausnahme erhalten bleiben. Patch 2713 injiziert den
++   Backendfehler durch den Bloom-Frame-Graph und prüft, dass die Ausgaben leer
++   bleiben und der Graph ohne Bloom fortläuft. Der Intel-Iris-Xe-Lauf bestätigt den OpenGL-Pfad auf
+    nativer Hardware; ein
+    paralleler RTX-5060-PRIME-Start blieb nach dem Laden der Spieldaten vor der
+    UI hängen und lieferte keinen Frame. Der Fehlerbericht steht im selben
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 549 Client entries, five Protocol patches and two
++The active series contains 550 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -647,3 +647,4 @@
+ | 2710 | Verify render-resource target cleanup after injected allocation failure |
+ | 2711 | Handle backend render-target allocation failures in Bloom |
+ | 2712 | Record native Intel Bloom frame and NVIDIA startup attempt |
++| 2713 | Test Bloom frame-graph fallback on backend target allocation failure |
+--- a/patches/series
++++ b/patches/series
+@@ -555,3 +555,4 @@
+ client 2710-verify-render-resource-target-cleanup-on-failure.patch
+ client 2711-handle-backend-render-target-allocation-failures.patch
+ client 2712-record-native-intel-bloom-frame-and-nvidia-startup-attempt.patch
++client 2713-test-bloom-frame-graph-allocation-failure-fallback.patch
+--- a/src/LibreLancer.Base/Graphics/BloomPass.cs
++++ b/src/LibreLancer.Base/Graphics/BloomPass.cs
+@@ -6,6 +6,8 @@
+ internal sealed class BloomPass : IPostProcessPass, IFrameGraphPostProcessPass
+ {
+     private readonly RenderContext context;
++    private readonly Func<RenderContext, SystemRenderResourceAllocationPlan,
++        SystemRenderResourceExtentContext, SystemRenderResourceTargetSet> createFrameTargets;
+     private RenderTarget2D? extracted;
+     private readonly SeparableGaussianBlurPass blur;
+     private readonly SeparableGaussianBlurPass mediumBlur;
+@@ -36,9 +38,15 @@
+     private readonly record struct BloomLayers(Texture2D Base, Texture2D Medium, Texture2D Wide,
+         float MediumWeight, float WideWeight);
+ 
+-    public BloomPass(RenderContext context)
++    public BloomPass(RenderContext context) : this(context, SystemRenderResourceTargetSet.Create)
++    {
++    }
++
++    internal BloomPass(RenderContext context, Func<RenderContext, SystemRenderResourceAllocationPlan,
++        SystemRenderResourceExtentContext, SystemRenderResourceTargetSet> createFrameTargets)
+     {
+         this.context = context;
++        this.createFrameTargets = createFrameTargets ?? throw new ArgumentNullException(nameof(createFrameTargets));
+         blur = new SeparableGaussianBlurPass(context);
+         mediumBlur = new SeparableGaussianBlurPass(context);
+         wideBlur = new SeparableGaussianBlurPass(context);
+@@ -223,7 +231,7 @@
+             var plan = SystemRenderResourceAllocationPlan.Create(lifetimes, includeConditional: true);
+             var extents = new SystemRenderResourceExtentContext(source.Width, source.Height,
+                 source.Width, source.Height, 1, 1, scale);
+-            var replacement = SystemRenderResourceTargetSet.Create(context, plan, extents);
++            var replacement = createFrameTargets(context, plan, extents);
+             var previous = frameTargets;
+             frameTargets = replacement;
+             if (previous != null)
+--- a/src/LibreLancer.Tests/BloomPyramidPassTests.cs
++++ b/src/LibreLancer.Tests/BloomPyramidPassTests.cs
+@@ -1,4 +1,6 @@
++using System;
+ using LibreLancer.Graphics;
++using LibreLancer.Graphics.Backends.Null;
+ using Xunit;
+ 
+ public class BloomPyramidPassTests
+@@ -36,6 +38,47 @@
+     }
+ 
+     [Fact]
++    public void TargetAllocationFailureIsSwallowedAndBloomOutputsStayUnavailable()
++    {
++        using var graphics = new RenderContext(new NullRenderContext());
++        using var source = new Texture2D(graphics, 640, 360, format: SurfaceFormat.HdrBlendable);
++        var backendError = new Exception("Injected OpenGL allocation error");
++        var allocationError = new RenderResourceAllocationException(
++            SystemRenderResourceId.BloomExtractColor, backendError);
++        using var bloom = new BloomPass(graphics, (_, _, _) => throw allocationError);
++        var context = new PostProcessContext
++        {
++            Graphics = graphics,
++            Source = source,
++            Width = source.Width,
++            Height = source.Height,
++            BloomEnabled = true,
++            BloomThreshold = 1f,
++            BloomRadius = 1f,
++            BloomResolutionScale = 0.5f,
++            BloomKernelPairs = 2
++        };
++        var graph = new SystemRenderPassGraph();
++        bloom.AddToFrameGraph(graph, () => context, value => context = value,
++            () =>
++            {
++                context.BloomTexture = null;
++                context.BloomMediumTexture = null;
++                context.BloomWideTexture = null;
++                context.BloomMediumWeight = 0f;
++                context.BloomWideWeight = 0f;
++            }, clearOnSuccess: false, priorityBase: 0, namePrefix: "Injected Bloom");
++
++        graph.Execute(SystemRenderResource.PostProcessColor);
++
++        Assert.Null(context.BloomTexture);
++        Assert.Null(context.BloomMediumTexture);
++        Assert.Null(context.BloomWideTexture);
++        Assert.Equal(0f, context.BloomMediumWeight);
++        Assert.Equal(0f, context.BloomWideWeight);
++    }
++
++    [Fact]
+     public void ToneMapReadsAllBloomLevels()
+     {
+         var reads = SystemRenderPasses.GetSubpass(SystemRenderSubpass.ToneMap).Reads;

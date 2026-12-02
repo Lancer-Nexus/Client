@@ -223,6 +223,115 @@ public class Zone : NicknameItem
         }
     }
 
+    public bool IntersectsSegment(Vector3 start, Vector3 end, out Vector3 intersectionPoint)
+    {
+        intersectionPoint = default;
+        if (!IsFinite(start) || !IsFinite(end) || !IsFinite(data.Position))
+            return false;
+
+        var rotation = Matrix4x4.Transpose(data.RotationMatrix);
+        var localStart = Vector3.Transform(start - data.Position, rotation);
+        var localEnd = Vector3.Transform(end - data.Position, rotation);
+        if (!IsFinite(localStart) || !IsFinite(localEnd))
+            return false;
+        float t;
+        switch (data.Shape)
+        {
+            case ShapeKind.Sphere:
+                if (!TryIntersectEllipsoid(localStart, localEnd, new Vector3(data.Size.X), out t))
+                    return false;
+                break;
+            case ShapeKind.Ellipsoid:
+                if (!TryIntersectEllipsoid(localStart, localEnd, data.Size, out t))
+                    return false;
+                break;
+            case ShapeKind.Box:
+                if (!TryIntersectBox(localStart, localEnd, data.Size * 0.5f, out t))
+                    return false;
+                break;
+            default:
+                return false;
+        }
+
+        intersectionPoint = Vector3.Lerp(start, end, t);
+        return true;
+    }
+
+    private static bool IsFinite(Vector3 value) =>
+        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
+
+    private static bool TryIntersectEllipsoid(Vector3 start, Vector3 end, Vector3 radii, out float t)
+    {
+        t = 0;
+        if (!IsFinite(radii) || radii.X <= 0 || radii.Y <= 0 || radii.Z <= 0)
+            return false;
+
+        var p = start / radii;
+        var d = (end - start) / radii;
+        var a = Vector3.Dot(d, d);
+        var b = 2 * Vector3.Dot(p, d);
+        var c = Vector3.Dot(p, p) - 1;
+        if (!float.IsFinite(a) || !float.IsFinite(b) || !float.IsFinite(c) || a <= 0)
+            return false;
+        if (c <= 0)
+            return true;
+
+        var discriminant = b * b - 4 * a * c;
+        if (!float.IsFinite(discriminant) || discriminant < 0)
+            return false;
+        if (discriminant == 0)
+        {
+            // Retail's sphere-zone helper excludes a tangent exactly at the
+            // segment end (the tangent branch uses t < 1, unlike its secant
+            // branch).
+            t = -b / (2 * a);
+            return t >= 0 && t < 1;
+        }
+
+        var root = MathF.Sqrt(discriminant);
+        var near = (-b - root) / (2 * a);
+        var far = (-b + root) / (2 * a);
+        // Retail accepts when the sphere's root interval overlaps [0, 1]. If
+        // the segment starts inside the sphere, it returns the exit root even
+        // when that point lies beyond the segment end.
+        if (near <= 1 && far >= 0)
+        {
+            t = near >= 0 ? near : far;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryIntersectBox(Vector3 start, Vector3 end, Vector3 halfSize, out float t)
+    {
+        t = 0;
+        if (!IsFinite(halfSize) || halfSize.X <= 0 || halfSize.Y <= 0 || halfSize.Z <= 0)
+            return false;
+        var direction = end - start;
+        var near = 0f;
+        var far = 1f;
+        if (!ClipSegmentAxis(start.X, direction.X, -halfSize.X, halfSize.X, ref near, ref far) ||
+            !ClipSegmentAxis(start.Y, direction.Y, -halfSize.Y, halfSize.Y, ref near, ref far) ||
+            !ClipSegmentAxis(start.Z, direction.Z, -halfSize.Z, halfSize.Z, ref near, ref far))
+            return false;
+        t = near;
+        return true;
+    }
+
+    private static bool ClipSegmentAxis(float origin, float direction, float min, float max,
+        ref float near, ref float far)
+    {
+        if (MathF.Abs(direction) < 1e-8f)
+            return origin >= min && origin <= max;
+        var a = (min - origin) / direction;
+        var b = (max - origin) / direction;
+        if (a > b)
+            (a, b) = (b, a);
+        near = Math.Max(near, a);
+        far = Math.Min(far, b);
+        return near <= far;
+    }
+
     public float DistanceToEdge(Vector3 point)
     {
         if (ContainsPoint(point))

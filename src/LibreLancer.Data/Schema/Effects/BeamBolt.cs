@@ -37,9 +37,9 @@ public partial class BeamBolt
     [Entry("tail_color")]
     public Color4 TailColor;
     [Entry("head_brightness")]
-    public float HeadBrightness;
+    public float HeadBrightness = 1f;
     [Entry("trail_brightness")]
-    public float TrailBrightness;
+    public float TrailBrightness = 1f;
     [Entry("head_texture")]
     public string? HeadTexture;
     [Entry("trail_texture")]

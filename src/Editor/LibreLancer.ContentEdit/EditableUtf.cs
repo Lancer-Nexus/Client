@@ -2,6 +2,7 @@
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using LL = LibreLancer.Utf;
@@ -37,7 +38,7 @@ namespace LibreLancer.ContentEdit
 
         public EditableUtf(string filename) : this()
         {
-            Source = parseFile(filename, File.OpenRead(filename));
+            Source = parseFile(filename, SDLIOStream.OpenRead(filename));
             foreach (var node in Source.Children)
             {
                 Root.Children!.Add(ConvertNode(node, Root));
@@ -162,7 +163,7 @@ namespace LibreLancer.ContentEdit
                     return EditResult<UtfStatistics>.Error("UTF file size cannot exceed 2gb");
                 }
 
-                using (var writer = new BinaryWriter(File.Create(filename)))
+                using (var writer = new BinaryWriter(SDLIOStream.OpenWrite(filename)))
                 {
                     byte[] stringBlock;
                     using (var mem = new MemoryStream())

@@ -13,10 +13,18 @@ using System.Threading.Tasks;
 
 namespace LibreLancer.Media;
 
+internal interface IMusicStream : IDisposable
+{
+    float Gain { set; }
+    void Begin(bool looping);
+    bool Update();
+}
+
 public class MusicPlayer
 {
-    private StreamingSource? sound;
-    private StreamingSource? oldSound;
+    private IMusicStream? sound;
+    private IMusicStream? oldSound;
+    private SDL3AudioDevice? sdlAudio;
 
     public float Volume
     {
@@ -46,15 +54,18 @@ public class MusicPlayer
         this.audio = audio;
     }
 
-    internal void Init(params uint[] sources)
+    internal void Init(SDL3AudioDevice? sdlAudio, params uint[] sources)
     {
         inited = true;
+        this.sdlAudio = sdlAudio;
         this.sources = sources;
-        for (int i = 0; i < 24; i++)
-        {
-            Buffers.Enqueue(Al.GenBuffer());
-        }
+        if (sources.Length > 0)
+            for (int i = 0; i < 24; i++)
+                Buffers.Enqueue(Al.GenBuffer());
     }
+
+    internal bool UsingSDL3 => sound is SDL3MusicStream;
+    internal int SDL3QueuedBytes => sound is SDL3MusicStream sdlStream ? sdlStream.QueuedBytes : 0;
 
 
     private float _volume = 1.0f;
@@ -70,7 +81,17 @@ public class MusicPlayer
             return;
         if (oldSound != null)
         {
-            if (oldSound.Update())
+            bool oldActive;
+            try
+            {
+                oldActive = oldSound.Update();
+            }
+            catch (Exception exception)
+            {
+                FLLog.Warning("Music", $"Fading music stream failed: {exception.Message}");
+                oldActive = false;
+            }
+            if (oldActive)
             {
                 crossFadeTime += elapsed;
                 if (crossFadeTime >= crossFadeDuration)
@@ -94,9 +115,19 @@ public class MusicPlayer
 
         if (sound != null)
         {
-            UpdateGain();
-            if (!sound.Update())
+            var active = false;
+            try
             {
+                UpdateGain();
+                active = sound.Update();
+            }
+            catch (Exception exception)
+            {
+                FLLog.Warning("Music", $"Music stream failed: {exception.Message}");
+            }
+            if (!active)
+            {
+                FLLog.Debug("Music", "Streaming source reached its terminal state");
                 sound.Dispose();
                 sound = null;
                 State = PlayState.Stopped;
@@ -168,10 +199,46 @@ public class MusicPlayer
         }
 
         var data = SoundLoader.Open(stream);
-        sound = new StreamingSource(this, data, GetSource(), "Music Stream");
+        if (sdlAudio != null)
+        {
+            try
+            {
+                sound = new SDL3MusicStream(sdlAudio, data);
+            }
+            catch (Exception exception)
+            {
+                if (sources.Length > 0)
+                {
+                    FLLog.Warning("Music", $"SDL3 stream setup failed; falling back to OpenAL: {exception.Message}");
+                    sound = new StreamingSource(this, data, GetSource(), "Music Stream");
+                }
+                else
+                {
+                    FLLog.Warning("Music", $"SDL3 stream setup failed and OpenAL is unavailable: {exception.Message}");
+                    data.Dispose();
+                    sound = null;
+                    State = PlayState.Stopped;
+                    return;
+                }
+            }
+        }
+        else
+        {
+            sound = new StreamingSource(this, data, GetSource(), "Music Stream");
+        }
         currentAttenuation = attenuation;
         UpdateGain();
-        sound.Begin(loop);
+        try
+        {
+            sound.Begin(loop);
+        }
+        catch (Exception exception)
+        {
+            FLLog.Warning("Music", $"Music stream could not start: {exception.Message}");
+            sound.Dispose();
+            sound = null;
+            State = PlayState.Stopped;
+        }
     }
 
     private float GetGain(double amount, float attenuation)

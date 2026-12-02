@@ -67,6 +67,25 @@ internal class SDL2Game : IGame
     public float DpiScale { get; set; } = 1;
     public int Width => width;
 
+    public void SetWindowSizeForSmoke(int width, int height) => SDL2.SDL_SetWindowSize(windowptr, width, height);
+
+    public string GetWindowSizeForSmoke()
+    {
+        SDL2.SDL_GetWindowSize(windowptr, out var windowWidth, out var windowHeight);
+        return $"window={windowWidth}x{windowHeight}, pixels={RenderContext.DrawableSize.X}x{RenderContext.DrawableSize.Y}";
+    }
+
+    public void SetWindowMinimizedForSmoke(bool minimized)
+    {
+        if (minimized)
+            SDL2.SDL_MinimizeWindow(windowptr);
+        else
+            SDL2.SDL_RestoreWindow(windowptr);
+    }
+
+    public bool IsWindowMinimizedForSmoke() =>
+        (SDL2.SDL_GetWindowFlags(windowptr) & (uint)SDL2.SDL_WindowFlags.SDL_WINDOW_MINIMIZED) != 0;
+
     public unsafe void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data)
     {
         IntPtr surface;
@@ -184,8 +203,16 @@ internal class SDL2Game : IGame
     }
 
     public double RenderFrequency => renderFrequency;
+    public double FrameWorkTime => lastFrameWorkTime;
+    public double FrameUpdateTime => lastFrameUpdateTime;
+    public double FrameDrawEndTime => lastFrameDrawEndTime;
+    public double FrameInterval => lastFrameInterval;
 
     private double frameTime;
+    private double lastFrameWorkTime;
+    private double lastFrameUpdateTime;
+    private double lastFrameDrawEndTime;
+    private double lastFrameInterval;
     public double FrameTime => frameTime;
 
 
@@ -205,14 +232,10 @@ internal class SDL2Game : IGame
         _screenshot = true;
     }
 
-    private unsafe void TakeScreenshot()
+    private void TakeScreenshot()
     {
-        GL.ReadBuffer(GL.GL_BACK);
         var colorData = new Bgra8[width * height];
-        fixed (Bgra8* ptr = colorData)
-        {
-            GL.ReadPixels(0, 0, width, height, GL.GL_BGRA, GL.GL_UNSIGNED_BYTE, (IntPtr)ptr);
-        }
+        RenderContext.ReadBackbuffer(colorData, width, height);
 
         for (int i = 0; i < colorData.Length; i++)
         {
@@ -497,7 +520,7 @@ internal class SDL2Game : IGame
                 {
                     case SDL2.SDL_EventType.SDL_QUIT:
                     {
-                        if(loop.OnWillClose())
+                        if(running && loop.OnWillClose())
                             running = false;
                         break;
                     }
@@ -574,6 +597,11 @@ internal class SDL2Game : IGame
                         {
                             loop.SignalResize();
                         }
+                        else if (e.window.windowEvent == SDL2.SDL_WindowEventID.SDL_WINDOWEVENT_CLOSE)
+                        {
+                            if (running && loop.OnWillClose())
+                                running = false;
+                        }
                         break;
                     case SDL2.SDL_EventType.SDL_DROPFILE:
                     {
@@ -601,6 +629,7 @@ internal class SDL2Game : IGame
             RenderContext.Backend.QueryFences();
             totalTime = timer.Elapsed.TotalSeconds;
             loop.OnUpdate(elapsed);
+            var updateWorkTime = timer.Elapsed.TotalSeconds - totalTime;
             if (!running)
             {
                 break;
@@ -610,6 +639,9 @@ internal class SDL2Game : IGame
             RenderContext.EndFrame();
             //Frame time before, FPS after
             var tk = timer.Elapsed.TotalSeconds - totalTime;
+            lastFrameWorkTime = tk;
+            lastFrameUpdateTime = updateWorkTime;
+            lastFrameDrawEndTime = tk - updateWorkTime;
             frameTime = CalcAverageTime(tk);
             if (_screenshot)
             {
@@ -619,6 +651,7 @@ internal class SDL2Game : IGame
             RenderContext.Backend.SwapWindow(sdlWin, isVsync, IsFullScreen);
 
             elapsed = timer.Elapsed.TotalSeconds - last;
+            lastFrameInterval = elapsed;
             renderFrequency = (1.0 / CalcAverageTick(elapsed));
             last = timer.Elapsed.TotalSeconds;
             totalTime = timer.Elapsed.TotalSeconds;
@@ -628,7 +661,8 @@ internal class SDL2Game : IGame
                 FLLog.Warning("Timing", "Stopwatch returned negative time!");
             }
         }
-        loop.OnCleanup();
+        try { loop.OnCleanup(); }
+        finally { RenderContext.Dispose(); }
         Platform.Shutdown();
         NFD.NFD_Quit();
         SDL2.SDL_Quit();

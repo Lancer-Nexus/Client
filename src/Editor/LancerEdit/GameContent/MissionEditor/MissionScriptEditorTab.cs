@@ -131,7 +131,7 @@ public sealed partial class MissionScriptEditorTab : GameContentTab
 
     bool ReadSavedPositions(string file)
     {
-        using var fileStream = File.OpenRead(file);
+        using var fileStream = SDLIOStream.OpenRead(file);
         var sections = IniFile.ParseFile(file, fileStream);
         var nodesSection = sections.FirstOrDefault(x => x.Name.Equals("nodes", StringComparison.OrdinalIgnoreCase));
         if (nodesSection == null)

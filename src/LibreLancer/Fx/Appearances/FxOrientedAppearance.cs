@@ -34,18 +34,20 @@ namespace LibreLancer.Fx
         {
             var count = instance.Buffer.GetCount(nodeIdx);
             TextureHandler.Update(Texture, instance.Resources!);
-            var nodeTr = instance.NodeWorldTransforms[node.NodeIdx];
+            var nodeTr = instance.NodeTransforms[node.NodeIdx];
 
             for (var i = 0; i < count; i++)
             {
                 ref var particle = ref instance.Buffer[nodeIdx, i];
                 var time = particle.TimeAlive / particle.LifeSpan;
+                var alpha = Alpha.GetValue(sparam, time);
+                if (alpha <= ParticleEffectPool.MinimumVisibleAlpha)
+                    continue;
                 var position = Vector3.Transform(Vector3.Transform(particle.Position, particle.Orientation), nodeTr);
                 if (!PassesVisibilityFields(node, instance, position, sparam))
                     continue;
                 var velocity = Vector3.TransformNormal(particle.Velocity, nodeTr);
                 var color = Color.GetValue(sparam, time);
-                var alpha = Alpha.GetValue(sparam, time);
                 var width = Width?.GetValue(sparam, time) ?? 1f;
                 var height = Height?.GetValue(sparam, time) ?? 1f;
 

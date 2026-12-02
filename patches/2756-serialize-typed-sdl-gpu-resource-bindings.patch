@@ -1,0 +1,705 @@
+--- a/src/LLShaderCompiler/ReflectedShader.cs
++++ b/src/LLShaderCompiler/ReflectedShader.cs
+@@ -1,6 +1,18 @@
+ namespace LLShaderCompiler;
+ 
+ public readonly record struct SpirvUniformBlock(uint DescriptorSet, uint Binding, uint SizeBytes);
++
++public enum SpirvResourceKind : byte
++{
++    Unknown,
++    SampledImage,
++    StorageImage,
++    StorageBuffer,
++    UniformBuffer,
++    SeparateImage,
++    SeparateSampler,
++    Unsupported
++}
+ 
+ public class ReflectedShader
+ {
+--- a/src/LLShaderCompiler/SpirvBindingCompactor.cs
++++ b/src/LLShaderCompiler/SpirvBindingCompactor.cs
+@@ -2,7 +2,8 @@
+ 
+ namespace LLShaderCompiler;
+ 
+-public readonly record struct SpirvBindingRemap(uint DescriptorSet, uint OriginalBinding, uint SdlBinding);
++public readonly record struct SpirvBindingRemap(uint DescriptorSet, uint OriginalBinding, uint SdlBinding,
++    SpirvResourceKind Kind = SpirvResourceKind.Unknown);
+ 
+ internal static class SpirvBindingCompactor
+ {
+@@ -13,7 +14,7 @@
+     private const ushort DecorationDescriptorSet = 34;
+ 
+     public static (byte[] Code, SpirvBindingRemap[] Bindings) Compact(byte[] code, string file,
+-        ShaderStage stage)
++        ShaderStage stage, IReadOnlyDictionary<uint, SpirvResourceKind>? resourceKinds = null)
+     {
+         if (code.Length < 20 || (code.Length & 3) != 0)
+             throw BindingError(file, stage, "Invalid SPIR-V module length");
+@@ -60,19 +61,28 @@
+ 
+         var resources = bindings
+             .Where(x => descriptorSets.ContainsKey(x.Key))
+-            .Select(x => (Id: x.Key, Set: descriptorSets[x.Key], Binding: x.Value))
++            .Select(x =>
++            {
++                var set = descriptorSets[x.Key];
++                var kind = resourceKinds != null && resourceKinds.TryGetValue(x.Key, out var reflectedKind)
++                    ? reflectedKind
++                    : SpirvResourceKind.Unsupported;
++                return (Id: x.Key, Set: set, Binding: x.Value, Kind: kind);
++            })
+             .ToArray();
+         var remaps = resources
+             .GroupBy(x => x.Set)
+-            .SelectMany(group => group.Select(x => x.Binding).Distinct().Order()
+-                .Select((binding, slot) => new SpirvBindingRemap(group.Key, binding, checked((uint)slot))))
++            .SelectMany(group => group.Select(x => (x.Binding, x.Kind)).Distinct()
++                .OrderBy(x => BindingOrder(x.Kind)).ThenBy(x => x.Binding)
++                .Select((resource, slot) => new SpirvBindingRemap(group.Key, resource.Binding,
++                    checked((uint)slot), resource.Kind)))
+             .OrderBy(x => x.DescriptorSet)
+             .ThenBy(x => x.OriginalBinding)
+             .ToArray();
+ 
+-        var compactSlots = remaps.ToDictionary(x => (x.DescriptorSet, x.OriginalBinding), x => x.SdlBinding);
++        var compactSlots = remaps.ToDictionary(x => (x.DescriptorSet, x.OriginalBinding, x.Kind), x => x.SdlBinding);
+         var compactById = resources.ToDictionary(x => x.Id,
+-            x => compactSlots[(x.Set, x.Binding)]);
++            x => compactSlots[(x.Set, x.Binding, x.Kind)]);
+         foreach (var (offset, wordCount) in instructionOffsets)
+         {
+             if ((ushort)words[offset] != OpDecorate || wordCount < 4 ||
+@@ -88,6 +98,15 @@
+         return (compactCode, remaps);
+     }
+ 
++    private static int BindingOrder(SpirvResourceKind kind) => kind switch
++    {
++        SpirvResourceKind.SampledImage or SpirvResourceKind.SeparateSampler => 0,
++        SpirvResourceKind.StorageImage or SpirvResourceKind.SeparateImage => 1,
++        SpirvResourceKind.StorageBuffer => 2,
++        SpirvResourceKind.UniformBuffer => 0,
++        _ => 3
++    };
++
+     private static ShaderCompilerException BindingError(string file, ShaderStage stage, string message) =>
+         new(ShaderError.SdlGpuBindingError, file, 0, 0,
+             $"Cannot compact {stage.ToString().ToLowerInvariant()} SPIR-V bindings for SDL_GPU: {message}");
+--- a/src/LLShaderCompiler/Translation/SpvcReflection.cs
++++ b/src/LLShaderCompiler/Translation/SpvcReflection.cs
+@@ -12,6 +12,24 @@
+             $"Expected {stage.ToString().ToLower()} descriptor set {expected} for '{Spvc.compiler_get_name(compiler, id)}', got {actual}.");
+     }
+ 
++    static unsafe void AddResourceKinds(spvc_compiler compiler, spvc_reflected_resource* resources,
++        nuint count, ShaderStage stage, uint expectedSet, SpirvResourceKind kind,
++        Dictionary<uint, SpirvResourceKind> kinds)
++    {
++        for (nuint i = 0; i < count; i++)
++        {
++            var resource = resources[i];
++            var set = Spvc.compiler_get_decoration(compiler, resource.id, SpvDecoration.SpvDecorationDescriptorSet);
++            if (set != expectedSet)
++                DescError(compiler, stage, resource.id, expectedSet, set);
++            var binding = Spvc.compiler_get_decoration(compiler, resource.id, SpvDecoration.SpvDecorationBinding);
++            if (kinds.TryGetValue(resource.id, out var existing) && existing != kind)
++                throw new ShaderCompilerException(ShaderError.InvalidDescriptorSet, "", 0, 0,
++                    $"SPIR-V resource {resource.id} has conflicting reflected resource types.");
++            kinds[resource.id] = kind;
++        }
++    }
++
+     public static GPUProgram ReflectProgram(byte[] vertex, byte[] fragment, string file = "")
+     {
+         return new GPUProgram(ReflectShader(vertex, ShaderStage.Vertex, file),
+@@ -24,6 +42,7 @@
+ 
+         uint textureSet = stage == ShaderStage.Fragment ? 2U : 0U;
+         uint uniformSet = stage == ShaderStage.Fragment ? 3U : 1U;
++        var resourceKinds = new Dictionary<uint, SpirvResourceKind>();
+ 
+         spvc_parsed_ir ir;
+         spvc_compiler compiler;
+@@ -41,6 +60,8 @@
+         nuint numTextureSamplers;
+         nuint numSeparateSamplers = 0;
+         RC(ctx, Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.SampledImage, &reflectedResources, &numTextureSamplers));
++        AddResourceKinds(compiler, reflectedResources, numTextureSamplers, stage, textureSet,
++            SpirvResourceKind.SampledImage, resourceKinds);
+ 
+         for (nuint i = 0; i < numTextureSamplers; i++)
+         {
+@@ -54,11 +75,15 @@
+         {
+             RC(ctx, Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.SeparateSamplers, &reflectedResources, &numSeparateSamplers));
+             numTextureSamplers = numSeparateSamplers;
++            AddResourceKinds(compiler, reflectedResources, numSeparateSamplers, stage, textureSet,
++                SpirvResourceKind.SeparateSampler, resourceKinds);
+         }
+ 
+ 
+         nuint numStorageTextures;
+         RC(ctx, Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.StorageImage, &reflectedResources, &numStorageTextures));
++        AddResourceKinds(compiler, reflectedResources, numStorageTextures, stage, textureSet,
++            SpirvResourceKind.StorageImage, resourceKinds);
+ 
+         for (nuint i = 0; i < numStorageTextures; i++)
+         {
+@@ -73,10 +98,14 @@
+         RC(ctx,
+             Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.SeparateImage, &reflectedResources,
+                 &numSeparateImages));
++        AddResourceKinds(compiler, reflectedResources, numSeparateImages, stage, textureSet,
++            SpirvResourceKind.SeparateImage, resourceKinds);
+         numStorageTextures += (numSeparateImages - numSeparateSamplers);
+ 
+         nuint numStorageBuffers;
+         RC(ctx, Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.StorageBuffer, &reflectedResources, &numStorageBuffers));
++        AddResourceKinds(compiler, reflectedResources, numStorageBuffers, stage, textureSet,
++            SpirvResourceKind.StorageBuffer, resourceKinds);
+ 
+         for (nuint i = 0; i < numStorageBuffers; i++)
+         {
+@@ -89,6 +118,8 @@
+ 
+         nuint numUniformBuffers;
+         RC(ctx, Spvc.resources_get_resource_list_for_type(resources, spvc_resource_type.UniformBuffer, &reflectedResources, &numUniformBuffers));
++        AddResourceKinds(compiler, reflectedResources, numUniformBuffers, stage, uniformSet,
++            SpirvResourceKind.UniformBuffer, resourceKinds);
+ 
+         var uniformBlocks = new SpirvUniformBlock[checked((int)numUniformBuffers)];
+         for (nuint i = 0; i < numUniformBuffers; i++)
+@@ -111,7 +142,7 @@
+             uniformBlocks[checked((int)i)] = new SpirvUniformBlock(set, binding, (uint)alignedSize);
+         }
+ 
+-        var compacted = SpirvBindingCompactor.Compact(spirv, file, stage);
++        var compacted = SpirvBindingCompactor.Compact(spirv, file, stage, resourceKinds);
+         return new ReflectedShader("main", spirv)
+         {
+             NumSamplers = checked((uint)numTextureSamplers),
+--- a/src/LLShaderCompiler/ShaderBundleWriter.cs
++++ b/src/LLShaderCompiler/ShaderBundleWriter.cs
+@@ -18,7 +18,7 @@
+ public class ShaderBundleWriter
+ {
+     private const uint BUNDLE_FORMAT_VERSION = 1;
+-    private const uint SHADER_FORMAT_VERSION = 3;
++    private const uint SHADER_FORMAT_VERSION = 4;
+ 
+     public static void Write(Stream outStream, ShaderBundle bundle)
+     {
+@@ -172,6 +172,7 @@
+             WriteVarUInt32(writer, remap.DescriptorSet);
+             WriteVarUInt32(writer, remap.OriginalBinding);
+             WriteVarUInt32(writer, remap.SdlBinding);
++            WriteVarUInt32(writer, (uint)remap.Kind);
+         }
+         IReadOnlyList<SpirvUniformBlock> uniformBlocks = includeSdlGpuBindings
+             ? shader.SdlGpuUniformBlocks
+--- a/src/LibreLancer.Base/Graphics/ShaderBytecodes.cs
++++ b/src/LibreLancer.Base/Graphics/ShaderBytecodes.cs
+@@ -22,7 +22,7 @@
+         var header = MemoryMarshal.Cast<byte, ShaderHeader>(shader.Slice(0, sizeof(ShaderHeader)));
+         if (header[0].Magic != SIGNATURE)
+             throw new FormatException("Byte array is not shader");
+-        if(header[0].Version is not (1 or 2 or 3))
++        if(header[0].Version is not (1 or 2 or 3 or 4))
+             throw new FormatException($"Unsupported shader version {header[0].Version}");
+         return ref header.GetPinnableReference();
+     }
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs
+@@ -7,8 +7,22 @@
+ 
+ namespace LibreLancer.Graphics.Backends.SDL3Gpu;
+ 
+-internal readonly record struct SDL3GpuBindingRemap(uint DescriptorSet, uint OriginalBinding, uint SdlBinding);
++internal enum SDL3GpuResourceKind : byte
++{
++    Unknown,
++    SampledImage,
++    StorageImage,
++    StorageBuffer,
++    UniformBuffer,
++    SeparateImage,
++    SeparateSampler,
++    Unsupported
++}
++
++internal readonly record struct SDL3GpuBindingRemap(uint DescriptorSet, uint OriginalBinding, uint SdlBinding,
++    SDL3GpuResourceKind Kind);
+ internal readonly record struct SDL3GpuSamplerResource(uint OriginalBinding, IntPtr Texture, IntPtr Sampler);
++internal readonly record struct SDL3GpuStorageResource(uint OriginalBinding, IntPtr Handle);
+ internal readonly record struct SDL3GpuUniformBlockBinding(uint DescriptorSet, uint OriginalBinding,
+     uint SdlBinding, uint SizeBytes);
+ 
+@@ -28,17 +42,18 @@
+     {
+         var hasBindingMap = ShaderBytecodes.GetVersion(shaderBytes) >= 2;
+         var hasUniformBlocks = ShaderBytecodes.GetVersion(shaderBytes) >= 3;
++        var hasResourceKinds = ShaderBytecodes.GetVersion(shaderBytes) >= 4;
+         var program = ShaderBytecodes.GetSPIRV(shaderBytes);
+         var offset = 0;
+-        var vertex = ReadStage(program, ref offset, hasBindingMap, hasUniformBlocks);
+-        var fragment = ReadStage(program, ref offset, hasBindingMap, hasUniformBlocks);
++        var vertex = ReadStage(program, ref offset, hasBindingMap, hasUniformBlocks, hasResourceKinds);
++        var fragment = ReadStage(program, ref offset, hasBindingMap, hasUniformBlocks, hasResourceKinds);
+         if (offset != program.Length)
+             throw new InvalidDataException("Unexpected trailing data in SDL_GPU shader program.");
+ 
+         if (hasBindingMap)
+         {
+-            ValidateBindingRemaps(vertex);
+-            ValidateBindingRemaps(fragment);
++            ValidateBindingRemaps(vertex, hasResourceKinds);
++            ValidateBindingRemaps(fragment, hasResourceKinds);
+         }
+         if (hasUniformBlocks)
+         {
+@@ -50,7 +65,7 @@
+     }
+ 
+     private static SDL3GpuCompiledStage ReadStage(ReadOnlySpan<byte> program, ref int offset, bool hasBindingMap,
+-        bool hasUniformBlocks)
++        bool hasUniformBlocks, bool hasResourceKinds)
+     {
+         var samplers = ReadVarUInt32(program, ref offset);
+         var storageTextures = ReadVarUInt32(program, ref offset);
+@@ -63,10 +78,15 @@
+         var bindingRemaps = new SDL3GpuBindingRemap[bindingCount];
+         for (var i = 0; i < bindingRemaps.Length; i++)
+         {
+-            bindingRemaps[i] = new SDL3GpuBindingRemap(
+-                ReadVarUInt32(program, ref offset),
+-                ReadVarUInt32(program, ref offset),
+-                ReadVarUInt32(program, ref offset));
++            var descriptorSet = ReadVarUInt32(program, ref offset);
++            var originalBinding = ReadVarUInt32(program, ref offset);
++            var sdlBinding = ReadVarUInt32(program, ref offset);
++            var kind = hasResourceKinds
++                ? (SDL3GpuResourceKind)ReadVarUInt32(program, ref offset)
++                : SDL3GpuResourceKind.Unknown;
++            if (!Enum.IsDefined(kind) || (hasResourceKinds && kind == SDL3GpuResourceKind.Unknown))
++                throw new InvalidDataException("SDL_GPU shader binding metadata has an unknown resource kind.");
++            bindingRemaps[i] = new SDL3GpuBindingRemap(descriptorSet, originalBinding, sdlBinding, kind);
+         }
+ 
+         var uniformBlockCount = hasUniformBlocks ? checked((int)ReadVarUInt32(program, ref offset)) : 0;
+@@ -117,7 +137,7 @@
+         }
+     }
+ 
+-    private static void ValidateBindingRemaps(SDL3GpuCompiledStage stage)
++    private static void ValidateBindingRemaps(SDL3GpuCompiledStage stage, bool hasResourceKinds)
+     {
+         if (stage.Code.Length < 20 || (stage.Code.Length & 3) != 0 ||
+             BinaryPrimitives.ReadUInt32LittleEndian(stage.Code) != 0x07230203)
+@@ -157,10 +177,10 @@
+         if (actualBindings.Count != stage.BindingRemaps.Length)
+             throw new InvalidDataException("SDL_GPU shader binding map does not cover every SPIR-V descriptor.");
+ 
+-        var remappedBindings = new System.Collections.Generic.HashSet<(uint Set, uint Original)>();
++        var remappedBindings = new System.Collections.Generic.HashSet<(uint Set, uint Original, SDL3GpuResourceKind Kind)>();
+         foreach (var group in stage.BindingRemaps.GroupBy(x => x.DescriptorSet))
+         {
+-            var ordered = group.OrderBy(x => x.SdlBinding).ToArray();
++            var ordered = group.OrderBy(x => BindingOrder(x.Kind)).ThenBy(x => x.OriginalBinding).ToArray();
+             for (var i = 0; i < ordered.Length; i++)
+             {
+                 var remap = ordered[i];
+@@ -168,11 +188,22 @@
+                     throw new InvalidDataException($"SDL_GPU descriptor set {group.Key} is not compact.");
+                 if (!actualBindings.Contains((remap.DescriptorSet, remap.SdlBinding)))
+                     throw new InvalidDataException("SDL_GPU shader binding map refers to a missing compact SPIR-V binding.");
+-                if (!remappedBindings.Add((remap.DescriptorSet, remap.OriginalBinding)))
++                if (!remappedBindings.Add((remap.DescriptorSet, remap.OriginalBinding, remap.Kind)))
+                     throw new InvalidDataException("SDL_GPU shader binding map contains a duplicate original binding.");
++                if (hasResourceKinds && remap.Kind == SDL3GpuResourceKind.Unknown)
++                    throw new InvalidDataException("SDL_GPU shader binding map omits a descriptor resource kind.");
+             }
+         }
+     }
++
++    private static int BindingOrder(SDL3GpuResourceKind kind) => kind switch
++    {
++        SDL3GpuResourceKind.SampledImage or SDL3GpuResourceKind.SeparateSampler => 0,
++        SDL3GpuResourceKind.StorageImage or SDL3GpuResourceKind.SeparateImage => 1,
++        SDL3GpuResourceKind.StorageBuffer => 2,
++        SDL3GpuResourceKind.UniformBuffer => 0,
++        _ => 3
++    };
+ 
+     private static uint ReadVarUInt32(ReadOnlySpan<byte> data, ref int offset)
+     {
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Generic;
+ using System.Linq;
+ using System.Text;
+ using LibreLancer.Graphics.Backends;
+@@ -27,7 +28,8 @@
+     public int FragmentSamplerCount => checked((int)FragmentStage.Samplers);
+ 
+     public bool HasFragmentSamplerBinding(uint originalBinding) =>
+-        FragmentStage.BindingRemaps.Any(x => x.DescriptorSet == 2 && x.OriginalBinding == originalBinding);
++        FragmentStage.BindingRemaps.Any(x => x.DescriptorSet == 2 && x.Kind == SDL3GpuResourceKind.SampledImage &&
++                                             x.OriginalBinding == originalBinding);
+ 
+     public SDL3GpuShader(IntPtr device, SDL3GpuShaderProgram program, SDL3GpuWorkQueue workQueue)
+     {
+@@ -100,18 +102,15 @@
+         ReadOnlySpan<SDL3GpuSamplerResource> resources)
+     {
+         ArgumentNullException.ThrowIfNull(pass);
+-        var remaps = stage.BindingRemaps.Where(x => x.DescriptorSet == descriptorSet)
++        var remaps = stage.BindingRemaps.Where(x => x.DescriptorSet == descriptorSet &&
++                                                     x.Kind == SDL3GpuResourceKind.SampledImage)
+             .OrderBy(x => x.SdlBinding).ToArray();
+         if ((uint)remaps.Length != stage.Samplers)
+-            throw new NotSupportedException("SDL_GPU sampler binding requires a descriptor set containing only samplers; mixed resource sets need typed shader metadata.");
++            throw new NotSupportedException("SDL_GPU sampler count does not match typed sampled-image bindings; separate image/sampler descriptors are not supported.");
+         if (resources.Length != remaps.Length)
+             throw new ArgumentException($"Shader expects {remaps.Length} sampler resources, received {resources.Length}.", nameof(resources));
+-        for (var i = 0; i < remaps.Length; i++)
+-            if (remaps[i].SdlBinding != (uint)i)
+-                throw new InvalidOperationException("SDL_GPU sampler slots must be compact and ordered from zero.");
+-
+-        var bindings = new SDL3.SDL_GPUTextureSamplerBinding[remaps.Length];
+-        var assigned = new bool[remaps.Length];
++
++        var assigned = new HashSet<uint>();
+         foreach (var resource in resources)
+         {
+             if (resource.Texture == IntPtr.Zero || resource.Sampler == IntPtr.Zero)
+@@ -119,27 +118,74 @@
+             var index = Array.FindIndex(remaps, x => x.OriginalBinding == resource.OriginalBinding);
+             if (index < 0)
+                 throw new ArgumentException($"Shader has no sampler at original binding {resource.OriginalBinding}.", nameof(resources));
+-            var slot = checked((int)remaps[index].SdlBinding);
+-            if ((uint)slot >= (uint)assigned.Length)
+-                throw new InvalidOperationException($"Shader sampler slot {slot} is outside its declared sampler count.");
+-            if (assigned[slot])
++            var remap = remaps[index];
++            if (!assigned.Add(remap.SdlBinding))
+                 throw new ArgumentException($"Sampler binding {resource.OriginalBinding} was provided more than once.", nameof(resources));
+-            bindings[slot] = new SDL3.SDL_GPUTextureSamplerBinding
++            var binding = new SDL3.SDL_GPUTextureSamplerBinding
+             {
+                 texture = resource.Texture,
+                 sampler = resource.Sampler
+             };
+-            assigned[slot] = true;
+-        }
+-
+-        if (assigned.Any(x => !x))
++            if (descriptorSet == 2)
++                pass.BindFragmentSampler(remap.SdlBinding, in binding);
++            else
++                pass.BindVertexSampler(remap.SdlBinding, in binding);
++        }
++
++        if (assigned.Count != remaps.Length)
+             throw new ArgumentException("One or more shader sampler bindings were not provided.", nameof(resources));
+-        if (bindings.Length == 0)
+-            return;
+-        if (descriptorSet == 2)
+-            pass.BindFragmentSamplers(0, bindings);
+-        else
+-            pass.BindVertexSamplers(0, bindings);
++    }
++
++    public void BindVertexStorageBuffers(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuStorageResource> resources) =>
++        BindStorageResources(pass, VertexStage, 0, SDL3GpuResourceKind.StorageBuffer,
++            VertexStage.StorageBuffers, resources);
++
++    public void BindFragmentStorageBuffers(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuStorageResource> resources) =>
++        BindStorageResources(pass, FragmentStage, 2, SDL3GpuResourceKind.StorageBuffer,
++            FragmentStage.StorageBuffers, resources);
++
++    public void BindVertexStorageTextures(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuStorageResource> resources) =>
++        BindStorageResources(pass, VertexStage, 0, SDL3GpuResourceKind.StorageImage,
++            null, resources);
++
++    public void BindFragmentStorageTextures(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuStorageResource> resources) =>
++        BindStorageResources(pass, FragmentStage, 2, SDL3GpuResourceKind.StorageImage,
++            null, resources);
++
++    private static void BindStorageResources(SDL3GpuRenderPass pass, SDL3GpuCompiledStage stage,
++        uint descriptorSet, SDL3GpuResourceKind kind, uint? expectedCount,
++        ReadOnlySpan<SDL3GpuStorageResource> resources)
++    {
++        ArgumentNullException.ThrowIfNull(pass);
++        var remaps = stage.BindingRemaps.Where(x => x.DescriptorSet == descriptorSet && x.Kind == kind)
++            .OrderBy(x => x.SdlBinding).ToArray();
++        if (expectedCount.HasValue && (uint)remaps.Length != expectedCount.Value)
++            throw new InvalidOperationException($"Shader declares {expectedCount.Value} {kind} resources but its typed binding map contains {remaps.Length}.");
++        if (resources.Length != remaps.Length)
++            throw new ArgumentException($"Shader expects {remaps.Length} {kind} resources, received {resources.Length}.", nameof(resources));
++
++        var assigned = new HashSet<uint>();
++        foreach (var resource in resources)
++        {
++            if (resource.Handle == IntPtr.Zero)
++                throw new ArgumentException($"SDL_GPU {kind} resources require a non-null handle.", nameof(resources));
++            var index = Array.FindIndex(remaps, x => x.OriginalBinding == resource.OriginalBinding);
++            if (index < 0)
++                throw new ArgumentException($"Shader has no {kind} resource at original binding {resource.OriginalBinding}.", nameof(resources));
++            var slot = remaps[index].SdlBinding;
++            if (!assigned.Add(slot))
++                throw new ArgumentException($"{kind} binding {resource.OriginalBinding} was provided more than once.", nameof(resources));
++            switch (kind, descriptorSet)
++            {
++                case (SDL3GpuResourceKind.StorageBuffer, 0): pass.BindVertexStorageBuffer(slot, resource.Handle); break;
++                case (SDL3GpuResourceKind.StorageBuffer, 2): pass.BindFragmentStorageBuffer(slot, resource.Handle); break;
++                case (SDL3GpuResourceKind.StorageImage, 0): pass.BindVertexStorageTexture(slot, resource.Handle); break;
++                case (SDL3GpuResourceKind.StorageImage, 2): pass.BindFragmentStorageTexture(slot, resource.Handle); break;
++                default: throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unsupported SDL_GPU resource set.");
++            }
++        }
++        if (assigned.Count != remaps.Length)
++            throw new ArgumentException($"One or more {kind} resources were not provided.", nameof(resources));
+     }
+ 
+     public void Dispose()
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderPass.cs
+@@ -109,17 +109,59 @@
+     public void BindFragmentSamplers(uint firstSlot, Span<SDL3.SDL_GPUTextureSamplerBinding> bindings) =>
+         SDL3.SDL_BindGPUFragmentSamplers(Handle, firstSlot, bindings, (uint)bindings.Length);
+ 
++    public void BindVertexSampler(uint slot, in SDL3.SDL_GPUTextureSamplerBinding binding)
++    {
++        Span<SDL3.SDL_GPUTextureSamplerBinding> one = stackalloc SDL3.SDL_GPUTextureSamplerBinding[1];
++        one[0] = binding;
++        SDL3.SDL_BindGPUVertexSamplers(Handle, slot, one, 1);
++    }
++
++    public void BindFragmentSampler(uint slot, in SDL3.SDL_GPUTextureSamplerBinding binding)
++    {
++        Span<SDL3.SDL_GPUTextureSamplerBinding> one = stackalloc SDL3.SDL_GPUTextureSamplerBinding[1];
++        one[0] = binding;
++        SDL3.SDL_BindGPUFragmentSamplers(Handle, slot, one, 1);
++    }
++
+     public void BindVertexStorageBuffers(uint firstSlot, Span<IntPtr> buffers) =>
+         SDL3.SDL_BindGPUVertexStorageBuffers(Handle, firstSlot, buffers, (uint)buffers.Length);
+ 
+     public void BindFragmentStorageBuffers(uint firstSlot, Span<IntPtr> buffers) =>
+         SDL3.SDL_BindGPUFragmentStorageBuffers(Handle, firstSlot, buffers, (uint)buffers.Length);
+ 
++    public void BindVertexStorageBuffer(uint slot, IntPtr buffer)
++    {
++        Span<IntPtr> one = stackalloc IntPtr[1];
++        one[0] = buffer;
++        SDL3.SDL_BindGPUVertexStorageBuffers(Handle, slot, one, 1);
++    }
++
++    public void BindFragmentStorageBuffer(uint slot, IntPtr buffer)
++    {
++        Span<IntPtr> one = stackalloc IntPtr[1];
++        one[0] = buffer;
++        SDL3.SDL_BindGPUFragmentStorageBuffers(Handle, slot, one, 1);
++    }
++
+     public void BindVertexStorageTextures(uint firstSlot, Span<IntPtr> textures) =>
+         SDL3.SDL_BindGPUVertexStorageTextures(Handle, firstSlot, textures, (uint)textures.Length);
+ 
+     public void BindFragmentStorageTextures(uint firstSlot, Span<IntPtr> textures) =>
+         SDL3.SDL_BindGPUFragmentStorageTextures(Handle, firstSlot, textures, (uint)textures.Length);
++
++    public void BindVertexStorageTexture(uint slot, IntPtr texture)
++    {
++        Span<IntPtr> one = stackalloc IntPtr[1];
++        one[0] = texture;
++        SDL3.SDL_BindGPUVertexStorageTextures(Handle, slot, one, 1);
++    }
++
++    public void BindFragmentStorageTexture(uint slot, IntPtr texture)
++    {
++        Span<IntPtr> one = stackalloc IntPtr[1];
++        one[0] = texture;
++        SDL3.SDL_BindGPUFragmentStorageTextures(Handle, slot, one, 1);
++    }
+ 
+     public void Draw(uint vertexCount, uint instanceCount = 1, uint firstVertex = 0, uint firstInstance = 0) =>
+         SDL3.SDL_DrawGPUPrimitives(Handle, vertexCount, instanceCount, firstVertex, firstInstance);
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -593,8 +593,6 @@
+         SDL3GpuShader? pbrShaderOwner = null;
+         SDL3GpuShader? shadowPbrShaderOwner = null;
+         SDL3GpuShader? alphaCasterShaderOwner = null;
+-        uint pbrBoneStorageSlot = 0;
+-        uint shadowPbrBoneStorageSlot = 0;
+ 
+         SDL3GpuBuffer? vertexBufferOwner = null;
+         SDL3GpuBuffer? copyVertexBufferOwner = null;
+@@ -672,22 +670,19 @@
+             var surfaceFeatures = (realNormalDds != null ? 1u : 0u) |
+                                   (realMetallicDds != null ? 1u << 1 : 0u) |
+                                   (realRoughnessDds != null ? 1u << 2 : 0u);
+-            var pbrShaders = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures, gpuWorkQueue!, skinnedDfm);
+-            pbrShaderOwner = pbrShaders.Shader;
++            pbrShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures,
++                gpuWorkQueue!, skinnedDfm);
+             pbrVertexShader = pbrShaderOwner.VertexHandle;
+             pbrFragmentShader = pbrShaderOwner.FragmentHandle;
+-            pbrBoneStorageSlot = pbrShaders.BoneStorageSlot;
+-            var shadowPbrShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8), gpuWorkQueue!, skinnedDfm);
+-            shadowPbrShaderOwner = shadowPbrShaders.Shader;
++            shadowPbrShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8),
++                gpuWorkQueue!, skinnedDfm);
+             shadowPbrVertexShader = shadowPbrShaderOwner.VertexHandle;
+             shadowPbrFragmentShader = shadowPbrShaderOwner.FragmentHandle;
+-            shadowPbrBoneStorageSlot = shadowPbrShaders.BoneStorageSlot;
+             var uploads = new SDL3GpuUploadBatch(device);
+             uploadBatch = uploads;
+             if (testPbrAlphaShadow)
+             {
+-                var alphaCasterShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 7), gpuWorkQueue!);
+-                alphaCasterShaderOwner = alphaCasterShaders.Shader;
++                alphaCasterShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | (1u << 7), gpuWorkQueue!);
+                 alphaCasterVertexShader = alphaCasterShaderOwner.VertexHandle;
+                 alphaCasterFragmentShader = alphaCasterShaderOwner.FragmentHandle;
+                 (alphaCutoutTexture, alphaCutoutUploadBuffer) = CreatePbrDiffuseTexture(device, uploads, alphaCutout: true);
+@@ -944,7 +939,7 @@
+                 alphaTest: realMaterialAlphaTest,
+                 realIndexBuffer: realVmeshVertices == null ? IntPtr.Zero : indexBuffer,
+                 realIndexCount: realVmeshIndexCount, realBaseVertex: realVmeshBaseVertex,
+-                boneStorageBuffer: boneStorageBuffer, boneStorageSlot: pbrBoneStorageSlot,
++                boneStorageBuffer: boneStorageBuffer,
+                 realVertexCount: skinnedDfm ? skinnedVertexCount : 0,
+                 worldMatrix: skinnedDfm ? skinnedWorld : null,
+                 normalMatrix: skinnedDfm ? skinnedNormalMatrix : null,
+@@ -982,7 +977,7 @@
+                     alphaTest: realMaterialAlphaTest,
+                     realIndexBuffer: realVmeshVertices == null ? IntPtr.Zero : indexBuffer,
+                     realIndexCount: realVmeshIndexCount, realBaseVertex: realVmeshBaseVertex,
+-                    boneStorageBuffer: boneStorageBuffer, boneStorageSlot: shadowPbrBoneStorageSlot,
++                    boneStorageBuffer: boneStorageBuffer,
+                     realVertexCount: skinnedDfm ? skinnedVertexCount : 0,
+                     worldMatrix: skinnedDfm ? skinnedWorld : null,
+                     normalMatrix: skinnedDfm ? skinnedNormalMatrix : null,
+@@ -995,7 +990,7 @@
+                     alphaTest: realMaterialAlphaTest,
+                     realIndexBuffer: realVmeshVertices == null ? IntPtr.Zero : indexBuffer,
+                     realIndexCount: realVmeshIndexCount, realBaseVertex: realVmeshBaseVertex,
+-                    boneStorageBuffer: boneStorageBuffer, boneStorageSlot: shadowPbrBoneStorageSlot,
++                    boneStorageBuffer: boneStorageBuffer,
+                     realVertexCount: skinnedDfm ? skinnedVertexCount : 0,
+                     worldMatrix: skinnedDfm ? skinnedWorld : null,
+                     normalMatrix: skinnedDfm ? skinnedNormalMatrix : null,
+@@ -1654,8 +1649,8 @@
+         }
+     }
+ 
+-    private static (SDL3GpuShader Shader, uint BoneStorageSlot)
+-        CreateProductionPbrShaders(IntPtr device, uint features, SDL3GpuWorkQueue workQueue, bool skinned = false)
++    private static SDL3GpuShader CreateProductionPbrShaders(IntPtr device, uint features,
++        SDL3GpuWorkQueue workQueue, bool skinned = false)
+     {
+         var gameAssembly = Assembly.Load("LibreLancer");
+         var bundleName = skinned ? "PBR_Skinned.bin" : "PBR.bin";
+@@ -1687,15 +1682,17 @@
+                               $"vertex uniform blocks={string.Join(',', vertex.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.VertexUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+                               $"fragment uniform blocks={string.Join(',', fragment.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.FragmentUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+                               $"fragment binding map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}"))}.");
+-            var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2).ToArray();
++            var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2 &&
++                                                                     x.Kind == SDL3GpuResourceKind.SampledImage).ToArray();
+             if (samplerBindings.Length != fragment.Samplers)
+                 throw new InvalidDataException("Production PBR fragment sampler binding map has an unexpected size.");
+             var boneSlots = skinned
+-                ? vertex.BindingRemaps.Where(x => x.DescriptorSet == 0 && x.OriginalBinding == 9).ToArray()
++                ? vertex.BindingRemaps.Where(x => x.DescriptorSet == 0 && x.OriginalBinding == 9 &&
++                                                   x.Kind == SDL3GpuResourceKind.StorageBuffer).ToArray()
+                 : [];
+-            if (skinned && (vertex.StorageBuffers != 1 || boneSlots.Length != 1 || boneSlots[0].SdlBinding != 0))
++            if (skinned && (vertex.StorageBuffers != 1 || boneSlots.Length != 1))
+                 throw new InvalidDataException("Production PBR_Skinned bone storage binding does not match the SDL_GPU slot contract.");
+-            return (shader, boneSlots.Length == 1 ? boneSlots[0].SdlBinding : 0);
++            return shader;
+         }
+         catch
+         {
+@@ -1715,7 +1712,7 @@
+         bool alphaTest = false, IntPtr depthStencilTexture = default, float shadowTexelSize = 0.25f,
+         float opacity = 1.0f,
+         IntPtr realIndexBuffer = default, uint realIndexCount = 0, int realBaseVertex = 3,
+-        IntPtr boneStorageBuffer = default, uint boneStorageSlot = 0, uint realVertexCount = 0,
++        IntPtr boneStorageBuffer = default, uint realVertexCount = 0,
+         Matrix4x4? worldMatrix = null, Matrix4x4? normalMatrix = null, float viewportY = -1.0f,
+         float viewportSize = 0.25f, bool outputIsSrgb = false)
+     {
+@@ -1872,9 +1869,9 @@
+             passEncoder.BindVertexBuffers(0, vertices);
+             if (boneStorageBuffer != IntPtr.Zero)
+             {
+-                Span<IntPtr> bones = stackalloc IntPtr[1];
+-                bones[0] = boneStorageBuffer;
+-                passEncoder.BindVertexStorageBuffers(boneStorageSlot, bones);
++                Span<SDL3GpuStorageResource> bones = stackalloc SDL3GpuStorageResource[1];
++                bones[0] = new SDL3GpuStorageResource(9, boneStorageBuffer);
++                shader.BindVertexStorageBuffers(passEncoder, bones);
+             }
+             if (realIndexBuffer != IntPtr.Zero)
+             {
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Mixed descriptor sets still need resource-kind metadata, and live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Patch 2756 records each descriptor resource kind in shader bundle format 4, compacts colliding source bindings by type, and resolves sampled-image and storage resource bindings from reflection. A clean Release build regenerated 3,519 shader programs, and a bundle audit parsed every v4 payload with compact per-set slots. Separate image/sampler resources are represented in metadata; direct binding for those resource forms and live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -686,3 +686,8 @@
+ | 2749 | Cache and push size-aware SDL_GPU uniform blocks |
+ | 2750 | Implement SDL_GPU IShader ownership and uniform pushes |
+ | 2751 | Own SDL_GPU graphics pipelines through queue retirement |
++| 2752 | Translate SDL_GPU graphics state |
++| 2753 | Cache SDL_GPU graphics pipelines |
++| 2754 | Record SDL_GPU render passes |
++| 2755 | Bind SDL_GPU samplers by reflection |
++| 2756 | Serialize typed SDL_GPU resource bindings |
+--- a/patches/series
++++ b/patches/series
+@@ -598,3 +598,4 @@
+ client 2753-cache-sdl-gpu-graphics-pipelines.patch
+ client 2754-record-sdl-gpu-render-passes.patch
+ client 2755-bind-sdl-gpu-samplers-by-reflection.patch
++client 2756-serialize-typed-sdl-gpu-resource-bindings.patch
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -24,9 +24,9 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; version 4 also carries resource kinds, and a clean Release build regenerated 3,519 shader programs whose compact descriptor metadata passed a full bundle audit; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. `SDL3GpuRenderPass` caches dynamic viewport/scissor values and pipeline binds. Stencil, target transitions and full `IRenderContext.ApplyState` remain. |
+-| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. This mapping supports sampler-only descriptor sets; typed metadata for mixed sampler/storage sets and generic resource application remains. Uniform data is pushed before pass begin. Frame command-buffer integration, resolve/copy and presentation remain. |
++| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. The binding map includes resource kinds and supports resolving sampled-image and storage bindings within mixed descriptor sets; generic resource application remains. Uniform data is pushed before pass begin. Frame command-buffer integration, resolve/copy and presentation remain. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+ 
+@@ -46,9 +46,7 @@
+ 5. Compare feature/capability behavior with OpenGL and keep SDL_GPU opt-in until
+    scene, UI, effects, resize and shutdown paths pass on more than one driver.
+ 
+-The next coding slice is shader resource binding and per-draw uniform/state
+-application through the pass wrapper, followed by wiring the renderer's real
+-frame and target lifetimes. Backend startup selection still waits on these
++The next coding slice is applying the reflected shader resources and per-draw state through the pass wrapper, followed by wiring the renderer's real frame, render-target and presentation lifetimes. Backend startup selection still waits on these
+ contracts. This audit does not establish live SDL_GPU game rendering.
+ 
+ ## Evidence and limits

@@ -11,9 +11,11 @@ using LibreLancer.Data.Schema.Equipment;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Interface;
 using LibreLancer.Infocards;
+using LibreLancer.Net.Protocol;
 using LibreLancer.Server;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 using WattleScript.Interpreter;
 
 namespace LibreLancer.Client
@@ -21,6 +23,8 @@ namespace LibreLancer.Client
     [WattleScriptUserData]
     public class Trader(CGameSession session)
     {
+        public bool DynamicMarketV1Enabled => session.DynamicMarketV1Enabled;
+
         private static Dictionary<string, Func<Equipment, bool>> filters = new();
         private Closure? handler;
 
@@ -130,7 +134,7 @@ namespace LibreLancer.Client
             var refireDelay = 0f;
             var powerUsage = 0f;
             Motor? motor = null;
-            //Do not confuse, this is building the equipment stats infocard line by line here, because its not like ships which are 
+            //Do not confuse, this is building the equipment stats infocard line by line here, because its not like ships which are
             //defined on the dlls, equipment is defined in game data and must be built.
             switch (equipment)
             {
@@ -178,7 +182,7 @@ namespace LibreLancer.Client
                 weaponClass = hpType.Class;
             }
 
-            var range = MissileLauncherComponent.CalculateRange(lifetime, muzzleVelocity, motor);
+            var range = MissileLauncher.CalculateRange(lifetime, muzzleVelocity, motor);
             var labels = new[]
             {
                 "Stats",
@@ -234,6 +238,58 @@ namespace LibreLancer.Client
             filters["ammo"] = AmmoFilter;
             filters["external"] = ExternalFilter;
             filters["internal"] = InternalFilter;
+        }
+
+        public void ReadMarketQuote(string good, int count, bool sell, int slotId, Closure onComplete)
+        {
+            if (!session.DynamicMarketV1Enabled || string.IsNullOrWhiteSpace(good) || count <= 0)
+            {
+                session.EnqueueAction(() => onComplete.Call((object?)null));
+                return;
+            }
+
+            session.BaseRpc.ReadDynamicMarketQuoteV1(good, count, sell, slotId).ContinueWith(task =>
+            {
+                var quote = task.IsCompletedSuccessfully ? task.Result : null;
+                session.EnqueueAction(() => onComplete.Call(quote));
+            });
+        }
+
+        public bool IsMarketQuoteValid(NetMarketQuoteV1? quote, string? good, int count, bool sell) =>
+            !string.IsNullOrWhiteSpace(good) && quote?.IsFor(good, count, sell) == true;
+
+        public long GetMarketQuoteUnitPrice(NetMarketQuoteV1 quote) => quote.QuoteUnitPrice;
+
+        public long GetMarketQuoteTotalPrice(NetMarketQuoteV1 quote) => quote.TotalPrice;
+
+        public void BuyQuoted(string good, int count, NetMarketQuoteV1 quote, Closure onComplete)
+        {
+            if (!IsMarketQuoteValid(quote, good, count, sell: false))
+            {
+                session.EnqueueAction(() => onComplete.Call(false));
+                return;
+            }
+
+            session.BaseRpc.PurchaseGoodV1(good, count, quote).ContinueWith(task =>
+            {
+                var committed = task.IsCompletedSuccessfully && task.Result;
+                session.EnqueueAction(() => onComplete.Call(committed));
+            });
+        }
+
+        public void SellQuoted(UIInventoryItem item, int count, NetMarketQuoteV1 quote, Closure onComplete)
+        {
+            if (item is null || !IsMarketQuoteValid(quote, item.Good, count, sell: true))
+            {
+                session.EnqueueAction(() => onComplete.Call(false));
+                return;
+            }
+
+            session.BaseRpc.SellGoodV1(item.ID, count, quote).ContinueWith(task =>
+            {
+                var committed = task.IsCompletedSuccessfully && task.Result;
+                session.EnqueueAction(() => onComplete.Call(committed));
+            });
         }
 
         public void Buy(string good, int count, Closure onSuccess)
@@ -434,21 +490,16 @@ namespace LibreLancer.Client
                     continue;
                 }
 
-                var price = GetPrice(g);
-                var rank = "neutral";
-                if (g.Ini.BadBuyPrice != 0 && price >= g.Ini.BadBuyPrice * g.Ini.Price)
+                var price = session.DynamicMarketV1Enabled ? 0 : GetPrice(g);
+                string? rank = session.DynamicMarketV1Enabled ? null : "neutral";
+                if (!session.DynamicMarketV1Enabled)
                 {
-                    rank = "bad";
-                }
-
-                if (g.Ini.GoodBuyPrice != 0 && price <= g.Ini.GoodBuyPrice * g.Ini.Price)
-                {
-                    rank = "good";
-                }
-
-                if (g.Ini.BadBuyPrice == 0 && g.Ini.GoodBuyPrice == 0)
-                {
-                    rank = null;
+                    if (g.Ini.BadBuyPrice != 0 && price >= g.Ini.BadBuyPrice * g.Ini.Price)
+                        rank = "bad";
+                    if (g.Ini.GoodBuyPrice != 0 && price <= g.Ini.GoodBuyPrice * g.Ini.Price)
+                        rank = "good";
+                    if (g.Ini.BadBuyPrice == 0 && g.Ini.GoodBuyPrice == 0)
+                        rank = null;
                 }
 
                 traderGoods.Add(new UIInventoryItem()
@@ -578,7 +629,9 @@ namespace LibreLancer.Client
             {
                 return 0;
             }
-            var maxAmount = (int) Math.Floor(session.Credits / item.Price);
+            var maxAmount = session.DynamicMarketV1Enabled
+                ? (int)LancerNexus.Protocol.MarketTradeEventV1.MaximumQuantity
+                : (int)Math.Floor(session.Credits / item.Price);
             var canAutoMountSingle = !string.IsNullOrWhiteSpace(item.Equipment.HpType) &&
                 CargoUtilities.CompatibleHardpoints(session.PlayerShip!, session.Game.GameData.Items.Ini.HpTypes,
                         item.Equipment.HpType)
@@ -656,7 +709,7 @@ namespace LibreLancer.Client
                         ui.IdsName = equip.IdsName;
                         ui.Volume = equip.Volume;
                         ui.Equipment = equip;
-                        ui.Price = GetPrice(equip.Good);
+                        ui.Price = session.DynamicMarketV1Enabled ? 0 : GetPrice(equip.Good);
                         ui.MountIcon = true;
                         ui.CanMount = true;
                         if (equip is not CommodityEquipment)
@@ -685,7 +738,7 @@ namespace LibreLancer.Client
                     continue;
                 }
 
-                var price = GetPrice(item.Equipment.Good);
+                var price = session.DynamicMarketV1Enabled ? 0 : GetPrice(item.Equipment.Good);
                 if (item.Equipment is not CommodityEquipment)
                 {
                     price = (ulong) (price * TradeConstants.EQUIP_RESALE_MULTIPLIER);

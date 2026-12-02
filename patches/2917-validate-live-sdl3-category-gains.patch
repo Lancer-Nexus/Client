@@ -1,0 +1,138 @@
+diff --git a/src/LibreLancer.Media/AudioEventMessage.cs b/src/LibreLancer.Media/AudioEventMessage.cs
+--- a/src/LibreLancer.Media/AudioEventMessage.cs
++++ b/src/LibreLancer.Media/AudioEventMessage.cs
+@@ -24,11 +24,13 @@
+     MusicPlay,
+     MusicStop,
+     ReopenSDL3DeviceForSmoke,
++    InspectSDLVoiceGainForSmoke,
+     Quit
+ }
+ 
+ internal struct AudioEventMessage
+ {
++    public System.Threading.Tasks.TaskCompletionSource<float>? GainCompletion;
+     public AudioEvent Type;
+     public SoundInstance Instance;
+     public Stream Stream;
+diff --git a/src/LibreLancer.Media/AudioManager.cs b/src/LibreLancer.Media/AudioManager.cs
+--- a/src/LibreLancer.Media/AudioManager.cs
++++ b/src/LibreLancer.Media/AudioManager.cs
+@@ -45,6 +45,14 @@
+         return completion.Task;
+     }
+ 
++
++    internal Task<float> InspectSDLVoiceGainForSmoke(SoundInstance instance)
++    {
++        var completion = new TaskCompletionSource<float>(TaskCreationOptions.RunContinuationsAsynchronously);
++        QueueMessage(new AudioEventMessage { Type = AudioEvent.InspectSDLVoiceGainForSmoke,
++            Instance = instance, GainCompletion = completion });
++        return completion.Task;
++    }
+ 
+     // public API
+     public AudioManager(IUIThread uithread)
+@@ -957,6 +965,9 @@
+                     case AudioEvent.ReopenSDL3DeviceForSmoke:
+                         message.Completion?.TrySetResult(sdlAudio?.ReopenDefaultDeviceForSmoke() ?? false);
+                         break;
++                    case AudioEvent.InspectSDLVoiceGainForSmoke:
++                        message.GainCompletion?.TrySetResult(sdlAudio?.InspectVoiceGainForSmoke(message.Instance) ?? float.NaN);
++                        break;
+                     case AudioEvent.Quit:
+                         quitRequested = true;
+                         break;
+diff --git a/src/LibreLancer.Media/SDL3AudioDevice.cs b/src/LibreLancer.Media/SDL3AudioDevice.cs
+--- a/src/LibreLancer.Media/SDL3AudioDevice.cs
++++ b/src/LibreLancer.Media/SDL3AudioDevice.cs
+@@ -106,6 +106,9 @@
+         if (streams.Remove(stream))
+             SDL3.SDL_UnbindAudioStream(stream);
+     }
++
++    internal float InspectVoiceGainForSmoke(SoundInstance instance) => voices.TryGetValue(instance, out var voice)
++        ? SDL3.SDL_GetAudioStreamGain(voice.LeftStream) : float.NaN;
+ 
+     public bool HasSpatialVoice(SoundInstance instance) =>
+         voices.TryGetValue(instance, out var voice) && voice.Spatial;
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -783,6 +783,30 @@
+                 else
+                 {
+                     Console.WriteLine("SDL3 AudioManager spatial loop and device-rebind smoke passed: loop survived device rebind and repeated sample cycles, then stopped cleanly");
++                }
++
++                var categoryVoices = new List<SoundInstance>();
++                try
++                {
++                    foreach (var (category, volume) in new[] { (SoundCategory.Sfx, 0.5f),
++                                 (SoundCategory.Interface, 0.25f), (SoundCategory.Voice, 0.75f),
++                                 (SoundCategory.Ambience, 1f) })
++                    {
++                        var voice = manager.CreateInstance(sound, category);
++                        categoryVoices.Add(voice);
++                        voice.Play(loop: true);
++                        manager.SetVolume(category, volume);
++                        var measured = manager.InspectSDLVoiceGainForSmoke(voice);
++                        if (!measured.Wait(TimeSpan.FromSeconds(2)) || !float.IsFinite(measured.Result) ||
++                            Math.Abs(measured.Result - volume * volume) > 0.0001f)
++                            throw new InvalidOperationException($"SDL3 category gain mismatch: {category}.");
++                        Console.WriteLine($"SDL3 category {category}: live stream gain={measured.Result:F4}.");
++                    }
++                }
++                finally
++                {
++                    foreach (var voice in categoryVoices) voice.Stop();
++                    foreach (var category in Enum.GetValues<SoundCategory>()) manager.SetVolume(category, 1);
+                 }
+ 
+                 var priorityVoices = new List<SoundInstance>();
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 753 Client entries, five Protocol patches and two
++The active series contains 754 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -885,3 +885,5 @@
+ | 2915 | Verify SDL3 voice saturation and strict priority replacement at runtime |
+ 
+ | 2916 | Correct stereo 8-bit PCM format selection and cover supported mappings |
++
++| 2917 | Query native live SDL3 category gains on the audio thread |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -760,3 +760,4 @@
+ client 2914-reconcile-audio-acceptance-evidence.patch
+ client 2915-check-sdl3-voice-priority-at-capacity.patch
+ client 2916-fix-stereo8-pcm-format-selection.patch
++client 2917-validate-live-sdl3-category-gains.patch
+diff --git a/docs/evidence/renderer/sdl3-category-gains-20261101.log b/docs/evidence/renderer/sdl3-category-gains-20261101.log
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl3-category-gains-20261101.log
+@@ -0,0 +1,16 @@
++[Info: 11:09:31] Audio: SDL3 playback device opened at 48000 Hz, 2 channels
++[Info: 11:09:31] Audio: SDL3 handles SFX and music streams; OpenAL remains available as a fallback
++[Info: 11:09:31] Audio: Opening default device
++SDL3 AudioManager smoke passed: synthetic 440 Hz one-shot completed
++SDL3 AudioManager spatial smoke passed: moving mono 3D one-shot completed
++SDL3 AudioManager stereo spatial smoke passed: stereo 3D one-shot completed
++[Info: 11:09:32] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 moving loop queue: initial=16384, maximum=121784 bytes.
++SDL3 AudioManager spatial loop and device-rebind smoke passed: loop survived device rebind and repeated sample cycles, then stopped cleanly
++SDL3 category Sfx: live stream gain=0.2500.
++SDL3 category Interface: live stream gain=0.0625.
++SDL3 category Voice: live stream gain=0.5625.
++SDL3 category Ambience: live stream gain=1.0000.
++SDL3 priority smoke passed: 125 slots filled, equal priority rejected, higher priority replaced exactly one SDL3 voice.
++[Info: 11:09:33] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 AudioManager music and device-rebind smoke passed: stream remained queued across device rebind, looped, crossfaded, stopped and reached end-of-stream

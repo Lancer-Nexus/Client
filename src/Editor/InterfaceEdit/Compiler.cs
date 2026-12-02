@@ -2,6 +2,7 @@
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -109,7 +110,7 @@ function CallEvent(ev, ...)
         }
 
         var bundle = new InterfaceTextBundle();
-        bundle.AddStringCompressed("resources.xml", File.ReadAllText(Path.Combine(xmlFolder, "resources.xml")));
+        bundle.AddStringCompressed("resources.xml", SDLIOStream.ReadAllText(Path.Combine(xmlFolder, "resources.xml")));
         foreach (var file in LuaFiles(xmlFolder))
         {
             // try compile. will throw exception on failure
@@ -123,7 +124,7 @@ function CallEvent(ev, ...)
 
             sc.LoadFile(Path.Combine(xmlFolder, file));
             //
-            bundle.AddStringCompressed(file, File.ReadAllText(Path.Combine(xmlFolder, file)));
+            bundle.AddStringCompressed(file, SDLIOStream.ReadAllText(Path.Combine(xmlFolder, file)));
         }
 
         var mainlua = new StringBuilder();
@@ -140,11 +141,11 @@ function CallEvent(ev, ...)
         {
             try
             {
-                var (classname, source) = xmlLoader.LuaClassDesigner(File.ReadAllText(file), Path.GetFileNameWithoutExtension(file));
+                var (classname, source) = xmlLoader.LuaClassDesigner(SDLIOStream.ReadAllText(file), Path.GetFileNameWithoutExtension(file));
                 bundle.AddStringCompressed(classname + ".designer.lua", source);
                 if(outfolder != null)
                 {
-                    File.WriteAllText(Path.Combine(outfolder, classname + ".designer.lua"), source);
+                    SDLIOStream.WriteAllText(Path.Combine(outfolder, classname + ".designer.lua"), source);
                 }
 
                 mainlua.AppendLine($"require '{classname}.designer'");
@@ -162,12 +163,12 @@ function CallEvent(ev, ...)
         }
 
         // stylesheet
-        mainlua.AppendLine(xmlLoader.StylesheetToLua(File.ReadAllText(Path.Combine(xmlFolder, "stylesheet.xml"))));
+        mainlua.AppendLine(xmlLoader.StylesheetToLua(SDLIOStream.ReadAllText(Path.Combine(xmlFolder, "stylesheet.xml"))));
         bundle.AddStringCompressed("uimain.lua", mainlua.ToString());
         if (outfolder != null && bundleFile != null)
         {
-            File.WriteAllText(Path.Combine(outfolder, "uimain.lua"), mainlua.ToString());
-            File.WriteAllText(bundleFile, bundle.ToJSON());
+            SDLIOStream.WriteAllText(Path.Combine(outfolder, "uimain.lua"), mainlua.ToString());
+            SDLIOStream.WriteAllText(bundleFile, bundle.ToJSON());
         }
         return bundle;
     }

@@ -11,6 +11,7 @@ public class MaterialTypeTests
     [Theory]
     [InlineData("DcDtBt")]
     [InlineData("DcDtBtOcOt")]
+    [InlineData("DcDtBtOcOtTwo")]
     [InlineData("DcDtEcEt")]
     public void BasicMaterialVariantsAreLoaded(string type)
     {

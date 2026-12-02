@@ -12,6 +12,7 @@ using LibreLancer.Data.GameData;
 using LibreLancer.Net.Protocol;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 
 namespace LibreLancer.Server.Components
 {
@@ -121,7 +122,7 @@ namespace LibreLancer.Server.Components
                 {
                     if (IsAbsoluteDamage(damageRoot.DamageType))
                     {
-                        Parent.GetComponent<SHealthComponent>()?.DamageRootFromFuse(damageRoot.Hitpoints);
+                        Parent.GetComponent<SHealthComponent>()?.DamageRootFromFuse(damageRoot.Hitpoints, world);
                     }
                 }
                 else if (act is FuseDamageGroup damageGroup)
@@ -131,9 +132,7 @@ namespace LibreLancer.Server.Components
                 else if (act is FuseMakeInvincible makeInvincible)
                 {
                     if (Parent.TryGetComponent<SHealthComponent>(out var health))
-                    {
                         health.Invulnerable = makeInvincible.TurnOn;
-                    }
                 }
                 else if (act is FuseDumpCargo dumpCargo)
                 {
@@ -175,6 +174,60 @@ namespace LibreLancer.Server.Components
             }
         }
 
+        private void DestroyHpAttachment(GameWorld world, FuseDestroyHpAttachment action)
+        {
+            var equipment = Parent.AllEquipment.Where(x => x.Attachment != null).ToArray();
+            if (equipment.Length == 0 || string.IsNullOrWhiteSpace(action.Hardpoint)) return;
+            var hardpointName = action.Hardpoint.Equals("random", StringComparison.OrdinalIgnoreCase)
+                ? SelectRandomHardpoint(equipment.Select(x => x.Attachment!.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), Random.Shared.NextSingle())
+                : equipment.FirstOrDefault(x => x.Attachment!.Name.Equals(action.Hardpoint, StringComparison.OrdinalIgnoreCase))?.Attachment?.Name;
+            var item = equipment.FirstOrDefault(x => x.Attachment!.Name.Equals(hardpointName, StringComparison.OrdinalIgnoreCase));
+            if (item?.Attachment is not { } hardpoint) return;
+
+            if (action.Fate == FusePartFate.loot && item.Equipment.LootAppearance is { } lootAppearance)
+            {
+                var transform = hardpoint.Transform * Parent.Transform;
+                world.Server?.SpawnLoot(lootAppearance, item.Equipment, 1, transform,
+                    initialImpulse: Random.Shared.NextUnitVector() * (40 + Random.Shared.NextSingle() * 60));
+            }
+
+            if (Parent.RemoveEquipment(hardpoint.Name, world))
+                world.Server?.OnEquipmentDestroyed(Parent, item, action.Fate == FusePartFate.debris);
+        }
+
+        internal static string? SelectRandomHardpoint(IReadOnlyList<string> hardpoints, float randomValue)
+        {
+            if (hardpoints.Count == 0) return null;
+            var normalized = MathHelper.Clamp(randomValue, 0, 1);
+            return hardpoints[Math.Min(hardpoints.Count - 1, (int)(normalized * hardpoints.Count))];
+        }
+
+        private void DumpCargo(GameWorld world, FuseDumpCargo action)
+        {
+            if (world.Server == null) return;
+            var origin = Parent.Transform;
+            if (!string.IsNullOrWhiteSpace(action.OriginHardpoint) && Parent.GetHardpoint(action.OriginHardpoint) is { } hp)
+                origin = hp.Transform * origin;
+            var cargo = new List<BasicCargo>();
+            if (Parent.TryGetComponent<SPlayerComponent>(out var player)) cargo.AddRange(player.TakeLootableCargoForFuse());
+            if (Parent.TryGetComponent<SNPCCargoComponent>(out var npc)) cargo.AddRange(npc.TakeLootableCargoForFuse());
+            foreach (var pod in Parent.EquipmentOfType<CargoPod>()) cargo.AddRange(pod.TakeLootableCargoForFuse());
+            foreach (var item in cargo)
+            {
+                var remaining = item.Count;
+                while (remaining > 0)
+                {
+                    var count = Math.Min(30, remaining);
+                    remaining -= count;
+                    var direction = Random.Shared.NextUnitVector();
+                    var offset = direction * (2 + Random.Shared.NextSingle() * 4);
+                    var impulse = direction * (40 + Random.Shared.NextSingle() * 60);
+                    world.Server.SpawnLoot(item.Item.LootAppearance!, item.Item, count,
+                        new Transform3D(origin.Position + offset, origin.Orientation), initialImpulse: impulse);
+                }
+            }
+        }
+
         internal static float ResolveActionTime(Vector2 range, float randomValue)
         {
             if (range.X < 0)
@@ -188,22 +241,13 @@ namespace LibreLancer.Server.Components
         internal static float ResolveTumbleThrottle(Vector2 range, float rangeValue, float directionValue)
         {
             var magnitude = ResolveActionTime(range, rangeValue);
-            if (magnitude == 0)
-            {
-                return 0;
-            }
-
-            return directionValue < 0.5f ? -magnitude : magnitude;
+            return magnitude == 0 ? 0 : directionValue < 0.5f ? -magnitude : magnitude;
         }
 
         private void ApplyTumble(FuseTumble action)
         {
             if (!Parent.TryGetComponent<ShipSteeringComponent>(out var steering) ||
-                !Parent.TryGetComponent<ShipPhysicsComponent>(out var physics))
-            {
-                return;
-            }
-
+                !Parent.TryGetComponent<ShipPhysicsComponent>(out var physics)) return;
             steering.TumbleSteering = new Vector3(
                 ResolveTumbleThrottle(action.TurnThrottleX, Random.Shared.NextSingle(), Random.Shared.NextSingle()),
                 ResolveTumbleThrottle(action.TurnThrottleY, Random.Shared.NextSingle(), Random.Shared.NextSingle()),
@@ -233,7 +277,7 @@ namespace LibreLancer.Server.Components
                 return;
             }
 
-            var destroyedPart = health.Damage(action.Hitpoints, 0, null, part);
+            var destroyedPart = health.Damage(action.Hitpoints, 0, null, part, world);
             if (destroyedPart == null || !Parent.Model.TryGetCollisionGroup(destroyedPart, out var collisionGroup))
             {
                 return;
@@ -250,120 +294,6 @@ namespace LibreLancer.Server.Components
             }
         }
 
-        private void DestroyHpAttachment(GameWorld world, FuseDestroyHpAttachment action)
-        {
-            var hardpoints = Parent.Children
-                .Where(x => x.Attachment != null && x.TryGetComponent<EquipmentComponent>(out _))
-                .Select(x => x.Attachment!.Name)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            if (hardpoints.Length == 0 || string.IsNullOrWhiteSpace(action.Hardpoint))
-            {
-                return;
-            }
-
-            var hardpointName = action.Hardpoint.Equals("random", StringComparison.OrdinalIgnoreCase)
-                ? SelectRandomHardpoint(hardpoints, Random.Shared.NextSingle())
-                : hardpoints.FirstOrDefault(x => x.Equals(action.Hardpoint, StringComparison.OrdinalIgnoreCase));
-            if (hardpointName == null || Parent.GetHardpoint(hardpointName) is not { } hardpoint)
-            {
-                return;
-            }
-
-            var child = Parent.Children.FirstOrDefault(x =>
-                x.Attachment?.Name.Equals(hardpointName, StringComparison.OrdinalIgnoreCase) == true &&
-                x.TryGetComponent<EquipmentComponent>(out _));
-            if (child == null)
-            {
-                return;
-            }
-
-            if (action.Fate == FusePartFate.debris &&
-                child.TryGetComponent<CargoPodComponent>(out _) &&
-                child.TryGetComponent<SHealthComponent>(out var health))
-            {
-                health.DamageRootFromFuse(health.CurrentHealth);
-                return;
-            }
-
-            if (action.Fate == FusePartFate.loot &&
-                child.TryGetComponent<EquipmentComponent>(out var equipment) &&
-                equipment.Equipment.LootAppearance is { } lootAppearance)
-            {
-                var transform = hardpoint.Transform * Parent.WorldTransform;
-                var direction = Random.Shared.NextUnitVector();
-                var impulse = direction * (40 + (Random.Shared.NextSingle() * 60));
-                world.Server?.SpawnLoot(lootAppearance, equipment.Equipment, 1, transform,
-                    initialImpulse: impulse);
-            }
-
-            if (Parent.RemoveEquipment(hardpointName, world))
-            {
-                world.Server?.EquipmentDestroyed(Parent, hardpoint, action.Fate == FusePartFate.debris);
-            }
-        }
-
-        private void DumpCargo(GameWorld world, FuseDumpCargo action)
-        {
-            if (world.Server == null)
-            {
-                return;
-            }
-
-            var origin = Parent.WorldTransform;
-            if (!string.IsNullOrWhiteSpace(action.OriginHardpoint) &&
-                Parent.GetHardpoint(action.OriginHardpoint) is { } hardpoint)
-            {
-                origin = hardpoint.Transform * origin;
-            }
-
-            var cargo = new List<BasicCargo>();
-            if (Parent.TryGetComponent<SPlayerComponent>(out var playerCargo))
-            {
-                cargo.AddRange(playerCargo.TakeLootableCargoForFuse());
-            }
-            if (Parent.TryGetComponent<SNPCCargoComponent>(out var npcCargo))
-            {
-                cargo.AddRange(npcCargo.TakeLootableCargoForFuse());
-            }
-
-            foreach (var child in Parent.Children)
-            {
-                if (child.TryGetComponent<CargoPodComponent>(out var cargoPod))
-                {
-                    cargo.AddRange(cargoPod.TakeLootableCargoForFuse());
-                }
-            }
-
-            foreach (var item in cargo)
-            {
-                var remaining = item.Count;
-                while (remaining > 0)
-                {
-                    var count = Math.Min(30, remaining);
-                    remaining -= count;
-                    var direction = Random.Shared.NextUnitVector();
-                    var offset = direction * (2 + Random.Shared.NextSingle() * 4);
-                    var impulse = direction * (40 + Random.Shared.NextSingle() * 60);
-                    world.Server.SpawnLoot(item.Item.LootAppearance!, item.Item, count,
-                        new Transform3D(origin.Position + offset, origin.Orientation),
-                        initialImpulse: impulse);
-                }
-            }
-        }
-
-        internal static string? SelectRandomHardpoint(IReadOnlyList<string> hardpoints, float randomValue)
-        {
-            if (hardpoints.Count == 0)
-            {
-                return null;
-            }
-
-            var normalized = MathHelper.Clamp(randomValue, 0, 1);
-            var index = Math.Min(hardpoints.Count - 1, (int)(normalized * hardpoints.Count));
-            return hardpoints[index];
-        }
-
         private void ApplyImpulse(GameWorld world, FuseImpulse action)
         {
             var physics = world.Physics;
@@ -372,7 +302,7 @@ namespace LibreLancer.Server.Components
                 return;
             }
 
-            var source = Parent.WorldTransform;
+            var source = Parent.Transform;
             if (!string.IsNullOrWhiteSpace(action.Hardpoint) &&
                 Parent.GetHardpoint(action.Hardpoint) is { } hardpoint)
             {
@@ -404,7 +334,7 @@ namespace LibreLancer.Server.Components
 
                 if (action.Damage > 0 && target.TryGetComponent<SHealthComponent>(out var health))
                 {
-                    health.DamageExplosion(action.Damage, 0, Parent, origin, action.Radius);
+                    health.DamageExplosion(action.Damage, 0, Parent, origin, action.Radius, world);
                 }
             }
         }

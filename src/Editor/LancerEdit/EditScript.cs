@@ -73,7 +73,7 @@ namespace LancerEdit
         public EditScript(string filename)
         {
             Filename = filename;
-            var frontMatter = GetFrontMatter(File.ReadAllText(filename));
+            var frontMatter = GetFrontMatter(SDLIOStream.ReadAllText(filename));
             using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(frontMatter))) {
                 ParseIni(stream, $"Frontmatter: {Path.GetFileName(filename)}");
             }

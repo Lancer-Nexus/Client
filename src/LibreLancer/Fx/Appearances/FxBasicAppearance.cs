@@ -106,18 +106,22 @@ namespace LibreLancer.Fx
         {
             var count = instance.Buffer.GetCount(nodeIdx);
             TextureHandler.Update(Texture, instance.Resources!);
-            var nodeTr = instance.NodeWorldTransforms[node.NodeIdx];
+            var nodeTr = instance.NodeTransforms[node.NodeIdx];
 
             for (var i = 0; i < count; i++)
             {
                 ref var particle = ref instance.Buffer[nodeIdx, i];
                 var time = particle.TimeAlive / particle.LifeSpan;
+                var a = Alpha.GetValue(sparam, time);
+                // AddParticle discards these particles before writing GPU data. Skip
+                // position, visibility, velocity, color and texture-frame work too.
+                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
+                    continue;
                 var p = Vector3.Transform(Vector3.Transform(particle.Position, particle.Orientation), nodeTr);
                 if (!PassesVisibilityFields(node, instance, p, sparam))
                     continue;
                 var v = Vector3.TransformNormal(particle.Velocity, nodeTr);
                 var c = Color.GetValue(sparam, time);
-                var a = Alpha.GetValue(sparam, time);
                 var size = Size?.GetValue(sparam, time) ?? 1.0f;
                 var aspect = HToVAspect?.GetValue(sparam, time) ?? 1.0f;
                 instance.Pool?.AddParticle(

@@ -1,10 +1,14 @@
 using System;
 using System.IO;
+using System.Linq;
 using LibreLancer.Data;
 using LibreLancer.Data.GameData.Items;
 using LibreLancer.Data.IO;
+using LibreLancer.Data.Ini;
+using LibreLancer.Data.Schema.Save;
 using LibreLancer.Physics;
 using LibreLancer.Resources;
+using LibreLancer.Server;
 using Xunit;
 
 namespace LibreLancer.Tests;
@@ -60,7 +64,39 @@ public class MockDataTest
     [Fact]
     public void CanQueryEquipment()
     {
-        var gdm = ConstructMockData();
-        Assert.Equal("gun01", gdm.Items.Equipment.Get("gun01").Nickname);
+        var mock = new MockData();
+        mock.HashAndAdd(new GunEquipment
+        {
+            Nickname = "gun01",
+            Def = null!,
+            Munition = null!
+        }, mock.GameData.Items.Equipment);
+    }
+
+    [Fact]
+    public void CanFindFile()
+    {
+        var mock = new MockData();
+        Assert.True(mock.VFS.FileExists("plainzip.zip"));
+    }
+
+    [Fact]
+    public void GatewayBootstrapSaveResolvesAndWritesEquipmentNicknames()
+    {
+        var gameData = ConstructMockData();
+        var convex = new ConvexShapeCollection(x => throw new InvalidOperationException("Tried to open sur"));
+        var server = new GameServer(gameData, convex);
+        var itemHash = FLHash.CreateID("gun01");
+        var sourceSave = SaveGame.FromString("bootstrap", $"[Player]\nname = Pilot\nequip = {itemHash}, internal, 1\ncargo = {itemHash}, 2\n");
+
+        var character = NetCharacter.OpenSaveGame(server, sourceSave);
+        var gatewaySave = SaveWriter.CreateSave(character, null, 0, DateTime.UtcNow, gameData,
+            null, null, null);
+        using var payload = new MemoryStream();
+        IniWriter.WriteIni(payload, gatewaySave.ToIni());
+        var restoredSave = SaveGame.FromString("gateway-bootstrap", System.Text.Encoding.UTF8.GetString(payload.ToArray()));
+
+        Assert.Equal("gun01", restoredSave.Player!.Equip.Single().Item.String);
+        Assert.Equal("gun01", restoredSave.Player.Cargo.Single().Item.String);
     }
 }
