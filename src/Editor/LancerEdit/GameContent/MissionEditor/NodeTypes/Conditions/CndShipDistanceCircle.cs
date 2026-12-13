@@ -24,8 +24,13 @@ public class CndShipDistanceCircle : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Ship", undoBuffer, () => ref Data.SourceShip);
-        Controls.InputTextIdUndo("Dest Object", undoBuffer, () => ref Data.DestObject);
+        if (Controls.BeginEditorTable("OnShipDistanceCircleFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Ship", undoBuffer, () => ref Data.SourceShip, lookups.Ships);
+            nodePopups.StringCombo("Dest Object", undoBuffer, () => ref Data.DestObject, lookups.ShipsSolarsAndLabels);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

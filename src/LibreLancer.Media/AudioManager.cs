@@ -351,10 +351,10 @@ public unsafe class AudioManager
         Al.alListenerfv(Al.AL_ORIENTATION, (IntPtr)ori);
     }
 
-    private uint BufferData(SoundData data)
+    private uint BufferData(SoundData.SoundDataRef reference)
     {
         var id = Al.GenBuffer();
-        data.Reference();
+        var data = reference.Target;
         if (alBufferDataStatic == null)
         {
             Al.BufferData(id, data.Format, data.Data!.Handle, data.DataLength, data.Frequency);
@@ -367,10 +367,9 @@ public unsafe class AudioManager
         return id;
     }
 
-    private static void UnBufferData(uint buffer, SoundData data)
+    private static void UnBufferData(uint buffer)
     {
         Al.alDeleteBuffers(1, ref buffer);
-        data.Dereference();
     }
 
     private void StartSource(SoundInstance instance, float offset, bool looping)
@@ -422,7 +421,7 @@ public unsafe class AudioManager
             uint sid = freeSources.Dequeue();
             instance.Source = (int)sid;
             InitSourceProperties(sid, ref instance.SetProperties, instance.Category);
-            instance.Buffer = BufferData(instance.Data);
+            instance.Buffer = BufferData(instance.CurrentReference!);
             Al.alSourcei(sid, Al.AL_BUFFER, (int)instance.Buffer);
             Al.alSourcef(sid, Al.AL_SEC_OFFSET, offset);
             Al.alSourcei(sid, Al.AL_LOOPING, looping ? 1 : 0);
@@ -441,7 +440,7 @@ public unsafe class AudioManager
             uint sid = (uint)instance.Source;
             Al.alSourceStopv(1, ref sid);
             Al.alSourcei(sid, Al.AL_BUFFER, 0);
-            UnBufferData(instance.Buffer, instance.Data);
+            UnBufferData(instance.Buffer);
             instance.Source = -1;
             freeSources.Enqueue(sid);
             allocatedSounds.Remove(instance);
@@ -450,6 +449,8 @@ public unsafe class AudioManager
 
     private void InstanceStopped(SoundInstance snd)
     {
+        snd.CurrentReference?.Dispose();
+        snd.CurrentReference = null;
         snd.Active = false;
         UIThread.QueueUIThread(() => snd.Playing = false);
         var cb = snd.OnStop;
@@ -769,6 +770,16 @@ public unsafe class AudioManager
                 {
                     case AudioEvent.Play:
                     {
+                        // Take ownership of reference or dispose
+                        if (message.Instance.CurrentReference == null)
+                        {
+                            message.Instance.CurrentReference = message.DataRef;
+                        }
+                        else
+                        {
+                            message.DataRef?.Dispose();
+                        }
+
                         message.Instance.Looping = message.Data.Y > 0;
                         var spatial = message.Instance.SetProperties.Is3D;
                         var (leftGain, rightGain) = GetSDLGains(message.Instance);
@@ -778,7 +789,7 @@ public unsafe class AudioManager
                                                leftGain, rightGain, spatial, message.Instance.Looping);
                         message.Instance.PlayingOnSDL3 = startedOnSdl;
                         message.Instance.SDL3RemainingDuration = startedOnSdl && !message.Instance.Looping
-                            ? Math.Max(0, message.Instance.Data.Duration - Math.Clamp(message.Data.X, 0, message.Instance.Data.Duration)) /
+                            ? Math.Max(0, message.Instance.Duration - Math.Clamp(message.Data.X, 0, message.Instance.Duration)) /
                               GetSDLPitch(message.Instance) + 0.05
                             : message.Instance.Looping && startedOnSdl ? double.PositiveInfinity : 0;
                         if (!startedOnSdl && InRange(message.Instance) && deviceEnabled)
@@ -827,7 +838,7 @@ public unsafe class AudioManager
                                 message.Instance.PlayingOnSDL3 = true;
                                 message.Instance.SDL3RemainingDuration = message.Instance.Looping
                                     ? double.PositiveInfinity
-                                    : Math.Max(0, message.Instance.Data.Duration - offset) / GetSDLPitch(message.Instance) + 0.05;
+                                    : Math.Max(0, message.Instance.Duration - offset) / GetSDLPitch(message.Instance) + 0.05;
                             }
                             else if (deviceEnabled)
                             {
@@ -1023,7 +1034,7 @@ public unsafe class AudioManager
                 {
                     var elapsed = audioClock.Elapsed.TotalSeconds - snd.StartTime;
                     if (!snd.Looping &&
-                        elapsed >= snd.Data.Duration)
+                        elapsed >= snd.Duration)
                     {
                         snd.Active = false;
                         InstanceStopped(snd);
@@ -1032,7 +1043,7 @@ public unsafe class AudioManager
                     }
                     else if (InRange(snd) && deviceEnabled)
                     {
-                        StartSource(snd, (float)(elapsed % snd.Data.Duration), snd.Looping);
+                        StartSource(snd, (float)(elapsed % snd.Duration), snd.Looping);
                     }
                 }
             }

@@ -3,114 +3,110 @@
 // LICENSE, which is part of this source code package
 
 using System;
+using System.Numerics;
+
 namespace LibreLancer.Utf.Cmp
 {
 	public class MaterialAnim
-	{
-		public int MACount;
-		public int MAFlags;
-		public float[] MADeltas = [];
-		public float[] MAKeys = [];
+    {
+        public Segment[] Segments = [default];
+        public float Duration;
+
+
+        public record struct Segment(float Duration, Vector4 Key, Vector4 Deltas);
+
+        private const int DeltaStride = 5;
+        private const int KeyStride = 4;
+
 
 		public MaterialAnim(IntermediateNode node)
-		{
+        {
+            float[]? maDeltas = null;
+            float[]? maKeys = null;
+            int maCount = 0;
 			foreach (var child in node.Children)
 			{
 				if (child is IntermediateNode)
 					throw new Exception("Invalid node in MaterialAnim " + child.Name);
 				var leaf = child as LeafNode;
+
 				switch (leaf!.Name.ToLowerInvariant())
 				{
 					case "macount":
-						MACount = leaf.Int32ArrayData [0];
+                        maCount = leaf.Int32Data ?? 0;
 						break;
 					case "maflags":
-						MAFlags = leaf.Int32ArrayData[0];
+                        // Not used
 						break;
 					case "madeltas":
-						MADeltas = leaf.SingleArrayData;
+						maDeltas = leaf.SingleArrayData;
 						break;
 					case "makeys":
-						// Preserve the retail tuples until their time/transition semantics are verified.
-						MAKeys = leaf.SingleArrayData;
+                        maKeys = leaf.SingleArrayData;
 						break;
 				}
 			}
+
+            try
+            {
+                if (maCount == 0)
+                    return;
+                var seg = new Segment[maCount];
+                float duration = 0;
+                if (maDeltas == null)
+                {
+                    FLLog.Warning("MaterialAnim", "Missing MADeltas");
+                    return;
+                }
+                for (int i = 0; i < maCount; i++)
+                {
+                    var d = i * DeltaStride;
+                    var k = (i - 1) * KeyStride;
+                    duration += maDeltas[d];
+                    seg[i] = new(
+                        maDeltas[d],
+                        i <= 0 || maKeys == null ? Vector4.Zero : new(maKeys[k], maKeys[k + 1], maKeys[k + 2], maKeys[k + 3]),
+                        new (maDeltas[d + 1], maDeltas[d + 2], maDeltas[d + 3],  maDeltas[d + 4])
+                    );
+                }
+                Segments = seg;
+                Duration = duration;
+            }
+            catch (Exception e)
+            {
+                FLLog.Warning("MaterialAnim", $"Failed loading. {e}");
+            }
 		}
 
-		public float UOffset
-		{
-			get
-			{
-				return uOffset;
-			}
-		}
-		public float VOffset
-		{
-			get
-			{
-				return vOffset;
-			}
-		}
-		public float UScale
-		{
-			get
-			{
-				return uScale;
-			}
-		}
-		public float VScale
-		{
-			get
-			{
-				return vScale;
-			}
-		}
-		// 5 floats per frame
-		// time
-		// u offset velocity
-		// v offset velocity
-		// u scale velocity
-		// v scale velocity
+        public float UOffset => current.X;
 
-        private float uOffset = 0;
-        private float vOffset = 0;
-        private float uScale = 1;
-        private float vScale = 1;
+        public float VOffset => current.Y;
+        public float UScale => current.Z;
+
+        public float VScale => current.W;
+        private Vector4 current = new(0, 0, 1, 1);
 		/// <summary>
 		/// Update the MaterialAnim.
 		/// </summary>
 		/// <param name="totalTime">Total time (get from FreelancerGame).</param>
 		public void Update(float totalTime)
-		{
-            uOffset = 0;
-            vOffset = 0;
-            uScale = 1;
-            vScale = 1;
-            for (int i = 0; i < MACount; i++)
+        {
+            current = new Vector4(0, 0, 1, 1);
+
+            if (Duration <= 0)
+                return;
+            var time = MathHelper.WrapF(totalTime, Duration);
+            for (int i = 0; i < Segments.Length; i++)
             {
-                int k = i * 5;
-                float duration = MADeltas[k];
-                float uVelocity = MADeltas[k +1];
-                float vVelocity = MADeltas[k + 2];
-                float uVelocityScale = MADeltas[k + 3];
-                float vVelocityScale = MADeltas[k + 4];
-                // Loop from the beginning without work proportional to total game time.
-                if (!float.IsFinite(duration) || duration <= 0f)
-                    continue;
-                float t = float.IsFinite(totalTime) ? totalTime : 0f;
-                if (t > duration)
+                ref var seg = ref Segments[i];
+                if (time > seg.Duration)
                 {
-                    t %= duration;
-                    // Preserve the old endpoint convention: exact multiples evaluate at duration.
-                    if (t == 0f)
-                        t = duration;
+                    time -= seg.Duration;
+                    continue;
                 }
-                // process anim
-                uOffset += t * uVelocity;
-                vOffset += t * vVelocity;
-                uScale *= 1 + (t * uVelocityScale);
-                vScale *= 1 + (t * vVelocityScale);
+
+                current += seg.Key + (time * seg.Deltas);
+                break;
             }
         }
     }

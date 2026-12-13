@@ -25,8 +25,12 @@ public sealed class ActSetLifetime : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
-        Controls.InputIntUndo("Seconds", undoBuffer, () => ref Data.Seconds, 1, 10, default, new(0, 100000));
+        if (Controls.BeginEditorTable("ActSetLifetimeFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Object", undoBuffer, () => ref Data.Object, lookups.ShipsSolarsWithPlayer);
+            Controls.InputIntUndo("Seconds", undoBuffer, () => ref Data.Seconds, 1, 10, default, new(0, 100000));
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

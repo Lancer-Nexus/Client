@@ -25,17 +25,23 @@ public class CndShipDistanceVector : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Ship", undoBuffer, () => ref Data.SourceShip);
+        if (Controls.BeginEditorTable("OnShipDistanceVectorFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Ship", undoBuffer, () => ref Data.SourceShip, lookups.Ships);
+            Controls.CheckboxUndo("Inside", undoBuffer, () => ref Data.Inside);
 
-        Controls.CheckboxUndo("Inside", undoBuffer, () => ref Data.Inside);
-        Controls.HelpMarker(
-            "Whether the source ship should be within (true) the specified distance, or if the condition is " +
-            "triggered when the source ship is at least the specified distance away from the destination object.",
-            true);
+            nodePopups.HelpMarker(
+                "Whether the source ship should be within (true) the specified distance, or if the condition is " +
+                "triggered when the source ship is at least the specified distance away from the destination object.",
+                true);
 
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position, "%.0f");
-        Controls.InputFloatUndo("Distance", undoBuffer, () => ref Data.Distance);
-        Controls.InputOptionalFloatUndo("Tick Away", undoBuffer, () => ref Data.TickAway);
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position, "%.0f");
+            Controls.InputFloatUndo("Distance", undoBuffer, () => ref Data.Distance);
+            Controls.InputOptionalFloatUndo("Tick Away", undoBuffer, () => ref Data.TickAway);
+
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -24,8 +24,12 @@ public sealed class ActStaticCamera : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
-        Controls.InputQuaternionUndo("Orientation", undoBuffer, () => ref Data.Orientation);
+        if (Controls.BeginEditorTable("NodeActStaticCamFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
+            Controls.InputQuaternionUndo("Orientation", undoBuffer, () => ref Data.Orientation);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

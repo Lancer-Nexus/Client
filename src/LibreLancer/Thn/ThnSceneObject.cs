@@ -194,11 +194,11 @@ public class ThnPathParent(ThnSceneObject Path)
         Quaternion orient = Quaternion.Identity;
         if (pathLookAt)
         {
-            orient = QuaternionEx.LookRotation(path.GetDirection(T, Reverse), Vector3.UnitY) * parent.Orientation;
+            orient = Quaternion.Concatenate(QuaternionEx.LookRotation(path.GetDirection(T, Reverse), Vector3.UnitY), parent.Orientation);
         }
         else if (path.HasOrientation)
         {
-            orient = path.GetOrientation(T) * parent.Orientation;
+            orient = Quaternion.Concatenate(path.GetOrientation(T), parent.Orientation);
         }
 
         var pos = parent.Transform(path.GetPosition(T) + Offset);

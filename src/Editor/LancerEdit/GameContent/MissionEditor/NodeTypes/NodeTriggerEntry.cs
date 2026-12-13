@@ -10,6 +10,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes;
 
 public abstract class NodeTriggerEntry : Node
 {
+    public virtual bool HasContent => true;
     protected NodeTriggerEntry(VertexDiffuse? color = null) : base(color)
     {
     }

@@ -37,52 +37,54 @@ public sealed partial class MissionScriptEditorTab
             new Vector2(300f * ImGuiHelper.Scale, ImGui.GetContentRegionAvail().Y - padding * 2), ImGuiChildFlags.None,
             ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoMove |
             ImGuiWindowFlags.NoCollapse);
-
+        Controls.Separator(ImGui.GetContentRegionAvail().X);
         if (ImGuiExt.ToggleButton("Undo History", renderHistory))
         {
             renderHistory = !renderHistory;
         }
+        Controls.Separator(ImGui.GetContentRegionAvail().X);
+        if (Controls.BeginEditorTable("NavigationActions"))
+        {
+            Controls.EditControlSetup("Navigate To", 0);
+            SearchDropdown<NodeMissionTrigger>.DrawUndo("JumpTo", undoBuffer, () => ref jumpToNode, jumpOptions, t => t?.InternalId ?? "");
+            Controls.InputTextIdUndo("Node Filter", undoBuffer, () => ref NodeFilter);
+            Controls.EndEditorTable();
+        }
+        Controls.Separator(ImGui.GetContentRegionAvail().X);
 
-        ImGui.AlignTextToFramePadding();
-        ImGui.Text("Navigate To: ");
-        ImGui.SameLine();
-        SearchDropdown<NodeMissionTrigger>.Draw("JumpTo",
-            ref jumpToNode, jumpOptions, t => t?.InternalId ?? "");
-        Controls.InputTextIdUndo("Node Filter", undoBuffer, () => ref NodeFilter);
-
-        if (SidebarHeader("Mission Information"))
+        if (SidebarHeader($"{Icons.Info} Mission Information"))
         {
             ImGui.PushID(1);
             RenderMissionInformation();
             ImGui.PopID();
+            ImGui.NewLine();
         }
-        ImGui.NewLine();
 
-        if (SidebarHeader("NPC Arch Management"))
+        if (SidebarHeader($"{Icons.NPC} NPC Arch Management"))
         {
             ImGui.PushID(2);
             RenderNpcArchManager();
             ImGui.PopID();
+            ImGui.NewLine();
         }
-        ImGui.NewLine();
 
-        if (SidebarHeader("NPC Management"))
+        if (SidebarHeader($"{Icons.NPC} NPC Management"))
         {
             ImGui.PushID(3);
             RenderNpcManagement();
             ImGui.PopID();
+            ImGui.NewLine();
         }
-        ImGui.NewLine();
 
-        if (SidebarHeader("Formation Management"))
+        if (SidebarHeader($"{Icons.Formation}Formation Management"))
         {
             ImGui.PushID(4);
             RenderFormationManagement();
             ImGui.PopID();
+            ImGui.NewLine();
         }
-        ImGui.NewLine();
 
-        if (SidebarHeader("Objective Management"))
+        if (SidebarHeader($"{Icons.Objective} Objective Management"))
         {
             ImGui.PushID(5);
             RenderObjectiveManagement();
@@ -90,6 +92,7 @@ public sealed partial class MissionScriptEditorTab
         }
 
         ImGui.EndChild();
+
     }
 
     private ScriptFormation selectedFormation;

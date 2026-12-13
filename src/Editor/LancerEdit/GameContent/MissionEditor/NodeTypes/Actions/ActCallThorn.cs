@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,8 +24,15 @@ public sealed class ActCallThorn : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextUndo("Script", undoBuffer, () => ref Data.Thorn);
-        Controls.InputTextIdUndo("Main Object", undoBuffer, () => ref Data.MainObject);
+        if (Controls.BeginEditorTable("OnInSpaceFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Script", undoBuffer, () => ref Data.Thorn, gameData.ThornScripts.Scripts);
+            nodePopups.StringCombo("Main Object", undoBuffer, () => ref Data.MainObject,
+                lookups.ShipsSolarsWithPlayer, true);
+
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

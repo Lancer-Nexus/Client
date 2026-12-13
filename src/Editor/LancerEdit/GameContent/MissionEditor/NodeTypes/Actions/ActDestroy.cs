@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,8 +25,13 @@ public sealed class ActDestroy : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsAndLabels);
-        nodePopups.Combo("Kind", undoBuffer, () => ref Data.Kind);
+        if (Controls.BeginEditorTable("", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsAndLabels);
+            nodePopups.Combo("Kind", undoBuffer, () => ref Data.Kind);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

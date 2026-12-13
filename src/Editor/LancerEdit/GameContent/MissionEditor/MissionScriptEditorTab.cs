@@ -681,10 +681,10 @@ public sealed partial class MissionScriptEditorTab : GameContentTab
     }
 
 
-    static bool SidebarHeader(string id)
+    static bool SidebarHeader(string id, bool startCollapsed = false)
     {
         ImGui.PushStyleColor(ImGuiCol.Header, ImGui.GetColorU32(ImGuiCol.FrameBg));
-        var r = ImGui.CollapsingHeader(id, ImGuiTreeNodeFlags.DefaultOpen);
+        var r = ImGui.CollapsingHeader(id, startCollapsed? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None);
         ImGui.PopStyleColor();
         return r;
     }

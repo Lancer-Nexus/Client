@@ -17,6 +17,7 @@ using LibreLancer.Data.Schema.Fuses;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Interface;
 using LibreLancer.Data.IO;
+using LibreLancer.Data.Schema.Constants;
 using LibreLancer.Data.Schema.Fonts;
 using LibreLancer.Data.Schema.GCS;
 using LibreLancer.Data.Schema.InitialWorld;
@@ -108,6 +109,7 @@ public class FreelancerData
     public RankDiffIni RankDiff = null!;
     public VignetteParamsIni? VignetteParams;
     public GenericScriptsIni GenericScripts;
+    public ConstantsIni Constants = new();
     public string? DataVersion;
     public bool Loaded = false;
 
@@ -494,6 +496,14 @@ public class FreelancerData
                 DataVersion = Freelancer.DataVersion;
             else
                 DataVersion = "FL-1";
+        });
+        Run(() =>
+        {
+            if (!string.IsNullOrEmpty(Freelancer.ConstantsPath) &&
+                VFS.FileExists(Freelancer.DataPath + Freelancer.ConstantsPath))
+            {
+                Constants.AddIni(Freelancer.DataPath + Freelancer.ConstantsPath, VFS, stringPool);
+            }
         });
         using var pool = new ParallelActionRunner(Environment.ProcessorCount);
         pool.RunActions(x => tasks[x](), tasks.Count);

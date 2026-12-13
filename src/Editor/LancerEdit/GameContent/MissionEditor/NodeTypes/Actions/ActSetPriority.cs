@@ -24,8 +24,12 @@ public sealed class ActSetPriority : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
-        Controls.CheckboxUndo("Always Execute", undoBuffer, () => ref Data.AlwaysExecute);
+        if (Controls.BeginEditorTable("ActSetPriorityFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Object", undoBuffer, () => ref Data.Object, lookups.ShipsSolarsWithPlayer);
+            Controls.CheckboxUndo("Always Execute", undoBuffer, () => ref Data.AlwaysExecute);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

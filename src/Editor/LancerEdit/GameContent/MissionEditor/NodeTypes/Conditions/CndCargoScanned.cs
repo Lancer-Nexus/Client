@@ -24,9 +24,15 @@ public class CndCargoScanned : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        // TODO: transform this into a combobox of different ships or a object depending on type
-        Controls.InputTextIdUndo("Scanning Ship", undoBuffer, () => ref Data.ScanningShip);
-        Controls.InputTextIdUndo("Scanned Ship", undoBuffer, () => ref Data.ScannedShip);
+
+        if (Controls.BeginEditorTable(
+                "CargoScannedFields",
+                ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Scanning Ship", undoBuffer, () => ref Data.ScanningShip, lookups.ShipsAndSolars);
+            nodePopups.StringCombo("Scanned Ship", undoBuffer, () => ref Data.ScanningShip, lookups.ShipsAndSolars);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

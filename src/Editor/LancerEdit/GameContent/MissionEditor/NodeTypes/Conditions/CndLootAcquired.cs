@@ -23,8 +23,13 @@ public class CndLootAcquired : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Ship", undoBuffer, () => ref Data.SourceShip);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+        if (Controls.BeginEditorTable("OnLootAcquiredTractorFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Ship", undoBuffer, () => ref Data.SourceShip, lookups.Ships);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.Loots);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

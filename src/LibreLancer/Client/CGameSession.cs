@@ -1649,6 +1649,10 @@ public partial class CGameSession : IClientPlayer
                 ? spaceGameplay.player.Transform.Position.ToString()
                 : "null");
         }
+        else if (str.TrimEnd() == "/version")
+        {
+            AppendBlue($"Client Version: {Platform.GetInformationalVersion<CGameSession>()}");
+        }
         else if (category is ChatCategory.World or ChatCategory.Region or ChatCategory.Guild or
                  ChatCategory.Alliance or ChatCategory.Party or ChatCategory.Whisper)
         {

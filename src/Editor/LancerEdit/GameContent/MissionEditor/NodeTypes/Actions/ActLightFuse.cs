@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,8 +24,12 @@ public sealed class ActLightFuse : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Fuse", undoBuffer, () => ref Data.Fuse);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+        if (Controls.BeginEditorTable("ActLightFuseFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Fuse", undoBuffer, () => ref Data.Fuse);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsWithPlayer);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

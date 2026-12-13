@@ -24,10 +24,15 @@ public class CndSystemExit : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Any", undoBuffer, () => ref Data.Any);
-        ImGui.BeginDisabled(Data.Any);
-        Controls.InputStringList("Systems", undoBuffer, Data.Systems);
-        ImGui.EndDisabled();
+        if (Controls.BeginEditorTable("OnSystemExitFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Any", undoBuffer, () => ref Data.Any);
+            ImGui.BeginDisabled(Data.Any);
+            nodePopups.StringComboList("Systems", undoBuffer, Data.Systems, gameData.SystemsByName);
+            ImGui.EndDisabled();
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

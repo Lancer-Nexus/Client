@@ -15,8 +15,11 @@ public class Shield : EquipmentModelObject<ShieldEquipment>
         set => _health = value;
     }
 
+    public bool IsOnline => ShieldHealth >= MinHealth && rebuildTimeRemaining < 0;
+
     private float _health;
     private float MinHealth => Equipment.Def.OfflineThreshold * Equipment.Def.MaxCapacity;
+    private double rebuildTimeRemaining = 0f;
     private double suppressTimer;
     private float suppressedRestoreHealth;
     private bool shieldHpActive = false;
@@ -62,12 +65,22 @@ public class Shield : EquipmentModelObject<ShieldEquipment>
             {
                 _health = 0;
             }
-            if(Parent.TryGetComponent<SNPCComponent>(out var n))
+
+            if (Parent.TryGetComponent<SNPCComponent>(out var n))
                 n.TakingDamage(incomingDamage);
+
             if (Parent.TryGetComponent<SSolarComponent>(out var s))
                 s.SendSolarUpdate = true;
+
+            // This hit has knocked out the shield, set the rebuild timer
+            if (_health <= MinHealth)
+            {
+                rebuildTimeRemaining = Equipment.Def.OfflineRebuildTime;
+            }
+
             return true;
         }
+
         return false;
     }
 
@@ -75,6 +88,9 @@ public class Shield : EquipmentModelObject<ShieldEquipment>
     {
         if (!updateCapacities)
             return;
+
+        rebuildTimeRemaining -= delta;
+
         if (suppressTimer > 0)
         {
             _health = 0;
@@ -87,35 +103,27 @@ public class Shield : EquipmentModelObject<ShieldEquipment>
         }
         else
         {
-            if (_health < MinHealth)
-            {
-                var regenRate = MinHealth / Equipment.Def.OfflineRebuildTime;
-                _health += (float) (delta * regenRate);
-                if (_health > MinHealth)
-                    _health = MinHealth;
-            }
-            else
-            {
-                _health += (float)(delta * Equipment.Def.RegenerationRate);
-                if (_health > Equipment.Def.MaxCapacity) _health = Equipment.Def.MaxCapacity;
-            }
+            _health += (float)(delta * Equipment.Def.RegenerationRate);
+            _health = Math.Clamp(_health, 0, Equipment.Def.MaxCapacity);
         }
     }
 
     public override void OnUpdate(double delta, GameWorld world)
     {
         UpdateCapacities(delta);
-        if (ShieldHealth >= MinHealth && !shieldHpActive)
+        if (rebuildTimeRemaining < 0 && ShieldHealth >= MinHealth && !shieldHpActive)
         {
             shieldHpActive = true;
-            if (Parent.TryGetComponent<ShipComponent>(out var ship)) {
+            if (Parent.TryGetComponent<ShipComponent>(out var ship))
+            {
                 ship.ActivateShieldBubble(Attachment!.Name);
             }
         }
         else if (ShieldHealth < MinHealth && shieldHpActive)
         {
             shieldHpActive = false;
-            if (Parent.TryGetComponent<ShipComponent>(out var ship)) {
+            if (Parent.TryGetComponent<ShipComponent>(out var ship))
+            {
                 ship.DeactivateShieldBubble(Attachment!.Name);
             }
         }

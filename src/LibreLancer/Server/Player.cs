@@ -417,11 +417,7 @@ namespace LibreLancer.Server
             msnRuntime.SetCurrentObjective(GeneratedRandomMission.TargetObjectiveNickname, false);
         }
 
-        public bool AllowFreetimePopulation =>
-            Story?.CurrentStory == null ||
-            Story.CurrentMission == null ||
-            Story.CurrentStory.CashUp > 0 ||
-            Story.CurrentStory.Nickname.EndsWith("_loaded", StringComparison.OrdinalIgnoreCase);
+        public bool AllowRandomPop = true;
 
         public void AddRTC(string rtc)
         {

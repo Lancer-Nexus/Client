@@ -40,11 +40,15 @@ public sealed class ActSave : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        var text = string.IsNullOrWhiteSpace(Data.Trigger) ? "No Trigger" : Data.Trigger;
+        if (Controls.BeginEditorTable("ActSaveFields", ImGui.GetContentRegionAvail().X))
+        {
+            var text = string.IsNullOrWhiteSpace(Data.Trigger) ? "No Trigger" : Data.Trigger;
 
-        Controls.DisabledInputTextId("Trigger", text);
+            Controls.DisabledInputTextId("Trigger", text);
 
-        Controls.IdsInputStringUndo("IDS", gameData, popup, undoBuffer, () => ref Data.Ids);
+            Controls.IdsInputStringUndo("IDS", gameData, popup, undoBuffer, () => ref Data.Ids);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

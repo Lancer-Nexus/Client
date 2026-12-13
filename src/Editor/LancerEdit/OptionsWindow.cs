@@ -282,6 +282,14 @@ namespace LancerEdit
             ImGui.SameLine();
             if (ImGui.Button(".."))
                 FileDialog.Open(path => config.BlenderPath = path);
+            ImGui.SameLine();
+            if (ImGui.Button("Check"))
+            {
+                var res = Blender.BlenderPathValid(config.BlenderPath);
+                win.Popups.MessageBox("Blender", res
+                ? "Blender path is valid. You may need to re-open model editors if this path has changed."
+                : "Blender not detected at the specified path.");
+            }
             ImGui.BeginDisabled(true);
             if (!string.IsNullOrWhiteSpace(autodetectedPath)) {
                 ImGui.Text($"Blender was detected at '{autodetectedPath}'");

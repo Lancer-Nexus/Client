@@ -9,6 +9,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes.Conditions;
 public class CndTrue : NodeTriggerEntry
 {
     public override string Name => "Always True";
+    public override bool HasContent => false;
 
     public Cnd_True Data = new();
     public CndTrue(Entry entry): base(NodeColours.Condition)

@@ -28,10 +28,15 @@ public class CndWatchNodeTrigger : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.Combo("Trigger State", undoBuffer, () => ref Data.TriggerState);
-        Controls.HelpMarker(
-            "If true then the conditional will only be successful if the linked trigger is set to active.",
-            true);
+        if (Controls.BeginEditorTable("OnWatchNodeTrigger", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.Combo("Trigger State", undoBuffer, () => ref Data.TriggerState);
+            nodePopups.HelpMarker(
+                "If true then the conditional will only be successful if the linked trigger is set to active.",
+                true);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

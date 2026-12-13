@@ -9,6 +9,68 @@ namespace LibreLancer;
 
 public static class QuaternionEx
 {
+    public static Quaternion Squad(Quaternion value1, Quaternion value2, Quaternion value3, Quaternion value4, float amount)
+    {
+       var start = Quaternion. Slerp( value1,  value4, amount);
+       var end = Quaternion.Slerp(value2, value3, amount);
+       return Quaternion.Slerp(start, end, 2 * amount * (1.0f - amount));
+    }
+
+    public static void SquadSetup(Quaternion value1, Quaternion value2, Quaternion value3, Quaternion value4,
+        out Quaternion a, out Quaternion b, out Quaternion c)
+    {
+        Quaternion q0 = (value1 + value2).LengthSquared() < (value1 - value2).LengthSquared() ? -value1 : value1;
+        Quaternion q2 = (value2 + value3).LengthSquared() < (value2 - value3).LengthSquared() ? -value3 : value3;
+        Quaternion q3 = (value3 + value4).LengthSquared() < (value3 - value4).LengthSquared() ? -value4 : value4;
+        Quaternion q1 = value2;
+
+        Quaternion q1Inverse = Quaternion.Inverse(q1);
+        Quaternion q2Inverse = Quaternion.Inverse(q2);
+
+        a = q1 * Exp((Log(q1Inverse * q0) + Log(q1Inverse * q2)) * -0.25f);
+        b = q2 * Exp((Log(q2Inverse * q3) + Log(q2Inverse * q1)) * -0.25f);
+        c = q2;
+    }
+
+    public static Quaternion Log(Quaternion q)
+    {
+        const float Epsilon = 0.00001f;
+
+        float w = Math.Clamp(q.W, -1.0f, 1.0f);
+
+        float theta = MathF.Acos(w);
+        float sinTheta = MathF.Sin(theta);
+
+        if (sinTheta < Epsilon)
+            return new Quaternion(q.X, q.Y, q.Z, 0.0f);
+
+        float s = theta / sinTheta;
+
+        return new Quaternion(
+            q.X * s,
+            q.Y * s,
+            q.Z * s,
+            0.0f);
+    }
+
+    public static Quaternion Exp(Quaternion q)
+    {
+        float theta = MathF.Sqrt(q.X * q.X + q.Y * q.Y + q.Z * q.Z);
+
+        var (sinTheta, cosTheta) = MathF.SinCos(theta);
+
+        float s = sinTheta / theta;
+
+        if (MathF.Abs(theta) <= 1.0e-6f)
+            s = 1.0f;
+
+        return new Quaternion(
+            q.X * s,
+            q.Y * s,
+            q.Z * s,
+            cosTheta);
+    }
+
     public static Quaternion LookAt(Vector3 sourcePoint, Vector3 destPoint)
     {
         if (MathF.Abs((sourcePoint - destPoint).LengthSquared()) < float.Epsilon)

@@ -30,11 +30,15 @@ public class CndWatchVibe : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Object", undoBuffer, () => ref Data.SourceObject);
-        Controls.InputTextIdUndo("Target Object", undoBuffer, () => ref Data.TargetObject);
+        if (Controls.BeginEditorTable("OnShipDistanceVectorLabelFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Object", undoBuffer, () => ref Data.SourceObject, lookups.ShipsAndSolars );
+            nodePopups.StringCombo("Target Object", undoBuffer, () => ref Data.TargetObject, lookups.ShipsSolarsWithPlayer);
+            nodePopups.Combo("Vibe", undoBuffer, () => ref Data.Vibe);
+            nodePopups.Combo("Operator", undoBuffer, () => ref Data.Operator);
 
-        nodePopups.Combo("Vibe", undoBuffer, () => ref Data.Vibe);
-        nodePopups.Combo("Operator", undoBuffer, () => ref Data.Operator);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

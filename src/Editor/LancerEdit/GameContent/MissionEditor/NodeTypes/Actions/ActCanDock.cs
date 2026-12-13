@@ -24,8 +24,14 @@ public sealed class ActCanDock : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Can Dock", undoBuffer, () => ref Data.CanDock);
-        Controls.InputStringList("Exceptions", undoBuffer, Data.Exceptions);
+        if (Controls.BeginEditorTable("ActCanDockFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Can Dock", undoBuffer, () => ref Data.CanDock);
+            Controls.InputStringList("Exceptions", undoBuffer, Data.Exceptions);
+
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

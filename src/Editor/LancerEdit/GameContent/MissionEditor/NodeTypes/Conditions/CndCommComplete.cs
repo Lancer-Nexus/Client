@@ -21,7 +21,11 @@ public class CndCommComplete : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Dialog", undoBuffer, () => ref Data.Comm);
+        if (Controls.BeginEditorTable("OnCommCompleteFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Dialog", undoBuffer, () => ref Data.Comm, lookups.Dialogs);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

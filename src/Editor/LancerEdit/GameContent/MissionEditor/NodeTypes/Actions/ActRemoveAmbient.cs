@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,7 +24,11 @@ public sealed class ActRemoveAmbient : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Script", undoBuffer, () => ref Data.Script);
+        if (Controls.BeginEditorTable("ActRemoveAmbientFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Script", undoBuffer, () => ref Data.Script);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -9,6 +9,8 @@ using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
+using LibreLancer.Missions.Actions;
+using LibreLancer.Missions.Conditions;
 
 namespace LancerEdit.GameContent.MissionEditor.NodeTypes;
 
@@ -21,6 +23,7 @@ public class NodeMissionTrigger : Node
     private NodeSuspendState suspend = new();
     private MissionScriptEditorTab tab;
     public bool IsCollapsed = false;
+    private bool isEditingName = false;
 
     public NodeMissionTrigger(MissionTrigger data, MissionScriptEditorTab tab) : base(NodeColours.Trigger)
     {
@@ -59,7 +62,7 @@ public class NodeMissionTrigger : Node
         ImGui.PushStyleColor(ImGuiCol.Header, node.Color);
         ImGui.PushStyleColor(ImGuiCol.Button, node.Color);
         ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 0);
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(0,0));
+        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(0, 0));
 
         ImGui.BeginDisabled(list.Count <= 1 || index == 0);
         if (ImGui.Button(ImGuiExt.IDWithExtra($"{Icons.ArrowUp}", node.Id)))
@@ -74,13 +77,23 @@ public class NodeMissionTrigger : Node
         {
             reorder = 1;
         }
+
         ImGui.EndDisabled();
 
         ImGui.SameLine();
         remove = ImGui.Button(ImGuiExt.IDWithExtra($"{Icons.TrashAlt}", node.Id));
 
         ImGui.SameLine();
-        var render = ImGui.CollapsingHeader($"{node.Name}##{node.Id}");
+        var label = $"{node.Name}##{node.Id}";
+
+        var render = node.HasContent ? ImGui.CollapsingHeader(label) : false;
+
+        if (!node.HasContent)
+        {
+            ImGui.CollapsingHeader(
+                label,
+                ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen);
+        }
 
         ImGui.PopStyleVar(2);
         ImGui.PopStyleColor(2);
@@ -110,6 +123,285 @@ public class NodeMissionTrigger : Node
         return cache[index];
     }
 
+
+    public float EstimateHeight()
+    {
+        var iHeight = 24;
+
+        var maxItems = Math.Max(Conditions.Count, Actions.Count);
+
+        return (maxItems * iHeight * 1.85f) + iHeight * 7; //7 controls + 1.85x items
+    }
+
+    public override bool OnContextMenu(PopupManager popups, EditorUndoBuffer undoBuffer)
+    {
+        if (ImGui.MenuItem("Add Action"))
+        {
+            popups.OpenPopup(new NewActionPopup(action =>
+            {
+                var node = NodeTriggerEntry.ActionToNode(action, null);
+                undoBuffer.Commit(new ListAdd<NodeTriggerEntry>("Action", Actions, node));
+            }));
+        }
+
+        if (ImGui.MenuItem("Add Condition"))
+        {
+            popups.OpenPopup(new NewConditionPopup(condition =>
+            {
+                var node = NodeTriggerEntry.ConditionToNode(condition, null);
+                undoBuffer.Commit(new ListAdd<NodeTriggerEntry>("Condition", Conditions, node));
+            }));
+        }
+
+        if (ImGui.MenuItem("Add All Actions and Conditions (Testing)"))
+        {
+            var additions = new List<EditorAction>();
+            foreach (var action in Enum.GetValues<TriggerActions>()
+                         .Where(x => !ScriptedAction.Unsupported.Contains(x))
+                         .OrderBy(x => x.ToString()))
+            {
+                additions.Add(new ListAdd<NodeTriggerEntry>("Action", Actions,
+                    NodeTriggerEntry.ActionToNode(action, null)));
+            }
+
+            foreach (var condition in Enum.GetValues<TriggerConditions>()
+                         .Where(x => !ScriptedCondition.Unsupported.Contains(x))
+                         .OrderBy(x => x.ToString()))
+            {
+                additions.Add(new ListAdd<NodeTriggerEntry>("Condition", Conditions,
+                    NodeTriggerEntry.ConditionToNode(condition, null)));
+            }
+
+            undoBuffer.Commit(EditorAggregateAction.Create(additions.ToArray()));
+        }
+
+        return ImGui.MenuItem("Delete Trigger");
+    }
+
+    public sealed override void Render(GameDataContext gameData, PopupManager popup, EditorUndoBuffer undoBuffer,
+        ref NodeLookups lookups)
+    {
+        var conditionPin = Conditions.Any(t => t.Inputs.Count > 0);
+        var actionPin = Actions.Any(t => t.Outputs.Count > 0);
+
+        var nb = NodeBuilder.Begin(Id, suspend);
+
+        RenderHeader(undoBuffer, ref nb);
+
+        const int szPin = 70;
+        const int szContent = 300;
+        var szRight = szContent + (actionPin ? szPin : 0);
+        var szLeft = szContent + (conditionPin ? szPin : 0);
+        var pad = ImGui.GetStyle().FramePadding.X;
+        var tWidth = szLeft + szRight + 8 * pad;
+
+        RenderPins(tWidth, pad);
+
+        if (IsCollapsed)
+        {
+            nb.Dispose();
+            return;
+        }
+
+        Controls.Separator(tWidth);
+
+        RenderTriggerData(nb.Clipped, tWidth, szLeft, pad, gameData, undoBuffer, ref nb.Popups);
+        RenderEntriesTable(ref nb, conditionPin, actionPin, szPin, szContent, szLeft, szRight, pad, tWidth,
+            gameData, popup, undoBuffer, ref lookups);
+        nb.Dispose();
+    }
+
+    private void RenderHeader(EditorUndoBuffer undoBuffer, ref NodeBuilder nb)
+    {
+        nb.Header(Color);
+
+        ImGui.PushStyleColor(ImGuiCol.Border, 0);
+        ImGui.PushStyleColor(ImGuiCol.Button, 0);
+        if (ImGui.Button(IsCollapsed ? Icons.ArrowDown : Icons.ArrowUp))
+        {
+            IsCollapsed = !IsCollapsed;
+        }
+
+        ImGui.PopStyleColor(2);
+        ImGui.SameLine();
+        if (!isEditingName)
+        {
+            ImGui.Text(Name);
+
+            if (ImGui.IsItemHovered() &&
+                ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
+            {
+                isEditingName = true;
+            }
+        }
+        else
+        {
+            var width = MathF.Max(
+                120f,
+                ImGui.CalcTextSize(Data.Nickname).X + 24f);
+
+            ImGui.SetNextItemWidth(width);
+
+            ImGuiExt.InputTextLogged(
+                "##trigger-name",
+                ref Data.Nickname,
+                250,
+                (oldName, newName) =>
+                {
+                    var duplicate = tab.GetTrigger(newName);
+
+                    if (string.IsNullOrWhiteSpace(newName) ||
+                        (duplicate != null && duplicate != this))
+                    {
+                        Data.Nickname = oldName;
+                        return;
+                    }
+
+                    undoBuffer.Commit(
+                        tab.OnRenameTrigger(this, oldName, newName));
+                },
+                inputId: true);
+
+            if (ImGui.IsItemDeactivated())
+            {
+                isEditingName = false;
+            }
+        }
+
+        nb.EndHeader();
+    }
+
+    private void RenderPins(float tWidth, float pad)
+    {
+        var iconSize = new Vector2(24);
+        var pinPadding = new Vector2(pad * 1.5f, 3);
+
+        NodeEditor.BeginPin(Inputs[0].Id, PinKind.Input);
+        NodeEditor.PinPivotAlignment(new Vector2(0f, 0.5f));
+        NodeEditor.PinPivotSize(new Vector2(0, 0));
+
+        var inputPinY = ImGui.GetCursorPosY();
+        VectorIcons.Icon(iconSize, VectorIcon.Flow, false, Color4.Green);
+        var inputPinMin = ImGui.GetItemRectMin();
+        ImGui.SameLine();
+        ImGui.SetCursorPosY(inputPinY +
+                            (iconSize.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        ImGui.Text(Inputs[0].LinkType.ToString());
+        var inputPinMax = ImGui.GetItemRectMax();
+        var pinRectMinY = inputPinMin.Y - pinPadding.Y - 10f;
+        var pinRectMaxY = inputPinMax.Y + pinPadding.Y;
+        NodeEditor.PinRect(
+            inputPinMin - pinPadding,
+            inputPinMax + pinPadding);
+        NodeEditor.EndPin();
+
+        var szTriggerPin = 75;
+        ImGui.SameLine();
+        ImGui.Dummy(new Vector2(tWidth - 2 * szTriggerPin, 1));
+        ImGui.SameLine();
+        ImGui.SetCursorPosY(inputPinY);
+
+        NodeEditor.BeginPin(Outputs[0].Id, PinKind.Output);
+        NodeEditor.PinPivotAlignment(new Vector2(1f, 0.5f));
+        NodeEditor.PinPivotSize(new Vector2(0, 0));
+        var outputPinY = ImGui.GetCursorPosY();
+        ImGui.SetCursorPosY(outputPinY +
+                            (iconSize.Y - ImGui.GetTextLineHeight()) * 0.5f);
+        ImGui.Text(Outputs[0].LinkType.ToString());
+        var outputPinMin = ImGui.GetItemRectMin();
+        ImGui.SameLine();
+        ImGui.SetCursorPosY(outputPinY);
+        VectorIcons.Icon(iconSize, VectorIcon.Flow, false, Color4.Green);
+        var outputPinMax = ImGui.GetItemRectMax();
+        NodeEditor.PinRect(
+            new Vector2(outputPinMin.X - pinPadding.X, pinRectMinY),
+            new Vector2(outputPinMax.X + pinPadding.X, pinRectMaxY));
+        NodeEditor.EndPin();
+    }
+
+    private void RenderTriggerData(bool clipped, float tWidth, float szLeft, float pad,
+        GameDataContext gameData, EditorUndoBuffer undoBuffer, ref NodePopups nodePopups)
+    {
+        if (clipped)
+        {
+            ImGui.Dummy(new(
+                180,
+                ImGui.GetFrameHeightWithSpacing() * 3 +
+                ImGui.GetFrameHeight() * 1.5f));
+        }
+        else
+        {
+            var repeatableWidth =
+                ImGui.CalcTextSize("Repeatable").X +
+                ImGui.GetFrameHeightWithSpacing() +
+                2 * ImGui.GetStyle().CellPadding.X;
+
+            if (ImGui.BeginTable(
+                    "##triggerDataLayout",
+                    3,
+                    ImGuiTableFlags.PreciseWidths,
+                    new Vector2(tWidth, 0)))
+            {
+                ImGui.TableSetupColumn(
+                    "##triggerDataLeft",
+                    ImGuiTableColumnFlags.WidthFixed,
+                    szLeft + 2 * pad);
+                ImGui.TableSetupColumn(
+                    "##triggerDataCenter",
+                    ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn(
+                    "##triggerDataRight",
+                    ImGuiTableColumnFlags.WidthFixed,
+                    repeatableWidth);
+
+
+                ImGui.TableNextRow();
+
+                ImGui.TableNextColumn();
+                if (Controls.BeginEditorTable(
+                        "MissionTriggerData",
+                        ImGui.GetContentRegionAvail().X))
+                {
+                    nodePopups.StringCombo("System", undoBuffer, () => ref Data.System, gameData.SystemsByName, true);
+                    nodePopups.Combo("Initial State", undoBuffer, () => ref Data.InitState);
+                    Controls.EndEditorTable();
+                }
+
+                ImGui.TableNextColumn();
+                ImGui.TableNextColumn();
+                if (Controls.BeginEditorTable(
+                        "MissionTriggerRepeatable",
+                        ImGui.GetContentRegionAvail().X))
+                {
+                    Controls.CheckboxUndo("Repeatable", undoBuffer, () => ref Data.Repeatable);
+                    Controls.EndEditorTable();
+                }
+
+                ImGui.EndTable();
+            }
+
+            ImGui.Dummy(new Vector2(0, ImGui.GetFrameHeight() * 0.5f));
+        }
+    }
+
+    private void RenderEntriesTable(ref NodeBuilder nb, bool conditionPin, bool actionPin,
+        float szPin, float szContent, float szLeft, float szRight, float pad, float tWidth,
+        GameDataContext gameData, PopupManager popup, EditorUndoBuffer undoBuffer, ref NodeLookups lookups)
+    {
+        ImGui.BeginTable("##trigger", 2, ImGuiTableFlags.PreciseWidths, new Vector2(tWidth, 0));
+        ImGui.TableSetupColumn("Conditions", ImGuiTableColumnFlags.WidthFixed, szLeft + 2 * pad);
+        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, szRight + 2 * pad);
+        ImGui.TableHeadersRow();
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        RenderConditions(nb.Clipped, conditionPin, szPin, szContent, pad, gameData, popup, undoBuffer, ref nb.Popups,
+            ref lookups);
+        ImGui.TableNextColumn();
+        RenderActions(nb.Clipped, actionPin, szPin, szContent, pad, gameData, popup, undoBuffer, ref nb.Popups,
+            ref lookups);
+        ImGui.EndTable();
+    }
+
     private void RenderConditions(bool clipped, bool usePins, float szPin, float szContent, float pad,
         GameDataContext gameData, PopupManager popups, EditorUndoBuffer undoBuffer, ref NodePopups nodePopups,
         ref NodeLookups nodeLookups)
@@ -125,16 +417,16 @@ public class NodeMissionTrigger : Node
 
         KeyValuePair<int, int>? nodeSwap = null;
 
-        for(var i = 0; i < Conditions.Count; i++)
+        for (var i = 0; i < Conditions.Count; i++)
         {
             var e = Conditions[i];
             if (usePins)
             {
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
-                foreach(var input in e.Inputs)
+                foreach (var input in e.Inputs)
                 {
-                    var iconSize  = new Vector2(16);
+                    var iconSize = new Vector2(16);
                     NodeEditor.BeginPin(input.Id, PinKind.Input);
                     NodeEditor.PinPivotAlignment(new Vector2(0f, 0.5f));
                     NodeEditor.PinPivotSize(new Vector2(0, 0));
@@ -143,6 +435,7 @@ public class NodeMissionTrigger : Node
                     ImGui.Text(input.LinkType.ToString());
                     NodeEditor.EndPin();
                 }
+
                 ImGui.TableNextColumn();
             }
 
@@ -199,11 +492,12 @@ public class NodeMissionTrigger : Node
 
         if (nodeSwap is not null)
         {
-            (Conditions[nodeSwap.Value.Key], Conditions[nodeSwap.Value.Value]) = (Conditions[nodeSwap.Value.Value], Conditions[nodeSwap.Value.Key]);
+            (Conditions[nodeSwap.Value.Key], Conditions[nodeSwap.Value.Value]) =
+                (Conditions[nodeSwap.Value.Value], Conditions[nodeSwap.Value.Key]);
         }
     }
 
-    void RenderActions(bool clipped, bool usePins, float szPin, float szContent, float pad,
+    private void RenderActions(bool clipped, bool usePins, float szPin, float szContent, float pad,
         GameDataContext gameData, PopupManager popups, EditorUndoBuffer undoBuffer, ref NodePopups nodePopups,
         ref NodeLookups nodeLookups)
     {
@@ -250,7 +544,7 @@ public class NodeMissionTrigger : Node
                 if (c)
                 {
                     ImGui.PushID(i);
-                    ImGui.Dummy(new Vector2(1, 4) ); //pad
+                    ImGui.Dummy(new Vector2(1, 4)); //pad
                     e.RenderContent(gameData, popups, undoBuffer, ref nodePopups, ref nodeLookups);
                     ImGui.Dummy(new Vector2(1, 4)); //pad
                     ImGui.PopID();
@@ -272,9 +566,9 @@ public class NodeMissionTrigger : Node
             if (usePins)
             {
                 ImGui.TableNextColumn();
-                foreach(var o in e.Outputs)
+                foreach (var o in e.Outputs)
                 {
-                    var iconSize  = new Vector2(16);
+                    var iconSize = new Vector2(16);
                     NodeEditor.BeginPin(o.Id, PinKind.Output);
                     NodeEditor.PinPivotAlignment(new Vector2(1f, 0.5f));
                     NodeEditor.PinPivotSize(new Vector2(0, 0));
@@ -293,137 +587,11 @@ public class NodeMissionTrigger : Node
 
         if (nodeSwap is not null)
         {
-            (Actions[nodeSwap.Value.Key], Actions[nodeSwap.Value.Value]) = (Actions[nodeSwap.Value.Value], Actions[nodeSwap.Value.Key]);
+            (Actions[nodeSwap.Value.Key], Actions[nodeSwap.Value.Value]) =
+                (Actions[nodeSwap.Value.Value], Actions[nodeSwap.Value.Key]);
         }
     }
 
-    public float EstimateHeight()
-    {
-        var iHeight = 24;
-
-        var maxItems = Math.Max(Conditions.Count, Actions.Count);
-
-        return (maxItems * iHeight * 1.85f) + iHeight * 7; //7 controls + 1.85x items
-    }
-
-    public override bool OnContextMenu(PopupManager popups, EditorUndoBuffer undoBuffer)
-    {
-        if (ImGui.MenuItem("Add Action"))
-        {
-            popups.OpenPopup(new NewActionPopup(action =>
-            {
-                var node = NodeTriggerEntry.ActionToNode(action, null);
-                undoBuffer.Commit(new ListAdd<NodeTriggerEntry>("Action", Actions, node));
-            }));
-        }
-
-        if (ImGui.MenuItem("Add Condition"))
-        {
-            popups.OpenPopup(new NewConditionPopup(condition =>
-            {
-                var node = NodeTriggerEntry.ConditionToNode(condition, null);
-                undoBuffer.Commit(new ListAdd<NodeTriggerEntry>("Condition", Conditions, node));
-            }));
-        }
-
-        return ImGui.MenuItem("Delete Trigger");
-    }
-
-    public sealed override void Render(GameDataContext gameData, PopupManager popup, EditorUndoBuffer undoBuffer,
-        ref NodeLookups lookups)
-    {
-        // Measurements
-        // Do we need to use pins?
-        var conditionPin = Conditions.Any(t => t.Inputs.Count > 0);
-        var actionPin = Actions.Any(t => t.Outputs.Count > 0);
-
-        var szPin = 70;
-        var szContent = 300;
-        var szRight = szContent + (actionPin ? szPin : 0);
-        var szLeft = szContent + (conditionPin ? szPin : 0);
-        var pad = ImGui.GetStyle().FramePadding.X;
-
-
-        var iconSize  = new Vector2(24);
-        var nb = NodeBuilder.Begin(Id, suspend);
-
-        nb.Header(Color);
-
-        ImGui.PushStyleColor(ImGuiCol.Border, 0);
-        ImGui.PushStyleColor(ImGuiCol.Button, 0);
-        if (ImGui.Button(IsCollapsed ? Icons.ArrowDown : Icons.ArrowUp))
-        {
-            IsCollapsed = !IsCollapsed;
-        }
-
-        ImGui.PopStyleColor(2);
-        ImGui.SameLine();
-        ImGui.Text(Name);
-        nb.EndHeader();
-
-        NodeEditor.BeginPin(Inputs[0].Id, PinKind.Input);
-        NodeEditor.PinPivotAlignment(new Vector2(0f, 0.5f));
-        NodeEditor.PinPivotSize(new Vector2(0, 0));
-        VectorIcons.Icon(iconSize, VectorIcon.Flow, false, Color4.Green);
-        ImGui.SameLine();
-        ImGui.Text(Inputs[0].LinkType.ToString());
-        NodeEditor.EndPin();
-
-        var szTriggerPin = 75;
-        var tWidth = szLeft + szRight + 8 * pad;
-        ImGui.SameLine();
-        ImGui.Dummy(new Vector2(tWidth - 2 * szTriggerPin, 1));
-        ImGui.SameLine();
-
-        NodeEditor.BeginPin(Outputs[0].Id, PinKind.Output);
-        NodeEditor.PinPivotAlignment(new Vector2(1f, 0.5f));
-        NodeEditor.PinPivotSize(new Vector2(0, 0));
-        ImGui.Text(Outputs[0].LinkType.ToString());
-        ImGui.SameLine();
-        VectorIcons.Icon(iconSize, VectorIcon.Flow, false, Color4.Green);
-        NodeEditor.EndPin();
-
-        if (IsCollapsed)
-        {
-            nb.Dispose();
-            return;
-        }
-
-        if (nb.Clipped)
-        {
-            ImGui.Dummy(new(180, ImGui.GetFrameHeightWithSpacing() * 3 + ImGui.GetFrameHeight()));
-        }
-        else
-        {
-            ImGui.PushItemWidth(180);
-            ImGui.AlignTextToFramePadding();
-            ImGui.Text("ID");
-            ImGui.SameLine();
-            Controls.InputItemNickname("##id", undoBuffer, Data,
-                (n, _) => {
-                    var node = tab.GetTrigger(n);
-                    return node != null && node != this; },
-                (_, o, u) => tab.OnRenameTrigger(this, o, u));
-            nb.Popups.StringCombo("System", undoBuffer, () => ref Data.System, gameData.SystemsByName, true);
-            Controls.CheckboxUndo("Repeatable", undoBuffer, () => ref Data.Repeatable);
-            nb.Popups.Combo("Initial State", undoBuffer, () => ref Data.InitState);
-            ImGui.PopItemWidth();
-        }
-
-        // Draw conditions/actions
-        ImGui.BeginTable("##trigger", 2, ImGuiTableFlags.PreciseWidths, new Vector2(szLeft + szRight + 8 * pad, 0));
-        ImGui.TableSetupColumn("Conditions", ImGuiTableColumnFlags.WidthFixed, szLeft + 2 * pad);
-        ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed, szRight + 2 * pad);
-        ImGui.TableHeadersRow();
-        ImGui.TableNextRow();
-        ImGui.TableNextColumn();
-        RenderConditions(nb.Clipped, conditionPin, szPin, szContent, pad, gameData, popup, undoBuffer, ref nb.Popups, ref lookups);
-        ImGui.TableNextColumn();
-        RenderActions(nb.Clipped ,actionPin, szPin, szContent, pad, gameData, popup, undoBuffer, ref nb.Popups, ref lookups);
-        ImGui.EndTable();
-        nb.Dispose();
-
-    }
 
     public void WriteNode(IniBuilder builder)
     {
@@ -435,7 +603,7 @@ public class NodeMissionTrigger : Node
         }
 
         s.Entry("nickname", Data.Nickname);
-        if(Data.InitState != TriggerInitState.INACTIVE)
+        if (Data.InitState != TriggerInitState.INACTIVE)
             s.Entry("InitState", Data.InitState.ToString());
         if (Data.System != string.Empty)
         {

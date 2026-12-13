@@ -26,8 +26,13 @@ public sealed class ActEnableManeuver : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.Combo("Maneuver", undoBuffer, () => ref Data.Maneuver);
-        Controls.CheckboxUndo("Enabled", undoBuffer, () => ref Data.Enabled);
+        if (Controls.BeginEditorTable("ActEnableManeuver.cs", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.Combo("Maneuver", undoBuffer, () => ref Data.Maneuver);
+            Controls.CheckboxUndo("Enabled", undoBuffer, () => ref Data.Enabled);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

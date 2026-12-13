@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,7 +24,11 @@ public sealed class ActRemoveRtc : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("RTC", undoBuffer, () => ref Data.RTC);
+        if (Controls.BeginEditorTable("ActRemoveRtcFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("RTC", undoBuffer, () => ref Data.RTC, gameData.Rtcs.Scripts);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

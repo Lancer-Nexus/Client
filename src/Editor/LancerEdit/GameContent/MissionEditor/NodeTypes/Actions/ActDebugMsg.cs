@@ -20,7 +20,12 @@ public sealed class ActDebugMsg : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextUndo("Message", undoBuffer, () => ref Data.Message);
+        if (Controls.BeginEditorTable("ActDebugMessageFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextUndo("Message", undoBuffer, () => ref Data.Message);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

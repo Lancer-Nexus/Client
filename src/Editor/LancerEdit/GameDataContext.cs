@@ -139,10 +139,14 @@ public class GameDataContext : IDisposable
             x => x == null ? "(none)" : $"{x.Nickname} ({GameData.GetString(x.IdsName)})"
         );
         Encounters = new(this);
+        Rtcs = new(this);
+        ThornScripts = new(this);
     }
 
     public ObjectLookup<Base> Bases;
     public EncounterLookup Encounters;
+    public RtcLookup Rtcs;
+    public ThornLookup ThornScripts;
     public ObjectLookup<Faction> Factions;
     public ObjectLookup<Ship> Ships;
     public ObjectLookup<Equipment> Equipment;

@@ -9,6 +9,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes.Conditions;
 public class CndSpaceEnter : NodeTriggerEntry
 {
     public override string Name => "On Space Enter";
+    public override bool HasContent => false;
 
     public Cnd_SpaceEnter Data = new();
     public CndSpaceEnter(Entry entry): base(NodeColours.Condition)

@@ -452,7 +452,7 @@ namespace LibreLancer.World
         }
 
 
-        public GameObject? GetSelection(ICamera camera, GameObject self, float x, float y, float vpWidth,
+        public GameObject? GetSelection(ICamera camera, GameObject? self, float x, float y, float vpWidth,
             float vpHeight)
         {
             var cameraProjection = camera.Projection;
@@ -466,7 +466,7 @@ namespace LibreLancer.World
             GameObject? selected = null;
             var selectedDistance = SelectionMaxDistance;
 
-            if (Physics != null && Physics.PointRaycast(self.PhysicsComponent?.Body, start, direction,
+            if (Physics != null && Physics.PointRaycast(self?.PhysicsComponent?.Body, start, direction,
                     SelectionMaxDistance, false, out var contactPoint, out var body, out _, IsSelectablePhysicsObject) &&
                 body?.Tag is GameObject hit)
             {

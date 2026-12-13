@@ -62,7 +62,7 @@ public class FreelancerIni
 
     public string MousePath { get; private set; }
     public string CamerasPath { get; private set; }
-    public string ConstantsPath { get; private set; }
+    public string? ConstantsPath { get; private set; }
 
     public string? NavmapPath { get; private set; }
 

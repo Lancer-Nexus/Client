@@ -23,7 +23,12 @@ public class CndMissionResponse : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Accept", undoBuffer, () => ref Data.accept);
+        if (Controls.BeginEditorTable("OnMissionResponseFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Accept", undoBuffer, () => ref Data.accept);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

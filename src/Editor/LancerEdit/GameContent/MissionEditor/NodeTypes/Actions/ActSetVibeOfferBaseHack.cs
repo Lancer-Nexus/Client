@@ -24,8 +24,11 @@ public sealed class ActSetVibeOfferBaseHack : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        // TODO: Transform into combo if possible
-        Controls.InputTextIdUndo("Base", undoBuffer, () => ref Data.Id);
+        if (Controls.BeginEditorTable("ActSetVibeOfferBaseHackFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Id, gameData.BasesByName);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

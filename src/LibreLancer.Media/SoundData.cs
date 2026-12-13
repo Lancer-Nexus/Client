@@ -17,16 +17,54 @@ public class SoundData : IDisposable
     internal int Frequency;
 
     private bool disposed = false;
+    private bool freed = false;
     private int refCount = 1;
-    internal void Reference()
+
+    internal sealed class SoundDataRef : IDisposable
     {
-        Interlocked.Increment(ref refCount);
+        private SoundData? _data;
+
+        internal SoundDataRef(SoundData data)
+        {
+            _data = data;
+            _data.Reference(); // Increment ref count upon creation
+        }
+
+        public SoundData Target => _data ?? throw new ObjectDisposedException(nameof(SoundDataRef));
+
+        public void Dispose()
+        {
+            // Interlocked exchange ensures Dereference is called exactly once
+            var data = Interlocked.Exchange(ref _data, null);
+            data?.Dereference();
+        }
     }
-    internal void Dereference()
+
+
+    internal SoundDataRef Acquire() => new (this);
+
+
+    private void Reference()
+    {
+        if (Interlocked.Increment(ref refCount) == 1)
+        {
+            if (freed)
+            {
+                throw new Exception("Tried to reference freed SoundData");
+            }
+        }
+    }
+
+    private void Dereference()
     {
         if (Interlocked.Decrement(ref refCount) == 0)
         {
+            if (freed)
+            {
+                throw new Exception("Double-free of SoundData");
+            }
             Data?.Dispose();
+            freed = true;
         }
     }
 

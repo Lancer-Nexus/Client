@@ -24,7 +24,11 @@ public sealed class ActAdjustAccount : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputIntUndo("Amount", undoBuffer, () => ref Data.Amount);
+        if (Controls.BeginEditorTable("NodeActAddAccountFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputIntUndo("Amount", undoBuffer, () => ref Data.Amount);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -27,7 +27,10 @@ public sealed class ActPlaySound : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Sound Id", undoBuffer, () => ref Data.Effect);
+        if (Controls.BeginEditorTable("ActPlaySoundFields", ImGui.GetContentRegionAvail().X))
+        {
+        var effects = gameData.GameData.AllSounds.Select(x => x.Nickname).Order().ToArray();
+        nodePopups.StringCombo("Sound Id", undoBuffer, () => ref Data.Effect, effects);
         var sound = gameData.GameData.AllSounds.FirstOrDefault(x => x.Nickname.Equals(Data.Effect, StringComparison.OrdinalIgnoreCase));
 
         if (sound is not null)
@@ -36,6 +39,8 @@ public sealed class ActPlaySound : NodeTriggerEntry
             {
                 gameData.Sounds.PlayOneShot(sound.Nickname);
             }
+        }
+            Controls.EndEditorTable();
         }
     }
 

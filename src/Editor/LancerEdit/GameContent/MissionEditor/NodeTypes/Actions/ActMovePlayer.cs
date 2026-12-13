@@ -24,8 +24,12 @@ public sealed class ActMovePlayer : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
-        Controls.InputFloatUndo("Unknown",  undoBuffer, () => ref Data.Unknown);
+        if (Controls.BeginEditorTable("ActMovePlayerFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
+            Controls.InputFloatUndo("Unknown",  undoBuffer, () => ref Data.Unknown);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

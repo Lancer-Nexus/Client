@@ -939,3 +939,9 @@ jump-gate route.
 | 2961 | Sync Gateway session refresh and current Nexus system inventory |
 
 | 2962 | Preserve retail CMP MaterialAnim MAKeys during parsing |
+
+| 2963 | Reconcile the applied overlay with the maintained series after the Discovery audio and language commits |
+
+| 2964 | Mirror the Protocol README reconciliation into the pinned submodule overlay |
+
+| 2965 | Port self-contained Codeberg upstream fixes for Thn, simulation data, audio and the editor |

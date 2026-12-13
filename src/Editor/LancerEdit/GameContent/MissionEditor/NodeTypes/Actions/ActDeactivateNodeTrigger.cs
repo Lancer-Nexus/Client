@@ -9,6 +9,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes.Actions;
 public sealed class ActDeactivateNodeTrigger : NodeTriggerEntry
 {
     public override string Name => "Deactivate Trigger";
+    public override bool HasContent { get; }
 
     public readonly Act_DeactTrig Data;
     public ActDeactivateNodeTrigger(MissionAction action): base( NodeColours.Action)
@@ -23,9 +24,6 @@ public sealed class ActDeactivateNodeTrigger : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        var text = string.IsNullOrWhiteSpace(Data.Trigger) ? "No Trigger" : Data.Trigger;
-
-        Controls.DisabledInputTextId("Trigger", text);
     }
 
     public override void OnLinkCreated(NodeLink link)

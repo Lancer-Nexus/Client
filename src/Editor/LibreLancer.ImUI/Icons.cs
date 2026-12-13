@@ -72,6 +72,17 @@ public static class Icons
     public const char SquareCornersInverted = '\uf066';
     public const char QuestionCircle = '\uf059';
     public const char Exclamation = '\uf12a';
+    // Mission Trigger Icons
+    public const char Ship = '\uf197';
+    public const char Solar = '\uf7bf';
+    public const char Formation = '\uf542';
+    public const char NPC = '\uf4fb';
+    public const char Label = '\uf02b';
+    public const char Objective = '\uf024';
+    public const char ObjectiveList = '\uf46c';
+    public const char Dialog = '\uf086';
+    // Loot uses Gift
+
     //View Mode
     public const char Image = '\uf03e';
     public const char Lightbulb = '\uf0eb';

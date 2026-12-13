@@ -24,7 +24,11 @@ public sealed class ActLockManeuvers : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Lock", undoBuffer, () => ref Data.Lock);
+        if (Controls.BeginEditorTable("ActLockManeuversFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Lock", undoBuffer, () => ref Data.Lock);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

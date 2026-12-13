@@ -23,7 +23,12 @@ public class CndHasMission : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Has Mission", undoBuffer, () => ref Data.HasMission);
+        if (Controls.BeginEditorTable("OnHasMissionFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Has Mission", undoBuffer, () => ref Data.HasMission);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -24,8 +24,12 @@ public sealed class ActJumper : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
-        Controls.CheckboxUndo("Jump With Player", undoBuffer, () => ref Data.JumpWithPlayer);
+        if (Controls.BeginEditorTable("ActJumperFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+            Controls.CheckboxUndo("Jump With Player", undoBuffer, () => ref Data.JumpWithPlayer);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

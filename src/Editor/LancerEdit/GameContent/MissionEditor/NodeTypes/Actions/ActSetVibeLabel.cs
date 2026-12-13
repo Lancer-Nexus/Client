@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -25,9 +26,13 @@ public sealed class ActSetVibeLabel : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActSetVibeLabelFields", ImGui.GetContentRegionAvail().X))
+        {
         nodePopups.Combo("Vibe", undoBuffer, () => ref Data.Vibe);
         nodePopups.StringCombo("Label 1", undoBuffer, () => ref Data.Label1, lookups.Labels);
         nodePopups.StringCombo("Label 2", undoBuffer, () => ref Data.Label2, lookups.Labels);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

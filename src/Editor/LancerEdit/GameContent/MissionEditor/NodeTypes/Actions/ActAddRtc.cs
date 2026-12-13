@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,8 +24,13 @@ public sealed class ActAddRtc : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextUndo("RTC", undoBuffer, () => ref Data.RTC);
-        Controls.CheckboxUndo("Repeatable", undoBuffer, () => ref Data.Repeatable);
+        if (Controls.BeginEditorTable("OnAddRtcFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("RTC", undoBuffer, () => ref Data.RTC, gameData.Rtcs.Scripts);
+            Controls.CheckboxUndo("Repeatable", undoBuffer, () => ref Data.Repeatable);
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -170,8 +170,7 @@ public static class AppHandler
     {
         var addVersion = j == 0;
         builder ??= new StringBuilder();
-        builder.AppendLine(ex.Message);
-        builder.AppendLine(ex.StackTrace);
+        builder.AppendLine(ex.ToString());
         j++;
         if (j > 100)
         {

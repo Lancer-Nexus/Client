@@ -24,9 +24,13 @@ public sealed class ActRelocateShip : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
-        // TODO: Orientation can be null?
-        // Controls.InputFlQuaternion("Orientation", ref Data.Orientation);
+        if (Controls.BeginEditorTable("ActRelocateShipFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
+            // TODO: Orientation can be null?
+            // Controls.InputFlQuaternion("Orientation", ref Data.Orientation);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

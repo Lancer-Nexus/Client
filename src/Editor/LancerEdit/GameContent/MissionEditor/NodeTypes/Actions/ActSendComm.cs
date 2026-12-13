@@ -28,28 +28,26 @@ public sealed class ActSendComm : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source", undoBuffer, () => ref Data.Source);
-        Controls.InputTextIdUndo("Destination", undoBuffer, () => ref Data.Destination);
+        if (Controls.BeginEditorTable("ActSendCommFields", ImGui.GetContentRegionAvail().X))
+        {
+        nodePopups.StringCombo("Source", undoBuffer, () => ref Data.Source, lookups.ShipsSolarsWithPlayer);
+        nodePopups.StringCombo("Destination", undoBuffer, () => ref Data.Destination, lookups.ShipsSolarsWithPlayer);
         Controls.InputTextIdUndo("Line", undoBuffer, () => ref Data.Line);
 
-        if (!ImGui.Button(Icons.Play + " Play Line"))
-        {
-            return;
-        }
-
-        if (!string.IsNullOrWhiteSpace(Data.Source) &&
+        if (ImGui.Button(Icons.Play + " Play Line") &&
+            !string.IsNullOrWhiteSpace(Data.Source) &&
             lookups.MissionIni.Ships.TryGetValue(Data.Source, out var source)
             && !string.IsNullOrWhiteSpace(source?.NPC?.Voice))
         {
             gameData.Sounds.PlayVoiceLine(source.NPC.Voice, Data.Line);
-            return;
         }
-
-        if (!string.IsNullOrWhiteSpace(Data.Source) &&
+        else if (ImGui.IsItemClicked() && !string.IsNullOrWhiteSpace(Data.Source) &&
             lookups.MissionIni.Solars.TryGetValue(Data.Source, out var source2) &&
             !string.IsNullOrWhiteSpace(source2.Voice))
         {
             gameData.Sounds.PlayVoiceLine(source2.Voice, Data.Line);
+        }
+            Controls.EndEditorTable();
         }
     }
 

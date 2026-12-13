@@ -24,7 +24,12 @@ public sealed class ActHostileClamp : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.Enabled);
+        if (Controls.BeginEditorTable("ActHostileClamp", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.Enabled);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

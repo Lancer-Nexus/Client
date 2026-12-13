@@ -11,6 +11,7 @@ using System.Linq;
 using System.Numerics;
 using System.Resources;
 using System.Runtime;
+using System.Threading;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.Archetypes;
@@ -20,6 +21,7 @@ using LibreLancer.Data.GameData.RandomMissions;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Data.Schema;
 using LibreLancer.Data.Schema.Audio;
+using LibreLancer.Data.Schema.Cockpits;
 using LibreLancer.Data.Schema.Effects;
 using LibreLancer.Data.Schema.Equipment;
 using LibreLancer.Data.Schema.Fuses;
@@ -104,10 +106,13 @@ public class GameItemDb
     private Dictionary<string, string> shipToIcon = new(StringComparer.OrdinalIgnoreCase);
 
     private Dictionary<string, ResolvedTexturePanels> tpanels = new(StringComparer.OrdinalIgnoreCase);
+    private Lock tPanelsLock = new();
+
+    private Dictionary<string, ShipCockpit?> cockpits = new(StringComparer.OrdinalIgnoreCase);
+    private Lock cockpitsLock = new();
 
     private Dictionary<GenericScriptKey, ResolvedThn[]> gcsScripts = new();
 
-    private object tPanelsLock = new();
 
     private EffectStorage fxdata = null!;
 
@@ -1340,10 +1345,10 @@ public class GameItemDb
                     FlameEffect = Effects.Get(deng.FlameEffect)
                 };
 
-                if (deng.CruiseSpeed > 0)
-                {
-                    engequip.CruiseSpeed = deng.CruiseSpeed;
-                }
+                engequip.CruiseSpeed = deng.CruiseSpeed > 0
+                    ? deng.CruiseSpeed
+                    : flData.Constants.EngineEquipConsts.CruisingSpeed;
+                engequip.CruiseAccelTime = flData.Constants.EngineEquipConsts.CruiseAccelTime;
 
                 equip = engequip;
             }
@@ -1820,6 +1825,39 @@ public class GameItemDb
         FLLog.Info("Game", "Calculating shortest paths");
         ShortestPaths.CalculateShortestPaths(this);
         FLLog.Info("Game", "Shortest paths calculated");
+    }
+
+    private ShipCockpit? GetCockpit(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return null;
+        var file = DataPath(path);
+        if (file == null)
+            return null;
+        lock (cockpitsLock)
+        {
+            if (cockpits.TryGetValue(file, out var c))
+            {
+                return c;
+            }
+            if (!VFS.FileExists(file))
+            {
+                cockpits[file] = null;
+                return null;
+            }
+
+            var ini = new CockpitIni(file, VFS);
+            var mdl = ResolveDrawable(ini.Cockpit?.Mesh);
+            if (mdl == null)
+            {
+                cockpits[file] = null;
+                return null;
+            }
+            c = new ShipCockpit(file, mdl);
+            c.TurretCamera = ini.TurretCamera;
+            cockpits[file] = c;
+            return c;
+        }
     }
 
     private ResolvedTexturePanels? TexturePanelFile(string f, string srcPath)
@@ -2445,7 +2483,7 @@ public class GameItemDb
             ship.HpBaySurface = orig.HpBaySurface;
             ship.HpBayExternal = orig.HpBayExternal;
             ship.SeparableParts = orig.CollisionGroups.Select(FromCollisionGroup).ToList();
-
+            ship.Cockpit = GetCockpit(orig.Cockpit);
             foreach (var fuse in orig.Fuses)
             {
                 ship.Fuses.Add(new DamageFuse()

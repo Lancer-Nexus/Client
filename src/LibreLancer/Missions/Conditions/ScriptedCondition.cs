@@ -294,7 +294,7 @@ public class Cnd_TLEntered :
     protected override bool EventCheck(TLEnteredEvent ev, MissionRuntime runtime, ActiveCondition self)
         => IdEqual(ev.Ship, Source) &&
            IdEqual(ev.StartRing, StartRing) &&
-           (NextRing == null || IdEqual(ev.NextRing, NextRing));
+           (string.IsNullOrWhiteSpace(NextRing) || IdEqual(ev.NextRing, NextRing));
 
     public override void Write(IniBuilder.IniSectionBuilder section)
     {
@@ -606,8 +606,7 @@ public class Cnd_ProjHit : EventListenerCondition<ProjectileHitEvent>
 
 public class Cnd_PopUpDialog : SingleEventListenerCondition<ClosePopupEvent>
 {
-    // TODO: Make popup dialog options use a enum
-    public string PopUpOption = "CLOSE";
+    public PopUpOption PopUpOption = PopUpOption.CLOSE;
 
     public Cnd_PopUpDialog()
     {
@@ -615,15 +614,15 @@ public class Cnd_PopUpDialog : SingleEventListenerCondition<ClosePopupEvent>
 
     public Cnd_PopUpDialog(Entry entry)
     {
-        GetString(nameof(PopUpOption), 0, out PopUpOption, entry);
+        GetEnum(nameof(PopUpOption), 0, out PopUpOption, entry);
     }
 
     protected override bool EventCheck(ClosePopupEvent ev, MissionRuntime runtime, ActiveCondition self)
-        => IdEqual(ev.Button, PopUpOption);
+        => IdEqual(ev.Button, PopUpOption.ToString());
 
     public override void Write(IniBuilder.IniSectionBuilder section)
     {
-        section.Entry("Cnd_PopUpDialog", PopUpOption);
+        section.Entry("Cnd_PopUpDialog", PopUpOption.ToString());
     }
 }
 

@@ -9,6 +9,7 @@ using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.Data.Schema.Save;
 using LibreLancer.Net;
+using LibreLancer.Server;
 
 namespace LibreLancer.Missions.Actions;
 
@@ -183,6 +184,12 @@ public class Act_RandomPop : ScriptedAction
     public override void Write(IniBuilder.IniSectionBuilder section)
     {
         section.Entry("Act_RandomPop", On ? "on" : "off");
+    }
+
+    public override void Invoke(MissionRuntime runtime, MissionScript script)
+    {
+        runtime.Player.AllowRandomPop = On;
+        FLLog.Info("Act_RandomPop", $"Population spawning state set to {On}");
     }
 }
 

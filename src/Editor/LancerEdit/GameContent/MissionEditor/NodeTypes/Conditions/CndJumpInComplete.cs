@@ -22,7 +22,13 @@ public class CndJumpInComplete : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("System", undoBuffer, () => ref Data.System);
+        if (Controls.BeginEditorTable("OnJumpInCompleteFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("System", undoBuffer, () => ref Data.System, gameData.SystemsByName, true);
+
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

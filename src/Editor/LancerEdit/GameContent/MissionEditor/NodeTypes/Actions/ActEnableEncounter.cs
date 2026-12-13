@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,7 +24,12 @@ public sealed class ActEnableEncounter : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Encounter", undoBuffer, () => ref Data.Encounter);
+        if (Controls.BeginEditorTable("ActDisableEncounter", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Encounter", undoBuffer, () => ref Data.Encounter, gameData.Encounters.Archetypes);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

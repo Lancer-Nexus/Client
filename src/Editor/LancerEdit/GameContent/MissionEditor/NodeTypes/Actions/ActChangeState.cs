@@ -24,10 +24,15 @@ public sealed class ActChangeState : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Success", undoBuffer, () => ref Data.Succeed);
-        ImGui.BeginDisabled(Data.Succeed);
-        Controls.IdsInputStringUndo("IDS", gameData, popup, undoBuffer, () => ref Data.Ids);
-        ImGui.EndDisabled();
+        if (Controls.BeginEditorTable("", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Success", undoBuffer, () => ref Data.Succeed);
+            ImGui.BeginDisabled(Data.Succeed);
+            Controls.IdsInputStringUndo("IDS", gameData, popup, undoBuffer, () => ref Data.Ids);
+            ImGui.EndDisabled();
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

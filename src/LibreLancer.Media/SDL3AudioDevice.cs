@@ -14,13 +14,15 @@ namespace LibreLancer.Media;
 /// <summary>SDL3 playback for one-shot and looping sound effects.</summary>
 internal sealed class SDL3AudioDevice : IDisposable
 {
-    private sealed class Voice(SoundInstance instance, IntPtr leftStream, IntPtr rightStream, SoundData data, bool spatial,
+    private sealed class Voice(SoundInstance instance, IntPtr leftStream, IntPtr rightStream,
+        SoundData.SoundDataRef reference, bool spatial,
         bool looping, int channels, int sampleBytes, int dataPosition)
     {
         public IntPtr LeftStream { get; } = leftStream;
         public SoundInstance Instance { get; } = instance;
         public IntPtr RightStream { get; } = rightStream;
-        public SoundData Data { get; } = data;
+        public SoundData.SoundDataRef Reference { get; } = reference;
+        public SoundData Data => Reference.Target;
         public bool Spatial { get; } = spatial;
         public bool Looping { get; } = looping;
         public int Channels { get; } = channels;
@@ -125,7 +127,7 @@ internal sealed class SDL3AudioDevice : IDisposable
     public unsafe bool TryStart(SoundInstance instance, float offset, float leftGain, float rightGain,
         bool spatial, bool looping)
     {
-        if (device == 0 || disposed || instance.Data.Data is null || instance.Data.DataLength <= 0)
+        if (device == 0 || disposed || instance.SoundData.Data is null || instance.SoundData.DataLength <= 0)
             return false;
         Stop(instance);
         if (voices.Count >= MaximumVoices)
@@ -147,7 +149,7 @@ internal sealed class SDL3AudioDevice : IDisposable
             lowestPriority.Instance.PlayingOnSDL3 = false;
         }
 
-        var (format, channels, sampleBytes) = instance.Data.Format switch
+        var (format, channels, sampleBytes) = instance.SoundData.Format switch
         {
             Al.AL_FORMAT_MONO8 => (SDL3AudioFormat.Unsigned8, 1, 1),
             Al.AL_FORMAT_MONO16 => (SDL3AudioFormat.Signed16, 1, 2),
@@ -157,14 +159,14 @@ internal sealed class SDL3AudioDevice : IDisposable
         };
         if (channels == 0)
         {
-            FLLog.Warning("Audio", $"SDL3 cannot play OpenAL format 0x{instance.Data.Format:X4}; using OpenAL fallback");
+            FLLog.Warning("Audio", $"SDL3 cannot play OpenAL format 0x{instance.SoundData.Format:X4}; using OpenAL fallback");
             return false;
         }
         var inputSpec = new SDL3AudioSpec
         {
             Format = format,
             Channels = spatial ? 2 : channels,
-            Frequency = instance.Data.Frequency
+            Frequency = instance.SoundData.Frequency
         };
         var outputSpec = new SDL3AudioSpec
         {
@@ -186,7 +188,7 @@ internal sealed class SDL3AudioDevice : IDisposable
             return false;
         }
 
-        instance.Data.Reference();
+        var dataReference = instance.SoundData.Acquire();
         var retained = true;
         var leftBound = false;
         var rightBound = false;
@@ -202,14 +204,14 @@ internal sealed class SDL3AudioDevice : IDisposable
                 rightBound = true;
             }
             var frameBytes = channels * sampleBytes;
-            var startFrame = Math.Clamp((long)(Math.Max(0, offset) * instance.Data.Frequency), 0,
-                instance.Data.DataLength / frameBytes);
+            var startFrame = Math.Clamp((long)(Math.Max(0, offset) * instance.SoundData.Frequency), 0,
+                instance.SoundData.DataLength / frameBytes);
             var startByte = checked((int)(startFrame * frameBytes));
-            var byteCount = instance.Data.DataLength - startByte;
-            var pcm = IntPtr.Add(instance.Data.Data.Handle, startByte);
+            var byteCount = instance.SoundData.DataLength - startByte;
+            var pcm = IntPtr.Add(instance.SoundData.Data.Handle, startByte);
             if (byteCount > 0 && looping)
             {
-                var voice = new Voice(instance, leftStream, rightStream, instance.Data, spatial, true,
+                var voice = new Voice(instance, leftStream, rightStream, dataReference, spatial, true,
                     channels, sampleBytes, startByte);
                 QueueLoopData(voice, GetLoopTargetQueuedBytes(voice));
                 if (SDL3.SDL_GetAudioStreamQueued(leftStream) <= 0 ||
@@ -250,8 +252,8 @@ internal sealed class SDL3AudioDevice : IDisposable
             if (!SDL3.SDL3Audio_SetAudioStreamFrequencyRatio(leftStream, pitch) ||
                 (spatial && !SDL3.SDL3Audio_SetAudioStreamFrequencyRatio(rightStream, pitch)))
                 throw new InvalidOperationException($"SDL3 sound pitch setup failed: {SDL3.SDL_GetError()}");
-            var oneShotVoice = new Voice(instance, leftStream, rightStream, instance.Data, spatial, false,
-                channels, sampleBytes, instance.Data.DataLength);
+            var oneShotVoice = new Voice(instance, leftStream, rightStream, dataReference, spatial, false,
+                channels, sampleBytes, instance.SoundData.DataLength);
             voices.Add(instance, oneShotVoice);
             instance.SDL3QueuedBytes = QueuedBytesForVoice(oneShotVoice);
             retained = false;
@@ -272,7 +274,7 @@ internal sealed class SDL3AudioDevice : IDisposable
         finally
         {
             if (retained)
-                instance.Data.Dereference();
+                dataReference.Dispose();
         }
     }
 
@@ -562,7 +564,7 @@ internal sealed class SDL3AudioDevice : IDisposable
         SDL3.SDL_DestroyAudioStream(voice.LeftStream);
         if (voice.Spatial)
             SDL3.SDL_DestroyAudioStream(voice.RightStream);
-        voice.Data.Dereference();
+        voice.Reference.Dispose();
     }
 
     public void Dispose()

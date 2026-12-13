@@ -27,9 +27,13 @@ public sealed class ActSetVibe : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActSetVibeFields", ImGui.GetContentRegionAvail().X))
+        {
         nodePopups.Combo("Vibe", undoBuffer, () => ref Data.Vibe);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
-        Controls.InputTextIdUndo("Other", undoBuffer, () => ref Data.Other);
+        nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsAndLabels);
+        nodePopups.StringCombo("Other", undoBuffer, () => ref Data.Other, lookups.ShipsSolarsAndLabels);
+            Controls.EndEditorTable();
+        }
     }
 
 

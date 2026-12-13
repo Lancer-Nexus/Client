@@ -9,6 +9,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes.Conditions;
 public class CndSpaceExit : NodeTriggerEntry
 {
     public override string Name => "On Space Exit";
+    public override bool HasContent => false;
 
     public Cnd_SpaceExit Data = new();
     public CndSpaceExit(Entry entry): base(NodeColours.Condition)

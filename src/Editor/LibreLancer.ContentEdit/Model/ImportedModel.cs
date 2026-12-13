@@ -168,7 +168,8 @@ public class ImportedModel(string name, string copyright, ImportedModelNode root
             Vector3 axis;
             float min;
             float max;
-            if (!node.Properties.TryGetValue("axis", out pv) || !pv.AsVector3(out axis))
+            if (!TryGetVector3(node, "axis_rotation", out axis) &&
+                !TryGetVector3(node, "axis", out axis))
                 axis = Vector3.UnitY;
             if (!node.Properties.TryGetValue("min", out pv) || !pv.AsSingle(out min))
                 min = -45f;
