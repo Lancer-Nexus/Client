@@ -1,0 +1,790 @@
+diff --git a/src/LibreLancer.Data/GameItemDb.cs b/src/LibreLancer.Data/GameItemDb.cs
+index 19ce4a4..9686baa 100644
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -138,10 +138,50 @@ public class GameItemDb
+             return path;
+         }
+ 
++        // Some imported asset packages flatten a per-item directory into its parent
++        // (e.g. solar/planets/planet_desert/planet_desert.mat -> solar/planets/planet_desert.mat,
++        // or solar/planets/detailmaps/detailmap_ocean.txm -> solar/planets/detailmap_ocean.txm).
++        // Fall back to that layout instead of dropping the material.
++        var flattened = FlattenedAssetPath(path);
++        if (flattened != null && VFS.FileExists(flattened))
++        {
++            return flattened;
++        }
++
+         FLLog.Error("GameData", $"File {flData.Freelancer.DataPath}{input} not found");
+         return null;
+     }
+ 
++    // Returns the same path with one directory level removed, but only for the two
++    // shapes a flattened package produces: a directory named after the file, or the
++    // planets 'detailmaps' directory.
++    private static string? FlattenedAssetPath(string path)
++    {
++        var normalized = path.Replace('\\', '/');
++        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
++        if (parts.Length < 3)
++        {
++            return null;
++        }
++
++        var directoryIndex = parts.Length - 2;
++        var directoryName = parts[directoryIndex];
++        var fileName = parts[^1];
++        var stem = fileName.Contains('.') ? fileName[..fileName.LastIndexOf('.')] : fileName;
++        if (!string.Equals(directoryName, stem, StringComparison.OrdinalIgnoreCase) &&
++            !string.Equals(directoryName, "detailmaps", StringComparison.OrdinalIgnoreCase))
++        {
++            return null;
++        }
++
++        var flattened = string.Join('/', parts[..directoryIndex].Concat(parts[(directoryIndex + 1)..]));
++        return path.Contains('\\') ? flattened.Replace('/', '\\') : flattened;
++    }
++
++    // Like DataPath but never logs: used to probe alternate extensions before
++    // deciding a file is genuinely missing.
++    public string DataPathRaw(string input) => flData.Freelancer.DataPath + input;
++
+     private bool TryResolveThn(string path, out ResolvedThn? r)
+     {
+         r = null;
+@@ -470,7 +510,9 @@ public class GameItemDb
+                     }
+                     if (npc == null)
+                     {
+-                        FLLog.Error("MRoom", $"Unable to create fixed npc '{n.Npc}' for {b.Nickname}_{room.Nickname}");
++                        // 11 of 1559 room fixtures in Discovery reference an npc it never
++                        // defines; the room still works without that fixture.
++                        FLLog.Warning("MRoom", $"Room fixture npc '{n.Npc}' is not defined, skipping it for {b.Nickname}_{room.Nickname}");
+                         continue;
+                     }
+                     npc.Placement = new(n.StandMarker, ResolveThn(n.Script), n.Action ?? "");
+@@ -1849,7 +1891,8 @@ public class GameItemDb
+             if (!string.IsNullOrWhiteSpace(source.Zone) &&
+                 !sys.ZoneDict.TryGetValue(source.Zone, out bandZone))
+             {
+-                FLLog.Error("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
++                // Discovery references a band zone it does not ship; the band still loads.
++                FLLog.Warning("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
+                 return null;
+             }
+ 
+@@ -1965,7 +2008,9 @@ public class GameItemDb
+             {
+                 if (!sys.ZoneDict.TryGetValue(lz.Zone, out z.Zone))
+                 {
+-                    FLLog.Error("System", "Loot zone " + lz.Zone + " zone does not exist in " + sys.Nickname);
++                    // Discovery points a few loot zones at zones it does not ship; the
++                    // remaining entries still work, so this is a data notice.
++                    FLLog.Warning("System", "Loot zone " + lz.Zone + " zone does not exist in " + sys.Nickname);
+                 }
+             }
+         }
+diff --git a/src/LibreLancer.Data/Schema/Effects/Explosion.cs b/src/LibreLancer.Data/Schema/Effects/Explosion.cs
+index cef0e30..b12da26 100644
+--- a/src/LibreLancer.Data/Schema/Effects/Explosion.cs
++++ b/src/LibreLancer.Data/Schema/Effects/Explosion.cs
+@@ -20,6 +20,10 @@ public partial class Explosion
+     [Entry("innards_debris_radius")] public float InnardsDebrisRadius;
+     [Entry("innards_debris_object", Multiline = true)]
+     public List<string> InnardsDebrisObjects = [];
++    [Entry("strength")]
++    public float Strength;
++    [Entry("impulse")]
++    public float Impulse;
+ 
+     public string? Effect;
+     public float EffectSParam; // guess
+diff --git a/src/LibreLancer.Data/Schema/FreelancerData.cs b/src/LibreLancer.Data/Schema/FreelancerData.cs
+index 61e0050..44562f7 100644
+--- a/src/LibreLancer.Data/Schema/FreelancerData.cs
++++ b/src/LibreLancer.Data/Schema/FreelancerData.cs
+@@ -29,6 +29,7 @@ using LibreLancer.Data.Schema.Pilots;
+ using LibreLancer.Data.Schema.RandomMissions;
+ using LibreLancer.Data.Schema.Voices;
+ using LibreLancer.Data.Schema.Storyline;
++using LibreLancer.Data.Text;
+ 
+ namespace LibreLancer.Data.Schema;
+ 
+@@ -82,6 +83,19 @@ public class FreelancerData
+     public NavmapIni? Navmap = null!; //Extension
+     public NPCShipIni? NPCShips;
+     public PilotsIni Pilots = null!;
++
++    // Discovery renamed several retail snake_case files to CamelCase without
++    // underscores (pilots_story.ini -> PilotsStory.ini). The VFS is
++    // case-insensitive but not underscore-insensitive, so prefer the Discovery
++    // name and fall back to the retail one.
++    private string? DataFile(string discovery, string retail)
++    {
++        var preferred = Freelancer.DataPath + discovery;
++        if (VFS.FileExists(preferred))
++            return preferred;
++        var fallback = Freelancer.DataPath + retail;
++        return VFS.FileExists(fallback) ? fallback : null;
++    }
+     public StateGraphDb StateGraphDb = null!;
+     public KeymapIni Keymap = null!;
+     public KeyListIni KeyList = null!;
+@@ -142,6 +156,9 @@ public class FreelancerData
+ 
+         var stringPool = new IniStringPool();
+ 
++        // Extracted JSON texts overlay the DLL strings; a partial language keeps
++        // the untranslated entries from the fallback language and the DLLs.
++        JsonTextResources.Apply(VFS, Freelancer.Resources);
+         Infocards = new InfocardManager(Freelancer.Resources);
+ 
+         List<Action> tasks = [];
+@@ -181,9 +198,10 @@ public class FreelancerData
+         Run(() =>
+         {
+             SpecificNPCs = new SpecificNPCIni();
+-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\specific_npc.ini"))
++            var specificNpc = DataFile("MISSIONS\\SpecificNpc.ini", "MISSIONS\\specific_npc.ini");
++            if (specificNpc != null)
+             {
+-                SpecificNPCs.AddFile(Freelancer.DataPath + "MISSIONS\\specific_npc.ini", VFS, stringPool);
++                SpecificNPCs.AddFile(specificNpc, VFS, stringPool);
+             }
+         });
+         Run(() =>
+@@ -195,18 +213,22 @@ public class FreelancerData
+         Run(() =>
+         {
+             Universe = new UniverseIni(Freelancer.UniversePath!, this, stringPool);
++            FLLog.Debug("Universe",
++                $"path={Freelancer.UniversePath}; backing={VFS.GetBackingFileName(Freelancer.UniversePath!)}; bases={Universe.Bases.Count}; systems={Universe.Systems.Count}");
+         });
+         //Pilots
+         Run(() =>
+         {
+             Pilots = new PilotsIni();
+-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_population.ini"))
++            var population = DataFile("MISSIONS\\PilotsPopulation.ini", "MISSIONS\\pilots_population.ini");
++            if (population != null)
+             {
+-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_population.ini", VFS, stringPool);
++                Pilots.AddFile(population, VFS, stringPool);
+             }
+-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\pilots_story.ini"))
++            var story = DataFile("MISSIONS\\PilotsStory.ini", "MISSIONS\\pilots_story.ini");
++            if (story != null)
+             {
+-                Pilots.AddFile(Freelancer.DataPath + "MISSIONS\\pilots_story.ini", VFS, stringPool);
++                Pilots.AddFile(story, VFS, stringPool);
+             }
+         });
+         //Graphs
+@@ -316,9 +338,10 @@ public class FreelancerData
+         });
+         Run(() =>
+         {
+-            if (VFS.FileExists(Freelancer.DataPath + "MISSIONS\\voice_properties.ini"))
++            var voice = DataFile("MISSIONS\\VoiceProperties.ini", "MISSIONS\\voice_properties.ini");
++            if (voice != null)
+             {
+-                MsnVoiceProps.AddIni(Freelancer.DataPath + "MISSIONS\\voice_properties.ini", VFS, stringPool);
++                MsnVoiceProps.AddIni(voice, VFS, stringPool);
+             }
+         });
+         Run(() =>
+@@ -399,7 +422,11 @@ public class FreelancerData
+         Run(() =>
+         {
+             FactionProps = new FactionPropIni();
+-            FactionProps.AddFile(Freelancer.DataPath + "missions\\faction_prop.ini", VFS, stringPool);
++            var factionProp = DataFile("missions\\FactionProp.ini", "missions\\faction_prop.ini");
++            if (factionProp != null)
++            {
++                FactionProps.AddFile(factionProp, VFS, stringPool);
++            }
+         });
+         Run(() =>
+         {
+@@ -472,4 +499,4 @@ public class FreelancerData
+         pool.RunActions(x => tasks[x](), tasks.Count);
+         Loaded = true;
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/src/LibreLancer.Data/Schema/FreelancerIni.cs b/src/LibreLancer.Data/Schema/FreelancerIni.cs
+index 1def876..d9db5e9 100644
+--- a/src/LibreLancer.Data/Schema/FreelancerIni.cs
++++ b/src/LibreLancer.Data/Schema/FreelancerIni.cs
+@@ -351,8 +351,49 @@ public class FreelancerIni
+             }
+         }
+ 
++        ResolveDiscoveryPaths(vfs);
++
+         if (string.IsNullOrEmpty(MousePath)) MousePath = DataPath + "mouse.ini";
+         if (string.IsNullOrEmpty(CamerasPath)) CamerasPath = DataPath + "cameras.ini";
+         if (string.IsNullOrEmpty(ConstantsPath)) ConstantsPath = DataPath + "constants.ini";
+     }
++
++    // Discovery renamed most retail snake_case data files to CamelCase without
++    // underscores (light_equip.ini -> LightEquip.ini, voices_mission01.ini ->
++    // VoicesMission01.ini). The VFS is case-insensitive but not
++    // underscore-insensitive, so retry each listed path with underscores removed
++    // instead of silently falling back to a stale retail copy.
++    private void ResolveDiscoveryPaths(FileSystem vfs)
++    {
++        foreach (var list in new List<string>?[]
++                 {
++                     StartupMovies, SurfaceMapPaths, SolarPaths, EquipmentPaths, LoadoutPaths,
++                     ShiparchPaths, GoodsPaths, MarketsPaths, SoundPaths, GraphPaths, EffectPaths,
++                     ExplosionPaths, AsteroidPaths, RichFontPaths, FontPaths, PetalDbPaths,
++                     FusePaths, NewCharDBPaths, VoicePaths, MBasesPaths
++                 })
++        {
++            if (list == null)
++                continue;
++            for (var i = 0; i < list.Count; i++)
++            {
++                var path = list[i];
++                if (vfs.FileExists(path))
++                    continue;
++                // Only the file name is renamed in Discovery; directories keep their
++                // underscores (fx\hull_hits\hull_hits_ale.ini -> fx\hull_hits\HullHitsAle.ini).
++                var dir = vfs.RemovePathComponent(path);
++                var name = path.Substring(dir.Length);
++                var strippedName = name.Replace("_", "");
++                if (strippedName != name && vfs.FileExists(dir + strippedName))
++                {
++                    list[i] = dir + strippedName;
++                    continue;
++                }
++                var strippedPath = path.Replace("_", "");
++                if (strippedPath != path && vfs.FileExists(strippedPath))
++                    list[i] = strippedPath;
++            }
++        }
++    }
+ }
+diff --git a/src/LibreLancer.Tests/NormalMapShaderTests.cs b/src/LibreLancer.Tests/NormalMapShaderTests.cs
+index 186fba9..4944ee0 100644
+--- a/src/LibreLancer.Tests/NormalMapShaderTests.cs
++++ b/src/LibreLancer.Tests/NormalMapShaderTests.cs
+@@ -23,7 +23,7 @@ public class NormalMapShaderTests
+         Assert.Equal(1,material.NormalStrength);
+     }
+     [Theory]
+-    [InlineData("BasicParameters",64,48)] [InlineData("PBRParameters",176,44)]
++    [InlineData("BasicParameters",80,48)] [InlineData("PBRParameters",176,44)]
+     public void UniformLayoutMatchesHlslRegisters(string name,int size,int strengthOffset)
+     {
+         var type=typeof(BasicMaterial).GetNestedType(name,BindingFlags.NonPublic)!;
+@@ -46,7 +46,7 @@ public class NormalMapShaderTests
+     public void EnvironmentMapStrengthUsesTheFinalMaterialRegister(string name)
+     {
+         var type=typeof(BasicMaterial).GetNestedType(name,BindingFlags.NonPublic)!;
+-        Assert.Equal(name == "PBRParameters" ? 176 : 64,Marshal.SizeOf(type));
++        Assert.Equal(name == "PBRParameters" ? 176 : 80,Marshal.SizeOf(type));
+         Assert.Equal(52,Marshal.OffsetOf(type,"EnvMapStrength").ToInt32());
+     }
+ 
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+index 1d8ef2d..db1f0f1 100644
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -933,7 +933,7 @@ public class SystemRenderSubpassExecutionTests
+     public void AbortedSubpassDoesNotPublishItsOutputs()
+     {
+         var execution = new SystemRenderSubpassExecution();
+-        execution.Reset(SystemRenderResource.SceneColor);
++        execution.Reset(SystemRenderResource.SceneColor | SystemRenderResource.PostProcessColor);
+         execution.Begin(SystemRenderSubpass.BloomExtract);
+ 
+         execution.Abort(SystemRenderSubpass.BloomExtract);
+@@ -947,7 +947,7 @@ public class SystemRenderSubpassExecutionTests
+     public void CompletedSubpassPublishesItsOutputToFollowingPass()
+     {
+         var execution = new SystemRenderSubpassExecution();
+-        execution.Reset(SystemRenderResource.SceneColor);
++        execution.Reset(SystemRenderResource.SceneColor | SystemRenderResource.PostProcessColor);
+         execution.Begin(SystemRenderSubpass.BloomExtract);
+         execution.End(SystemRenderSubpass.BloomExtract);
+ 
+@@ -959,7 +959,7 @@ public class SystemRenderSubpassExecutionTests
+     public void MismatchedAbortDoesNotCloseActiveSubpass()
+     {
+         var execution = new SystemRenderSubpassExecution();
+-        execution.Reset(SystemRenderResource.SceneColor);
++        execution.Reset(SystemRenderResource.SceneColor | SystemRenderResource.PostProcessColor);
+         execution.Begin(SystemRenderSubpass.BloomExtract);
+ 
+         var error = Assert.Throws<InvalidOperationException>(() =>
+diff --git a/src/LibreLancer/GameConfig.cs b/src/LibreLancer/GameConfig.cs
+index 9fbf24c..de019b2 100644
+--- a/src/LibreLancer/GameConfig.cs
++++ b/src/LibreLancer/GameConfig.cs
+@@ -27,6 +27,9 @@ namespace LibreLancer
+ 		public int BufferHeight = 768;
+         [Entry("uuid")]
+ 		public Guid UUID = Guid.Empty;
++        [Entry("text_language")]
++        public string TextLanguage = "";
++
+         [Entry("cluster_gateway_url")]
+         public string ClusterGatewayUrl = "";
+         [Entry("cluster_target_system")]
+@@ -187,20 +190,84 @@ namespace LibreLancer
+         {
+             Saved?.Invoke(this);
+ 
+-            using var writer = new StreamWriter(filePath());
+-            writer.WriteLine("[Librelancer]");
+-            writer.WriteLine($"freelancer_path = {FreelancerPath}");
+-            writer.WriteLine($"res_width = {BufferWidth}");
+-            writer.WriteLine($"res_height = {BufferHeight}");
+-            writer.WriteLine($"uuid = {UUID:D}");
+-            writer.WriteLine($"cluster_gateway_url = {ClusterGatewayUrl}");
+-            writer.WriteLine($"cluster_target_system = {ClusterTargetSystem}");
+-            writer.WriteLine($"cluster_region = {ClusterRegion}");
+-            writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
+-            writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
+-            writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
+-            writer.WriteLine();
+-            Settings.Write(writer);
++            // A save must never destroy values it was not given. When the in-memory
++            // value is empty (config re-created after a failed read, settings applied
++            // from a screen that does not carry cluster fields), keep what the file
++            // already had instead of writing an empty line.
++            var previous = ReadExistingValues();
++            string Keep(string key, string current) =>
++                !string.IsNullOrWhiteSpace(current)
++                    ? current
++                    : previous.TryGetValue(key, out var existing) ? existing : current;
++
++            var target = filePath();
++            var temp = target + ".tmp";
++            using (var writer = new StreamWriter(temp))
++            {
++                writer.WriteLine("[Librelancer]");
++                writer.WriteLine($"freelancer_path = {Keep("freelancer_path", FreelancerPath)}");
++                writer.WriteLine($"res_width = {BufferWidth}");
++                writer.WriteLine($"res_height = {BufferHeight}");
++                writer.WriteLine($"uuid = {UUID:D}");
++                writer.WriteLine($"text_language = {Keep("text_language", TextLanguage)}");
++                writer.WriteLine($"cluster_gateway_url = {Keep("cluster_gateway_url", ClusterGatewayUrl)}");
++                writer.WriteLine($"cluster_target_system = {Keep("cluster_target_system", ClusterTargetSystem)}");
++                writer.WriteLine($"cluster_region = {Keep("cluster_region", ClusterRegion)}");
++                writer.WriteLine($"chat_enabled_channels = {ChatEnabledChannels}");
++                writer.WriteLine($"chat_channel_colors = {ChatChannelColors}");
++                writer.WriteLine($"chat_mention_highlight_color = {ChatMentionHighlightColor}");
++                writer.WriteLine();
++                Settings.Write(writer);
++            }
++
++            File.Move(temp, target, true);
++        }
++
++        private Dictionary<string, string> ReadExistingValues()
++        {
++            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
++            string path;
++            try
++            {
++                path = filePath();
++            }
++            catch
++            {
++                return values;
++            }
++
++            if (!File.Exists(path))
++            {
++                return values;
++            }
++
++            string[] lines;
++            try
++            {
++                lines = File.ReadAllLines(path);
++            }
++            catch
++            {
++                return values;
++            }
++
++            foreach (var line in lines)
++            {
++                var separator = line.IndexOf('=');
++                if (separator <= 0)
++                {
++                    continue;
++                }
++
++                var key = line[..separator].Trim();
++                var value = line[(separator + 1)..].Trim();
++                if (key.Length != 0 && value.Length != 0)
++                {
++                    values[key] = value;
++                }
++            }
++
++            return values;
+         }
+ 
+         private static string DefaultConfigPath()
+diff --git a/src/LibreLancer/GameDataManager.cs b/src/LibreLancer/GameDataManager.cs
+index ace584f..85ca48b 100644
+--- a/src/LibreLancer/GameDataManager.cs
++++ b/src/LibreLancer/GameDataManager.cs
+@@ -38,8 +38,20 @@ public class GameDataManager
+             Resources.SurfaceMaps = Items.Ini.SurfaceMaps;
+             if (glResource != null && ui != null)
+             {
++                var preloadFiles = Items.Ini.EffectShapes.Files.AsEnumerable();
++                if (Items.Ini.Stars != null)
++                {
++                    // stararch.ini [Texture] sections declare the sun texture library
++                    // (fx\sun.txm: stripe_narrow, sunglow, lensglow1 ...). It is never
++                    // referenced by a .mat, so without an explicit preload the sun
++                    // glow/spines bind an untextured white quad and render as hard
++                    // rectangles.
++                    preloadFiles = preloadFiles.Concat(
++                        Items.Ini.Stars.TextureFiles.SelectMany(texture => texture.Files));
++                }
++
+                 glResource.AddPreload(
+-                    Items.Ini.EffectShapes.Files.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
++                    preloadFiles.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
+                         .OfType<string>()
+                 );
+ 
+@@ -262,6 +274,15 @@ public class GameDataManager
+         return audio;
+     }
+ 
++    // Only the file name is renamed; directories keep their spelling.
++    private static string ReplaceFileNameSpaces(string path)
++    {
++        var separator = path.LastIndexOfAny(new[] { '\\', '/' });
++        return separator < 0
++            ? path.Replace(' ', '_')
++            : path[..(separator + 1)] + path[(separator + 1)..].Replace(' ', '_');
++    }
++
+     public Stream? GetAudioStream(string id)
+     {
+         var audio = Items.Ini.Audio.Entries.FirstOrDefault((arg) =>
+@@ -269,9 +290,35 @@ public class GameDataManager
+ 
+         if (audio != null)
+         {
+-            return Items.VFS.FileExists(Items.DataPath(audio.File))
+-                ? Items.VFS.Open(Items.DataPath(audio.File)!)
+-                : null;
++            var path = Items.DataPathRaw(audio.File);
++            if (Items.VFS.FileExists(path))
++            {
++                return Items.VFS.Open(path);
++            }
++            // Discovery ships most retail .wav assets converted to .ogg, and renames the
++            // spaced retail names to underscores (audio\sounds\fx\med explo 1.wav is
++            // med_explo_1.ogg). Try the extension and the file name separately.
++            var candidates = new List<string>();
++            if (path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
++                candidates.Add(path[..^4] + ".ogg");
++            if (path.Contains(' '))
++            {
++                var underscored = ReplaceFileNameSpaces(path);
++                candidates.Add(underscored);
++                if (underscored.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
++                    candidates.Add(underscored[..^4] + ".ogg");
++            }
++            foreach (var candidate in candidates)
++            {
++                if (Items.VFS.FileExists(candidate))
++                {
++                    FLLog.Debug("GameData", $"Audio file {path} resolved to {candidate}");
++                    return Items.VFS.Open(candidate);
++                }
++            }
++
++            FLLog.Error("GameData", $"Audio file {path} not found");
++            return null;
+         }
+ 
+         FLLog.Warning("Audio", $"Audio entry '{id}' not found");
+diff --git a/src/LibreLancer/GameStates/LuaMenu.cs b/src/LibreLancer/GameStates/LuaMenu.cs
+index 59e21f7..afcf9b7 100644
+--- a/src/LibreLancer/GameStates/LuaMenu.cs
++++ b/src/LibreLancer/GameStates/LuaMenu.cs
+@@ -343,8 +343,14 @@ namespace LibreLancer
+ 
+             private void ResolveNicknames(SelectableCharacter c)
+             {
+-                c.Ship = state.Game.GameData.GetString(state.Game.GameData.Items.Ships.Get(c.Ship)!.IdsName);
+-                c.Location = state.Game.GameData.GetString(state.Game.GameData.Items.Systems.Get(c.Location)!.IdsName);
++                var ship = state.Game.GameData.Items.Ships.Get(c.Ship);
++                c.Ship = ship == null
++                    ? c.Ship ?? ""
++                    : state.Game.GameData.GetString(ship.IdsName);
++                var system = state.Game.GameData.Items.Systems.Get(c.Location);
++                c.Location = system == null
++                    ? c.Location ?? ""
++                    : state.Game.GameData.GetString(system.IdsName);
+             }
+ 
+             internal void _Update()
+@@ -375,12 +381,35 @@ namespace LibreLancer
+ 
+                             for (int i = 0; i < ncdb.Factions.Count; i++)
+                             {
+-                                var package = ncdb.Packages.First(x =>
++                                var package = ncdb.Packages.FirstOrDefault(x =>
+                                     x.Nickname.Equals(ncdb.Factions[i].Package, StringComparison.OrdinalIgnoreCase));
+-                                var ship = state.Game.GameData.Items.Ships.Get(package.Ship)!;
+-                                ship.ModelFile!.LoadFile(state.Game.ResourceManager);
+-                                var loc = state.Game.GameData.GetString(
+-                                    state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base)!.IdsName);
++                                var ship = package == null ? null : state.Game.GameData.Items.Ships.Get(package.Ship);
++                                if (package == null || ship == null || ship.ModelFile == null)
++                                {
++                                    FLLog.Warning("Menu",
++                                        $"New character faction '{ncdb.Factions[i].Nickname}' has no resolvable package/ship; using fallback entry");
++                                    newCharacters[i] = new UiNewCharacter()
++                                    {
++                                        Money = 0,
++                                        StridDesc = 0,
++                                        StridName = 0,
++                                        ShipName = "",
++                                        ShipModel = "",
++                                        Location = ""
++                                    };
++                                    continue;
++                                }
++
++                                ship.ModelFile.LoadFile(state.Game.ResourceManager);
++                                var factionBase = state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base);
++                                if (factionBase == null)
++                                {
++                                    FLLog.Warning("Menu",
++                                        $"New character faction '{ncdb.Factions[i].Nickname}' references unknown base '{ncdb.Factions[i].Base}'");
++                                }
++                                var loc = factionBase == null
++                                    ? ""
++                                    : state.Game.GameData.GetString(factionBase.IdsName);
+                                 newCharacters[i] = new UiNewCharacter()
+                                 {
+                                     Money = package.Money,
+@@ -474,6 +503,10 @@ namespace LibreLancer
+                         return;
+                     }
+ 
++                    ClientSession.Record(
++                        new Uri(state.Game.Config.ClusterGatewayUrl, UriKind.Absolute),
++                        login.AccessToken!);
++
+                     var roster = await gateway.ListCharactersAsync(login.AccessToken!, login.AccountId!.Value,
+                         login.SessionId!.Value, cancellation);
+                     CharacterRosterEntryV1? selected = null;
+@@ -548,6 +581,15 @@ namespace LibreLancer
+                             state.ui.Event("IncorrectPassword");
+                     });
+                 }
++                catch (AccountAlreadyInSessionException error)
++                {
++                    FLLog.Error("Gateway", error.Message);
++                    state.Game.QueueUIThread(() =>
++                    {
++                        if (netClient == client)
++                            state.ui.Event("AccountInUse");
++                    });
++                }
+                 catch (ClientVersionMetadataException)
+                 {
+                     state.Game.QueueUIThread(() =>
+diff --git a/src/LibreLancer/Missions/Actions/ScriptedAction_Spawn.cs b/src/LibreLancer/Missions/Actions/ScriptedAction_Spawn.cs
+index ea32095..3b6dd3f 100644
+--- a/src/LibreLancer/Missions/Actions/ScriptedAction_Spawn.cs
++++ b/src/LibreLancer/Missions/Actions/ScriptedAction_Spawn.cs
+@@ -98,7 +98,7 @@ namespace LibreLancer.Missions.Actions
+         {
+         }
+ 
+-        protected GameObject SpawnShipInWorld(ScriptShip ship, OptionalArgument<Vector3> spawnpos,
++        protected GameObject? SpawnShipInWorld(ScriptShip ship, OptionalArgument<Vector3> spawnpos,
+             OptionalArgument<Quaternion> spawnorient, string objList, MissionScript script, MissionRuntime runtime)
+         {
+             var npcDef = ship.NPC!;
+@@ -109,6 +109,13 @@ namespace LibreLancer.Missions.Actions
+                 shipArch = runtime.Player.Game.GameData.Items.NpcShips.Get(npcDef.NpcShipArch);
+             }
+ 
++            if (shipArch == null)
++            {
++                FLLog.Warning("Mission",
++                    $"Ship archetype '{npcDef.NpcShipArch}' not found; skipping spawn of '{ship.Nickname}'");
++                return null;
++            }
++
+             var archPos = spawnpos.Get(ship.Position);
+             var orient = spawnorient.Get(ship.Orientation);
+             MissionDirective[]? directives = null;
+@@ -125,7 +132,14 @@ namespace LibreLancer.Missions.Actions
+                 }
+             }
+ 
+-            runtime.Player.Space!.World.Server.GameData.Items.TryGetLoadout(shipArch!.Loadout!, out var ld);
++            runtime.Player.Space!.World.Server.GameData.Items.TryGetLoadout(shipArch.Loadout!, out var ld);
++            if (ld == null)
++            {
++                FLLog.Warning("Mission",
++                    $"Loadout '{shipArch.Loadout}' not found; skipping spawn of '{ship.Nickname}'");
++                return null;
++            }
++
+             var pilot = runtime.Player.Space.World.Server.GameData.Items.GetPilot(shipArch.Pilot!);
+             ObjectName oName;
+ 
+diff --git a/src/LibreLancer/Net/NexusGatewayLogin.cs b/src/LibreLancer/Net/NexusGatewayLogin.cs
+index 5d4841e..6026777 100644
+--- a/src/LibreLancer/Net/NexusGatewayLogin.cs
++++ b/src/LibreLancer/Net/NexusGatewayLogin.cs
+@@ -37,6 +37,13 @@ public sealed record NexusGatewayLoginResult(
+ public sealed record NexusGatewayRefreshResult(
+     string AccessToken, string RefreshToken, Guid SessionId, DateTime ExpiresAtUtc);
+ 
++/// <summary>
++/// The account already holds a live Gateway session on another instance. Only one
++/// instance per account may run, so the login is rejected with HTTP 409.
++/// </summary>
++public sealed class AccountAlreadyInSessionException()
++    : Exception("This account is already signed in on another instance. Close that client and try again.");
++
+ public sealed class NexusGatewayLogin : IDisposable
+ {
+     private readonly HttpClient http;
+@@ -87,6 +94,8 @@ public sealed class NexusGatewayLogin : IDisposable
+             new GatewayCredentials(email, password, decision.HandshakeToken), cancellationToken);
+         if (loginResponse.StatusCode == HttpStatusCode.Unauthorized)
+             throw new UnauthorizedAccessException("Gateway credentials were rejected.");
++        if (loginResponse.StatusCode == HttpStatusCode.Conflict)
++            throw new AccountAlreadyInSessionException();
+         if (!loginResponse.IsSuccessStatusCode)
+             throw new HttpRequestException($"Gateway login failed with HTTP {(int)loginResponse.StatusCode}.");
+         var login = await loginResponse.Content.ReadFromJsonAsync<GatewayLoginResponse>(
+diff --git a/src/LibreLancer/Utf/Mat/Material.cs b/src/LibreLancer/Utf/Mat/Material.cs
+index 35f5435..0308078 100644
+--- a/src/LibreLancer/Utf/Mat/Material.cs
++++ b/src/LibreLancer/Utf/Mat/Material.cs
+@@ -420,6 +420,15 @@ namespace LibreLancer.Utf.Mat
+                 bm.Library = res;
+                 if (type.Contains("Ot") || bm.Glass || isHudMaterial)
+                     bm.AlphaEnabled = true;
++                if (((Oc.HasValue && Oc.Value < 1f) || bm.AlphaEnabled) &&
++                    Environment.GetEnvironmentVariable("LL_LOG_MATERIAL_ALPHA") == "1")
++                {
++                    var ocText = Oc.HasValue
++                        ? Oc.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)
++                        : "none";
++                    FLLog.Debug("Material",
++                        $"{Name} type={type} oc={ocText} alpha={bm.AlphaEnabled} glass={bm.Glass} two={bm.DoubleSided}");
++                }
+                 if (type.Contains("Two"))
+                     bm.DoubleSided = true;
+                 if (type.Contains("Et"))
+diff --git a/src/LibreLancer/World/ProjectileManager.cs b/src/LibreLancer/World/ProjectileManager.cs
+index fef3cc7..41bca07 100644
+--- a/src/LibreLancer/World/ProjectileManager.cs
++++ b/src/LibreLancer/World/ProjectileManager.cs
+@@ -97,7 +97,7 @@ namespace LibreLancer.World
+ 
+             foreach (var kv in _instances)
+             {
+-                if (!kv.Value.Playing)
++                if (kv.Value is not { Playing: true })
+                 {
+                     toRemove.Add(kv.Key);
+                 }
+@@ -283,7 +283,12 @@ namespace LibreLancer.World
+             if (!_instances.TryGetValue(soundId, out SoundInstance? inst))
+             {
+                 inst = snd.GetInstance(soundName, 0, -1, -1, position);
+-                _instances[soundId] = inst!;
++                // A missing sound asset yields a null instance; storing it would
++                // crash the update loop on kv.Value.Playing.
++                if (inst != null)
++                {
++                    _instances[soundId] = inst;
++                }
+             }
+ 
+             if (inst != null)
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+index 57e32c5..8a5f672 100644
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
+ using LibreLancer.Data.Ini;
+ using LibreLancer.Data.IO;
+ using LibreLancer.Data.Schema;
++using LibreLancer.Data.Text;
+ using LibreLancer.Graphics;
+ using LibreLancer.Fx;
+ using LibreLancer.Graphics.Vertices;
+@@ -1381,7 +1382,8 @@ internal static class MainClass
+             if (arg.StartsWith("--email", StringComparison.Ordinal) ||
+                 arg.StartsWith("--password", StringComparison.Ordinal) ||
+                 arg.StartsWith("--credentials-file", StringComparison.Ordinal) ||
+-                arg.StartsWith("--character", StringComparison.Ordinal))
++                arg.StartsWith("--character", StringComparison.Ordinal) ||
++                arg.StartsWith("--language", StringComparison.Ordinal))
+             {
+                 Console.Error.WriteLine("Automated login options are available in Debug builds only.");
+                 Environment.ExitCode = 2;
+@@ -1401,6 +1403,14 @@ internal static class MainClass
+         {
+             Func<string>? filePath = configPath is null ? null : () => configPath;
+             var cfg = GameConfig.Create(true, filePath);
++            var languageArgument = startupArgs.FirstOrDefault(a =>
++                a.StartsWith("--language=", StringComparison.Ordinal));
++            if (languageArgument != null)
++            {
++                cfg.TextLanguage = languageArgument["--language=".Length..].Trim();
++            }
++            JsonTextResources.RequestedLanguage =
++                string.IsNullOrWhiteSpace(cfg.TextLanguage) ? null : cfg.TextLanguage;
+             renderOverrides.Apply(cfg);
+             if ((startNewGame || loadSavePath is not null) &&
+                 !string.IsNullOrWhiteSpace(cfg.ClusterGatewayUrl))
+@@ -1446,6 +1456,9 @@ internal static class MainClass
+             game.DebugCharacterName = character;
+ #endif
+             game.Run();
++            // The gateway keeps the account locked while a session is live, so the
++            // login is given back when the client exits normally.
++            LibreLancer.Net.ClientSession.TryRevoke(TimeSpan.FromSeconds(3));
+         }, () => game?.Crashed());
+     }
+ 
+@@ -2081,6 +2094,10 @@ internal static class MainClass
+                 if (character is not null) { error = "--character may be supplied only once."; return false; }
+                 character = arg[12..];
+             }
++            else if (arg.StartsWith("--language=", StringComparison.Ordinal))
++            {
++                // Consumed by the main argument parser; ignored here.
++            }
+             else if (arg.StartsWith("--", StringComparison.Ordinal))
+             {
+                 error = "Unknown option. Use --credentials-file=... or --email=... --password=..., and optionally --character=... .";
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -794,3 +794,4 @@
+ client 2960-record-sdl-gpu-hud-depth-fix-in-roadmap.patch
+ client 2961-sync-gateway-session-and-system-inventory.patch
+ client 2962-retain-retail-material-animation-keys.patch
++client 2963-reconcile-overlay-drift-2026-12-13.patch
