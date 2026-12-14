@@ -1,0 +1,339 @@
+--- a/src/LancerNexus.Protocol/SocialContracts.cs
++++ b/src/LancerNexus.Protocol/SocialContracts.cs
+@@ -394,6 +394,9 @@
+     [Key(7)] public GuildInvitationSummaryV1[] GuildInvitations { get; init; } = [];
+     [Key(8)] public AllianceGuildSummaryV1[] AllianceGuilds { get; init; } = [];
+     [Key(9)] public AllianceInvitationSummaryV1[] AllianceInvitations { get; init; } = [];
++    [Key(10)] public PartyMembershipSummaryV1? Party { get; init; }
++    [Key(11)] public PartyMemberSummaryV1[] PartyMembers { get; init; } = [];
++    [Key(12)] public PartyInvitationSummaryV1[] PartyInvitations { get; init; } = [];
+ 
+     public bool IsValidFor(SocialMembershipReadRequestV1 request) => request is not null && request.IsValid() &&
+         SchemaVersion == 1 && CorrelationId == request.CorrelationId && AdminQuery.ValidIdentifier(ReasonCode) &&
+@@ -404,10 +407,20 @@
+               GuildInvitations is not null && GuildInvitations.Length <= 200 && GuildInvitations.All(invitation => invitation.IsValid()) &&
+               AllianceGuilds is not null && AllianceGuilds.Length <= 100 && AllianceGuilds.All(guild => guild.IsValid()) &&
+               AllianceInvitations is not null && AllianceInvitations.Length <= 200 && AllianceInvitations.All(invitation => invitation.IsValid()) &&
++              (Party is null || Party.IsValid()) && PartyMembers is not null && PartyMembers.Length <= PartyContractValidation.MaximumMembers &&
++              PartyMembers.All(member => member.IsValid()) && PartyInvitations is not null && PartyInvitations.Length <= 100 &&
++              PartyInvitations.All(invitation => invitation.IsValid()) &&
++              (Party is null
++                  ? PartyMembers.Length == 0
++                  : PartyMembers.Length == Party.MemberCount &&
++                    PartyMembers.Count(member => member.IsLeader) == 1 &&
++                    PartyMembers.Any(member => member.IsLeader && member.CharacterId == Party.LeaderCharacterId) &&
++                    PartyMembers.Any(member => member.CharacterId == request.CharacterId)) &&
+               (Guild is not null || GuildMembers.Length == 0 && Alliance is null && AllianceGuilds.Length == 0) &&
+               (Guild is not null || AllianceInvitations.Length == 0) &&
+               (Alliance is not null || AllianceGuilds.Length == 0)
+             : ReasonCode is "session_rejected" or "character_not_found" or "unavailable" &&
+               Guild is null && Alliance is null && GuildMembers.Length == 0 && GuildInvitations.Length == 0 &&
+-              AllianceGuilds.Length == 0 && AllianceInvitations.Length == 0);
++              AllianceGuilds.Length == 0 && AllianceInvitations.Length == 0 && Party is null &&
++              PartyMembers.Length == 0 && PartyInvitations.Length == 0);
+ }
+--- a/src/LancerNexus.Protocol/PartyContracts.cs
++++ b/src/LancerNexus.Protocol/PartyContracts.cs
+@@ -0,0 +1,134 @@
++using MessagePack;
++
++namespace LancerNexus.Protocol;
++
++public enum PartyMutationKindV1 : byte
++{
++    Create = 1,
++    InviteCharacter = 2,
++    AcceptInvitation = 3,
++    DeclineInvitation = 4,
++    Leave = 5,
++    RemoveMember = 6,
++    TransferLeadership = 7,
++    Disband = 8
++}
++
++public enum PartyMutationStatusV1 : byte
++{
++    Applied = 1,
++    Duplicate = 2,
++    Rejected = 3,
++    NotFound = 4,
++    Conflict = 5,
++    SessionRejected = 6,
++    PermissionDenied = 7,
++    Unavailable = 8
++}
++
++public static class PartyContractValidation
++{
++    public const int MaximumMembers = 8;
++    public const int MaximumInvitations = 100;
++}
++
++/// <summary>One durable group mutation, authorized by the current Gateway session and character lease.</summary>
++[MessagePackObject]
++public sealed record PartyMutationRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long ActorCharacterId { get; init; }
++    [Key(6)] public Guid? PartyId { get; init; }
++    [Key(7)] public PartyMutationKindV1 Mutation { get; init; }
++    [Key(8)] public long? TargetCharacterId { get; init; }
++    [Key(9)] public Guid? InvitationId { get; init; }
++    [Key(10)] public string IdempotencyKey { get; init; } = "";
++
++    public bool IsValid()
++    {
++        if (SchemaVersion != 1 || CorrelationId == Guid.Empty || OperationId == Guid.Empty ||
++            AccountId == Guid.Empty || SessionId == Guid.Empty || ActorCharacterId <= 0 ||
++            !Enum.IsDefined(Mutation) || PartyId == Guid.Empty || TargetCharacterId is <= 0 ||
++            InvitationId == Guid.Empty || !SocialContractValidation.ValidIdempotencyKey(IdempotencyKey))
++            return false;
++
++        return Mutation switch
++        {
++            PartyMutationKindV1.Create => PartyId is null && TargetCharacterId is null && InvitationId is null,
++            PartyMutationKindV1.InviteCharacter => PartyId is not null && TargetCharacterId is not null &&
++                TargetCharacterId != ActorCharacterId && InvitationId is null,
++            PartyMutationKindV1.AcceptInvitation or PartyMutationKindV1.DeclineInvitation =>
++                PartyId is null && TargetCharacterId is null && InvitationId is not null,
++            PartyMutationKindV1.Leave or PartyMutationKindV1.Disband =>
++                PartyId is not null && TargetCharacterId is null && InvitationId is null,
++            PartyMutationKindV1.RemoveMember or PartyMutationKindV1.TransferLeadership =>
++                PartyId is not null && TargetCharacterId is not null && TargetCharacterId != ActorCharacterId && InvitationId is null,
++            _ => false
++        };
++    }
++}
++
++[MessagePackObject]
++public sealed record PartyMutationResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public PartyMutationStatusV1 Status { get; init; }
++    [Key(4)] public Guid? PartyId { get; init; }
++    [Key(5)] public long Revision { get; init; }
++    [Key(6)] public Guid? InvitationId { get; init; }
++    [Key(7)] public string ReasonCode { get; init; } = "";
++
++    public bool IsValidFor(PartyMutationRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is PartyMutationStatusV1.Applied or PartyMutationStatusV1.Duplicate
++            ? PartyId is not null && PartyId != Guid.Empty && Revision > 0 &&
++              (Status == PartyMutationStatusV1.Applied ? ReasonCode == "applied" : ReasonCode == "duplicate") &&
++              (request.Mutation == PartyMutationKindV1.InviteCharacter
++                  ? InvitationId is not null && InvitationId != Guid.Empty : InvitationId is null)
++            : PartyId is null && Revision == 0 && InvitationId is null && ReasonCode is not "applied" and not "duplicate");
++}
++
++[MessagePackObject]
++public sealed record PartyMembershipSummaryV1
++{
++    [Key(0)] public Guid PartyId { get; init; }
++    [Key(1)] public long LeaderCharacterId { get; init; }
++    [Key(2)] public long Revision { get; init; }
++    [Key(3)] public int MemberCount { get; init; }
++
++    public bool IsValid() => PartyId != Guid.Empty && LeaderCharacterId > 0 && Revision > 0 &&
++        MemberCount is > 0 and <= PartyContractValidation.MaximumMembers;
++}
++
++[MessagePackObject]
++public sealed record PartyMemberSummaryV1
++{
++    [Key(0)] public long CharacterId { get; init; }
++    [Key(1)] public string Name { get; init; } = "";
++    [Key(2)] public bool IsLeader { get; init; }
++    [Key(3)] public DateTime JoinedAtUtc { get; init; }
++
++    public bool IsValid() => CharacterId > 0 && SocialContractValidation.ValidDisplayName(Name, 96) &&
++        JoinedAtUtc.Kind == DateTimeKind.Utc;
++}
++
++[MessagePackObject]
++public sealed record PartyInvitationSummaryV1
++{
++    [Key(0)] public Guid InvitationId { get; init; }
++    [Key(1)] public Guid PartyId { get; init; }
++    [Key(2)] public long OtherCharacterId { get; init; }
++    [Key(3)] public string OtherCharacterName { get; init; } = "";
++    [Key(4)] public DateTime ExpiresAtUtc { get; init; }
++    [Key(5)] public bool IsIncoming { get; init; }
++
++    public bool IsValid() => InvitationId != Guid.Empty && PartyId != Guid.Empty && OtherCharacterId > 0 &&
++        SocialContractValidation.ValidDisplayName(OtherCharacterName, 96) && ExpiresAtUtc.Kind == DateTimeKind.Utc;
++}
+--- a/src/LancerNexus.Protocol/ChatContracts.cs
++++ b/src/LancerNexus.Protocol/ChatContracts.cs
+@@ -47,7 +47,8 @@
+ 
+ /// <summary>
+ /// Sends plain text to one channel. The server derives the sender name and every channel scope from
+-/// the authenticated character's current placement and authoritative membership.
++/// the authenticated character's current placement and authoritative membership. A Whisper can address
++/// its recipient by character ID or exact display name; the Gateway resolves names without publishing a directory.
+ /// </summary>
+ [MessagePackObject]
+ public sealed record ChatSendRequestV1
+@@ -61,13 +62,21 @@
+     [Key(6)] public ChatChannelKindV1 Channel { get; init; }
+     [Key(7)] public long? RecipientCharacterId { get; init; }
+     [Key(8)] public string Text { get; init; } = "";
++    [Key(9)] public string? RecipientCharacterName { get; init; }
+ 
+-    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && OperationId != Guid.Empty &&
+-        AccountId != Guid.Empty && SessionId != Guid.Empty && CharacterId > 0 && Enum.IsDefined(Channel) &&
+-        ChatContractValidation.ValidMessageText(Text) &&
+-        (Channel == ChatChannelKindV1.Whisper
+-            ? RecipientCharacterId is > 0 && RecipientCharacterId != CharacterId
+-            : RecipientCharacterId is null);
++    public bool IsValid()
++    {
++        if (SchemaVersion != 1 || CorrelationId == Guid.Empty || OperationId == Guid.Empty || AccountId == Guid.Empty ||
++            SessionId == Guid.Empty || CharacterId <= 0 || !Enum.IsDefined(Channel) ||
++            !ChatContractValidation.ValidMessageText(Text)) return false;
++        var recipientIdValid = RecipientCharacterId is > 0 && RecipientCharacterId != CharacterId;
++        var recipientNameValid = RecipientCharacterName is not null &&
++            SocialContractValidation.ValidDisplayName(RecipientCharacterName, 96);
++        return Channel == ChatChannelKindV1.Whisper
++            ? RecipientCharacterId is not null && RecipientCharacterName is null && recipientIdValid ||
++              RecipientCharacterId is null && recipientNameValid
++            : RecipientCharacterId is null && RecipientCharacterName is null;
++    }
+ }
+ 
+ [MessagePackObject]
+--- a/tests/LancerNexus.Protocol.Tests/SocialContractsTests.cs
++++ b/tests/LancerNexus.Protocol.Tests/SocialContractsTests.cs
+@@ -104,7 +104,7 @@
+         };
+         var payload = MessagePackSerializer.Serialize(response);
+         var reader = new MessagePackReader(payload);
+-        Assert.Equal(10, reader.ReadArrayHeader());
++        Assert.Equal(13, reader.ReadArrayHeader());
+         Assert.True(response.IsValidFor(request));
+         var decoded = MessagePackSerializer.Deserialize<SocialMembershipReadResultV1>(payload, Untrusted);
+         Assert.Equal(response.Guild, decoded.Guild);
+--- a/tests/LancerNexus.Protocol.Tests/PartyContractsTests.cs
++++ b/tests/LancerNexus.Protocol.Tests/PartyContractsTests.cs
+@@ -0,0 +1,88 @@
++using LancerNexus.Protocol;
++using MessagePack;
++using Xunit;
++
++namespace LancerNexus.Protocol.Tests;
++
++public sealed class PartyContractsTests
++{
++    private static readonly MessagePackSerializerOptions Untrusted =
++        MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
++
++    [Fact]
++    public void PartyMutationValuesAndAppendOnlyWireShapeAreStable()
++    {
++        Assert.Equal((byte)1, (byte)PartyMutationKindV1.Create);
++        Assert.Equal((byte)8, (byte)PartyMutationKindV1.Disband);
++        Assert.Equal((byte)8, PartyContractValidation.MaximumMembers);
++
++        var request = Request(PartyMutationKindV1.Create);
++        var payload = MessagePackSerializer.Serialize(request);
++        var reader = new MessagePackReader(payload);
++        Assert.Equal(11, reader.ReadArrayHeader());
++        Assert.Equal(1, reader.ReadInt32());
++        Assert.Equal(request, MessagePackSerializer.Deserialize<PartyMutationRequestV1>(payload, Untrusted));
++    }
++
++    [Fact]
++    public void PartyMutationShapesRequireOnlyTheFieldsForTheirAction()
++    {
++        Assert.True(Request(PartyMutationKindV1.Create).IsValid());
++        Assert.False((Request(PartyMutationKindV1.Create) with { PartyId = Guid.NewGuid() }).IsValid());
++        Assert.False((Request(PartyMutationKindV1.Create) with { TargetCharacterId = 99 }).IsValid());
++        Assert.True((Request(PartyMutationKindV1.InviteCharacter) with
++            { PartyId = Guid.NewGuid(), TargetCharacterId = 99 }).IsValid());
++        Assert.False((Request(PartyMutationKindV1.InviteCharacter) with
++            { PartyId = Guid.NewGuid(), TargetCharacterId = 42 }).IsValid());
++        Assert.True((Request(PartyMutationKindV1.AcceptInvitation) with { InvitationId = Guid.NewGuid() }).IsValid());
++        Assert.False((Request(PartyMutationKindV1.AcceptInvitation) with
++            { InvitationId = Guid.NewGuid(), PartyId = Guid.NewGuid() }).IsValid());
++    }
++
++    [Fact]
++    public void PartyMutationResultBindsOperationAndInviteIdToTheRequest()
++    {
++        var request = Request(PartyMutationKindV1.InviteCharacter) with
++            { PartyId = Guid.NewGuid(), TargetCharacterId = 99 };
++        var result = new PartyMutationResultV1
++        {
++            CorrelationId = request.CorrelationId, OperationId = request.OperationId,
++            Status = PartyMutationStatusV1.Applied, PartyId = request.PartyId,
++            Revision = 2, InvitationId = Guid.NewGuid(), ReasonCode = "applied"
++        };
++        Assert.True(result.IsValidFor(request));
++        Assert.False((result with { OperationId = Guid.NewGuid() }).IsValidFor(request));
++        Assert.False((result with { InvitationId = null }).IsValidFor(request));
++        Assert.False((result with { PartyId = Guid.Empty }).IsValidFor(request));
++    }
++
++    [Fact]
++    public void PartyMembershipMustMatchTheLeaseCharacterAndLeaderRoster()
++    {
++        var request = new SocialMembershipReadRequestV1
++        {
++            CorrelationId = Guid.NewGuid(), AccountId = Guid.NewGuid(), SessionId = Guid.NewGuid(), CharacterId = 42
++        };
++        var partyId = Guid.NewGuid();
++        var result = new SocialMembershipReadResultV1
++        {
++            CorrelationId = request.CorrelationId, Accepted = true, ReasonCode = "read",
++            Party = new PartyMembershipSummaryV1 { PartyId = partyId, LeaderCharacterId = 42, Revision = 3, MemberCount = 2 },
++            PartyMembers = [
++                new PartyMemberSummaryV1 { CharacterId = 42, Name = "Pilot", IsLeader = true, JoinedAtUtc = DateTime.UtcNow },
++                new PartyMemberSummaryV1 { CharacterId = 99, Name = "Wingmate", JoinedAtUtc = DateTime.UtcNow }
++            ]
++        };
++        Assert.True(result.IsValidFor(request));
++        Assert.False((result with { PartyMembers = result.PartyMembers[..1] }).IsValidFor(request));
++        Assert.False((result with { PartyMembers = [result.PartyMembers[0], result.PartyMembers[1] with { IsLeader = true }] }).IsValidFor(request));
++        Assert.False((result with { PartyMembers = [result.PartyMembers[1], result.PartyMembers[0] with { CharacterId = 7 }] }).IsValidFor(request));
++    }
++
++    private static PartyMutationRequestV1 Request(PartyMutationKindV1 mutation) => new()
++    {
++        CorrelationId = Guid.NewGuid(), OperationId = Guid.NewGuid(), AccountId = Guid.NewGuid(),
++        SessionId = Guid.NewGuid(), ActorCharacterId = 42, Mutation = mutation,
++        IdempotencyKey = Guid.NewGuid().ToString("N")
++    };
++}
+--- a/tests/LancerNexus.Protocol.Tests/ChatContractsTests.cs
++++ b/tests/LancerNexus.Protocol.Tests/ChatContractsTests.cs
+@@ -28,7 +28,7 @@
+         var reader = new MessagePackReader(payload);
+ 
+         Assert.True(request.IsValid());
+-        Assert.Equal(9, reader.ReadArrayHeader());
++        Assert.Equal(10, reader.ReadArrayHeader());
+         Assert.Equal(1, reader.ReadInt32());
+         Assert.Equal(request, MessagePackSerializer.Deserialize<ChatSendRequestV1>(payload, Untrusted));
+         Assert.False((request with { RecipientCharacterId = 42 }).IsValid());
+@@ -40,9 +40,14 @@
+     public void WhisperMustNameAnotherCharacterAndOtherChannelsCannotSupplyRecipient()
+     {
+         Assert.True((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterId = 43 }).IsValid());
++        Assert.True((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterName = "Pilot Name" }).IsValid());
++        Assert.False((Send(ChatChannelKindV1.Whisper) with
++            { RecipientCharacterId = 43, RecipientCharacterName = "Pilot Name" }).IsValid());
+         Assert.False((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterId = 42 }).IsValid());
++        Assert.False((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterName = " " }).IsValid());
+         Assert.False((Send(ChatChannelKindV1.Whisper)).IsValid());
+         Assert.False((Send(ChatChannelKindV1.World) with { RecipientCharacterId = 43 }).IsValid());
++        Assert.False((Send(ChatChannelKindV1.World) with { RecipientCharacterName = "Pilot Name" }).IsValid());
+     }
+ 
+     [Fact]

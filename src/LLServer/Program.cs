@@ -200,7 +200,7 @@ namespace LLServer
                                 Nickname = "npc_population_smoke_player",
                                 Flags = GameObjectFlags.Exists | GameObjectFlags.Player
                             };
-                            playerObject.SetLocalTransform(new Transform3D(tradeZone.Position, Quaternion.Identity));
+                            playerObject.SetTransform(new Transform3D(tradeZone.Position, Quaternion.Identity));
                             playerObject.AddComponent(new SPlayerComponent(fakePlayer, playerObject));
                             var originalIds = world.GameWorld.Objects
                                 .Where(obj => obj.TryGetComponent<SNPCComponent>(out _))

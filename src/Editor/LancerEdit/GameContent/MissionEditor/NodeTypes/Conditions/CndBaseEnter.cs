@@ -21,7 +21,7 @@ public class CndBaseEnter : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Base", undoBuffer, () => ref Data.Base); // TODO: Comboify
+        nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, gameData.BasesByName);
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

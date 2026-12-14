@@ -143,13 +143,20 @@ namespace LibreLancer.Interface
         public void OpenScene(string scene, params object[] args)
         {
             timers = [];
-            if (args is { Length: > 0 })
+            try
             {
-                script.Call(_openscene, [scene, ..args]);
+                if (args is { Length: > 0 })
+                {
+                    script.Call(_openscene, [scene, ..args]);
+                }
+                else
+                {
+                    script.Call(_openscene, scene);
+                }
             }
-            else
+            catch (InterpreterException error)
             {
-                script.Call(_openscene, scene);
+                throw new Exception($"UI scene '{scene}' failed: {error.DecoratedMessage ?? error.Message}", error);
             }
         }
 

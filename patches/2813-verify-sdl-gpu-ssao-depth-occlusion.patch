@@ -1,0 +1,397 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/IRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/IRenderContext.cs
+@@ -24,6 +24,7 @@
+     void ClearAll();
+     void ClearColorOnly();
+     void ClearDepth();
++    void ClearDepth(float depth);
+     void MemoryBarrier();
+ 
+     IShader CreateShader(ReadOnlySpan<byte> program);
+
+--- a/src/LibreLancer.Base/Graphics/RenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/RenderContext.cs
+@@ -522,8 +522,16 @@
+ 
+     public void ClearDepth()
+     {
++        ClearDepth(1f);
++    }
++
++    /// <summary>Clears the active depth attachment to a normalized depth value.</summary>
++    public void ClearDepth(float depth)
++    {
++        if (!float.IsFinite(depth) || depth < 0f || depth > 1f)
++            throw new ArgumentOutOfRangeException(nameof(depth), "Depth clear value must be finite and between zero and one.");
+         Apply();
+-        impl.ClearDepth();
++        impl.ClearDepth(depth);
+     }
+ 
+     private GraphicsState requested;
+
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
+@@ -652,6 +652,7 @@
+ 
+     public void ClearAll()
+     {
++        SetDepthClearValue(1f);
+         GL.Clear(GL.GL_COLOR_BUFFER_BIT | DepthBit);
+     }
+ 
+@@ -662,7 +663,21 @@
+ 
+     public void ClearDepth()
+     {
++        ClearDepth(1f);
++    }
++
++    public void ClearDepth(float depth)
++    {
++        SetDepthClearValue(depth);
+         GL.Clear(DepthBit);
++    }
++
++    private static void SetDepthClearValue(float depth)
++    {
++        if (GL.GLES)
++            GL.ClearDepthf(depth);
++        else
++            GL.ClearDepth(depth);
+     }
+ 
+     public void MemoryBarrier()
+
+--- a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
+@@ -78,6 +78,10 @@
+     {
+     }
+ 
++    public void ClearDepth(float depth)
++    {
++    }
++
+     public void MemoryBarrier()
+     {
+     }
+
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+@@ -187,6 +187,7 @@
+     public void ClearAll() => EnsureFrame()?.ClearAll();
+     public void ClearColorOnly() => EnsureFrame()?.ClearColorOnly();
+     public void ClearDepth() => EnsureFrame()?.ClearDepth();
++    public void ClearDepth(float depth) => EnsureFrame()?.ClearDepth(depth);
+     public void MemoryBarrier() { }
+ 
+     public IShader CreateShader(ReadOnlySpan<byte> program) =>
+
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -248,7 +248,10 @@
+     public void ClearDepth() => ClearAttachments(clearColor: false,
+         clearDepth: true, clearStencil: activeTarget?.HasStencil ?? false);
+ 
+-    private void ClearAttachments(bool clearColor, bool clearDepth, bool clearStencil)
++    public void ClearDepth(float depth) => ClearAttachments(clearColor: false,
++        clearDepth: true, clearStencil: activeTarget?.HasStencil ?? false, depthValue: depth);
++
++    private void ClearAttachments(bool clearColor, bool clearDepth, bool clearStencil, float depthValue = 1f)
+     {
+         var activeFrame = frame ?? throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
+         var helper = clearPass
+@@ -261,7 +264,7 @@
+             activeTarget?.Width ?? checked((int)activeFrame.Width),
+             activeTarget?.Height ?? checked((int)activeFrame.Height),
+             clearColor && (activeTarget?.HasColor ?? true),
+-            clearDepth && (activeTarget?.HasDepth ?? true), clearStencil);
++            clearDepth && (activeTarget?.HasDepth ?? true), clearStencil, depthValue);
+     }
+ 
+     /// <summary>Blits a completed color target to the acquired swapchain image and resumes drawing.</summary>
+
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuClearPass.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuClearPass.cs
+@@ -42,7 +42,7 @@
+ 
+     public void Clear(SDL3GpuDrawState drawState, SDL3GpuRenderPass pass,
+         in GraphicsState requested, int width, int height,
+-        bool clearColor, bool clearDepth, bool clearStencil)
++        bool clearColor, bool clearDepth, bool clearStencil, float depthValue = 1f)
+     {
+         ObjectDisposedException.ThrowIf(disposed, this);
+         ArgumentNullException.ThrowIfNull(drawState);
+@@ -56,7 +56,7 @@
+         {
+             Color = new Vector4(requested.ClearColor.R, requested.ClearColor.G,
+                 requested.ClearColor.B, requested.ClearColor.A),
+-            Depth = 1.0f
++            Depth = depthValue
+         };
+         shader.SetUniformBlock(3, ref parameters);
+ 
+
+--- a/src/BindingsGen/GLBindingsGen/GLBindingsGen/bindings.json
++++ b/src/BindingsGen/GLBindingsGen/GLBindingsGen/bindings.json
+@@ -30,6 +30,14 @@
+     {
+         "function": "void glClear(int flags)",
+         "name": "Clear"
++    },
++    {
++        "function": "void glClearDepth(double depth)",
++        "name": "ClearDepth"
++    },
++    {
++        "function": "void glClearDepthf(float depth)",
++        "name": "ClearDepthf"
+     },
+     {
+         "function": "void glViewport(int x, int y, int width, int height)",
+
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Generated.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Generated.cs
+@@ -15,6 +15,8 @@
+         private static delegate* unmanaged<int,byte*> _glGetString;
+         private static delegate* unmanaged<float,float,float,float,void> _glClearColor;
+         private static delegate* unmanaged<int,void> _glClear;
++        private static delegate* unmanaged<double,void> _glClearDepth;
++        private static delegate* unmanaged<float,void> _glClearDepthf;
+         private static delegate* unmanaged<int,int,int,int,void> _glViewport;
+         private static delegate* unmanaged<int,int,int,int,void> _glScissor;
+         private static delegate* unmanaged<int,int,void> _glBlendFunc;
+@@ -140,6 +142,8 @@
+             _glGetString = (delegate* unmanaged<int,byte*>)getProcAddress("glGetString");
+             _glClearColor = (delegate* unmanaged<float,float,float,float,void>)getProcAddress("glClearColor");
+             _glClear = (delegate* unmanaged<int,void>)getProcAddress("glClear");
++            _glClearDepth = (delegate* unmanaged<double,void>)getProcAddress("glClearDepth");
++            _glClearDepthf = (delegate* unmanaged<float,void>)getProcAddress("glClearDepthf");
+             _glViewport = (delegate* unmanaged<int,int,int,int,void>)getProcAddress("glViewport");
+             _glScissor = (delegate* unmanaged<int,int,int,int,void>)getProcAddress("glScissor");
+             _glBlendFunc = (delegate* unmanaged<int,int,void>)getProcAddress("glBlendFunc");
+@@ -306,6 +310,16 @@
+             _glClear(flags);
+             ErrorCheck();
+         }
++        public static void ClearDepth(double depth)
++        {
++            _glClearDepth(depth);
++            ErrorCheck();
++        }
++        public static void ClearDepthf(float depth)
++        {
++            _glClearDepthf(depth);
++            ErrorCheck();
++        }
+         public static void Viewport(int x, int y, int width, int height)
+         {
+             _glViewport(x, y, width, height);
+
+--- a/src/lancer/SdlGpuContextSmoke.cs
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -94,6 +94,8 @@
+             var bottomRight = pixels[26 * width + 26];
+             var toneMapped = width == 128;
+             var bloomProbe = pixels[(height / 2) * width + Math.Min(width - 1, width / 2 + 20)];
++            var ssaoEdgeProbe = pixels[52 * width + 46];
++            var ssaoInteriorProbe = pixels[52 * width + 24];
+             var whiteGlyphPixels = 0;
+             var limeGlyphPixels = 0;
+             for (var y = 8; y < Math.Min(height, 34); y++)
+@@ -115,12 +117,12 @@
+                 !IsColor(topLeft, 255, 0, 0) || !IsColor(topRight, 0, 255, 0) ||
+                 !IsColor(bottomLeft, 0, 0, 255) || !IsColor(bottomRight, 255, 255, 255) ||
+                 whiteGlyphPixels < 4 || limeGlyphPixels < 4 ||
+-                toneMapped && bloomProbe.G < 2)
++                toneMapped && (bloomProbe.G < 2 || ssaoEdgeProbe.R + 2 >= ssaoInteriorProbe.R))
+                 throw new InvalidOperationException(
+                     $"SDL_GPU 2D UI readback at {width}x{height}: center {center}, corner {corner}, " +
+                     $"textured quadrants TL {topLeft}, TR {topRight}, BL {bottomLeft}, BR {bottomRight}; " +
+                     $"white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
+-                    $"bloom probe {bloomProbe}; " +
++                    $"bloom probe {bloomProbe}, SSAO edge/interior {ssaoEdgeProbe}/{ssaoInteriorProbe}; " +
+                     "expected green over magenta, red/green/blue/white texture quadrants, and regular plus " +
+                     "bold italic rich-text spans.");
+             if (phase == 0)
+@@ -140,7 +142,7 @@
+             Console.WriteLine($"SDL_GPU resized HDR/Bloom/SMAA Renderer2D/readback passed at {width}x{height}: " +
+                               $"center {center}, texture TL {topLeft}, TR {topRight}, BL {bottomLeft}, " +
+                               $"BR {bottomRight}, white/lime glyph pixels {whiteGlyphPixels}/{limeGlyphPixels}, " +
+-                              $"bloom probe {bloomProbe}.");
++                              $"bloom probe {bloomProbe}, SSAO edge/interior {ssaoEdgeProbe}/{ssaoInteriorProbe}.");
+             ExitCode = 0;
+             uiTexture?.Dispose();
+             uiTexture = null;
+@@ -156,6 +158,9 @@
+             activeAntialiasTarget.BloomThreshold = 0.5f;
+             activeAntialiasTarget.BloomStrength = 1f;
+             activeAntialiasTarget.BloomRadius = 2f;
++            activeAntialiasTarget.SsaoRadius = 50f;
++            activeAntialiasTarget.SsaoStrength = 4f;
++            activeAntialiasTarget.SsaoBias = 0.0001f;
+             if (phase == 1)
+                 activeAntialiasTarget.GpuSubpassMarker = (pass, result) =>
+                 {
+@@ -168,6 +173,9 @@
+                 RenderContext.RenderTarget = activeAntialiasTarget.SsaoDepthTarget
+                     ?? throw new InvalidOperationException("SDL_GPU HDR/Bloom/SSAO target did not expose its depth texture.");
+                 RenderContext.ClearDepth();
++                ClearDepthRegion(new Rectangle(16, 12, 32, 56), 0.35f);
++                ClearDepthRegion(new Rectangle(48, 12, 32, 56), 0.65f);
++                ClearDepthRegion(new Rectangle(80, 12, 32, 56), 0.35f);
+             }
+             RenderContext.RenderTarget = activeAntialiasTarget;
+             RenderContext.ClearColor = phase == 1 ? Color4.Black : expected;
+@@ -175,7 +183,11 @@
+             var drawList = RenderContext.Renderer2D.CreateDrawList();
+             BuiltRichText? sceneText = null;
+             if (phase == 1)
++            {
++                drawList.FillRectangle(new Rectangle(0, 0, Width, RenderContext.DrawableSize.Y),
++                    new Color4(0.18f, 0.18f, 0.18f, 1f));
+                 sceneText = AddTexturedAndRichTextUi(drawList);
++            }
+             drawList.FillRectangle(new Rectangle(Width / 2 - 12,
+                 RenderContext.DrawableSize.Y / 2 - 8, 24, 16), Color4.Lime);
+             drawList.Render();
+@@ -187,6 +199,19 @@
+             var overlayText = AddTexturedAndRichTextUi(uiDrawList);
+             uiDrawList.Render();
+             overlayText.Dispose();
++        }
++
++        private void ClearDepthRegion(Rectangle region, float depth)
++        {
++            RenderContext.PushScissor(region, parentClip: false);
++            try
++            {
++                RenderContext.ClearDepth(depth);
++            }
++            finally
++            {
++                RenderContext.PopScissor();
++            }
+         }
+ 
+         private BuiltRichText AddTexturedAndRichTextUi(DrawList2D uiDrawList)
+
+--- a/src/lancer/GLRenderTargetResizeSmoke.cs
++++ b/src/lancer/GLRenderTargetResizeSmoke.cs
+@@ -127,6 +127,17 @@
+             RenderContext.ColorWrite = true;
+             RenderContext.ClearColor = clearColor;
+             RenderContext.ClearAll();
++            RenderContext.PushScissor(new Rectangle(width / 4, height / 4,
++                Math.Max(1, width / 2), Math.Max(1, height / 2)), parentClip: false);
++            try
++            {
++                RenderContext.ClearDepth(0.5f);
++            }
++            finally
++            {
++                RenderContext.PopScissor();
++            }
++            RenderContext.ClearDepth();
+             var edgeX = width / 2 + 0.5f;
+             RenderContext.PushViewport(0, 0, width, height);
+             try
+
+--- a/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
+@@ -20,26 +20,34 @@
+ `RichTextTextNode` spans and drawn through `RichTextEngine.RenderText`.
+ 
+ After resize to 128×80, the scene used an HDR target with Bloom enabled
+-(threshold 0.5, strength 1, radius 2) and SSAO enabled. The SSAO sampleable depth
+-target was cleared to depth 1. The HDR green rectangle mapped to `(1,233,1)`;
+-the bloom probe 20 pixels to its right read `(2,46,2)`. All four UI texture
+-quadrants remained exact after the postprocess chain. The smoke observed exactly
+-one successful SSAO subpass marker. Its all-far depth fixture exercises target
+-allocation, binding and shader execution, but does not demonstrate occlusion
+-from scene geometry. The text overlay produced 36 white-glyph and 67 lime-glyph
+-pixels in its dedicated probe regions. The renderer reported `vulkan`; the
+-process exited with status 0. This run maps `Arial` to Arimo through host
+-fontconfig; glyph coverage can vary with installed fonts.
++(threshold 0.5, strength 1, radius 2) and SSAO enabled. The sampleable depth
++target contains three adjacent depth planes at 0.35, 0.65 and 0.35 against a
++depth-1 background. Scissored clears through `RenderContext.ClearDepth(float)`
++create the fixture. With diagnostic SSAO radius/strength/bias set to
++50/4/0.0001, the near-plane edge pixel reads `(10,47,10)` while an interior
++pixel on the same plane reads `(40,52,40)`. The uniform scene color makes that
++difference evidence that the SSAO shader responds to neighboring geometry
++depth. The HDR green rectangle center maps to `(0,233,0)`; the Bloom probe 20
++pixels to its right reads `(0,44,0)`. All four UI texture quadrants remain exact
++after postprocessing, and exactly one successful SSAO subpass marker is
++observed. The text overlay produces 26 white-glyph and 67 lime-glyph pixels in
++its probe regions. The renderer reports `vulkan`; the process exits with status
++0. This run maps `Arial` to Arimo through host fontconfig; glyph coverage can
++vary with installed fonts.
++
++The OpenGL render-target resize smoke also issues a scissored `ClearDepth(0.5)`
++and restores the default clear before checking MSAA and HDR. This exercises the
++GL clear entry point and state path, but does not compare GL SSAO pixels.
+ 
+ This validates live context startup, embedded uncompressed DDS byte uploads,
+ dynamic geometry and state application, 2D texture upload/UV/sampling,
+ system-font atlas upload, mixed rich-text styles, SMAA edge/weight/neighborhood
+-passes, an HDR scene draw through Bloom and ACES tone mapping, the SSAO pass with
+-a cleared depth texture, resize, screenshot readback and BGRA channel order on
+-the Steam Runtime SDL3 Vulkan driver. Fullscreen postprocess draws now apply
++passes, an HDR scene draw through Bloom and ACES tone mapping, SSAO darkening at
++a synthetic depth discontinuity, resize, screenshot readback and BGRA channel
++order on the Steam Runtime SDL3 Vulkan driver. Fullscreen postprocess draws now apply
+ their requested target and graphics state. SMAA flips the sampled scene's
+ vertical coordinate so offscreen content retains its expected screen position.
+-This synthetic run does not establish retail material or UI parity, SSAO
+-occlusion quality with scene geometry, full rich-text formatting or behavior on
+-other Vulkan drivers. It uses no game-data assets. No NAP archive was available
+-under `Data/NAP` for a full client run.
++This synthetic run does not establish retail material or UI parity, SSAO tuning
++on real meshes, full rich-text formatting or behavior on other Vulkan drivers.
++It uses no game-data assets. No retail DATA staging tree or NAP archive is
++available under `Data/NAP` for a full client run.
+
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1884,12 +1884,13 @@
+ before each fullscreen postprocess draw, and flips the SMAA source UV vertically
+ so offscreen content lands at the expected screen coordinates. The 96×64 LDR
+ frame checks SMAA and a scene-color draw. After resize, the 128×80 frame checks
+-HDR scene geometry through Bloom, ACES tone mapping, SSAO with a cleared
+-sampleable depth target, and SMAA. The off-center Bloom probe reads `(2,46,2)`
+-against a black HDR clear, and a successful SSAO subpass marker is observed.
+-This exercises the SSAO allocation and shader path, but the all-far depth input
+-does not validate occlusion from geometry. The OpenGL MSAA/resolve/HDR tone-map
+-resize smoke also passes after the shared state-apply changes. Retail material
+-parity, geometric SSAO quality, full retail UI layout, other Vulkan drivers and
+-NAP-backed client parity remain open. See [live context
+-presentation smoke](evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md).
++HDR scene geometry through Bloom, ACES tone mapping, SSAO and SMAA. Patch 2813
++adds three scissored depth planes and requires a near-plane edge pixel to darken
++relative to an interior pixel on the same plane; the Vulkan readback red
++channels are 10 and 40. This proves that the SSAO shader responds to neighboring
++geometry depth in the synthetic fixture, but does not calibrate its visual
++result on retail meshes. The backend-neutral `ClearDepth(float)` also runs in
++the OpenGL scissored target path. Retail material parity, SSAO tuning on game
++geometry, full retail UI layout, other Vulkan drivers and NAP-backed client
++parity remain open. See [live context presentation
++smoke](evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md).
+
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -747,3 +747,4 @@
+ | 2810 | Verify SDL_GPU mixed-style rich-text spans |
+ | 2811 | Apply SDL_GPU postprocess state and fix SMAA output UVs |
+ | 2812 | Verify SDL_GPU HDR, Bloom and SSAO postprocess passes |
++| 2813 | Verify SDL_GPU SSAO depth occlusion with synthetic geometry |
+
+--- a/patches/series
++++ b/patches/series
+@@ -655,3 +655,4 @@
+ client 2810-verify-sdl-gpu-rich-text-spans.patch
+ client 2811-apply-sdl-gpu-postprocess-state-and-smaa-uv.patch
+ client 2812-verify-sdl-gpu-hdr-bloom-ssao-pipeline.patch
++client 2813-verify-sdl-gpu-ssao-depth-occlusion.patch
+

@@ -14,3 +14,4 @@ namespace LibreLancer.Render
         public const int OPAQUE = int.MaxValue;
 	}
 }
+

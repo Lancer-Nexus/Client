@@ -134,7 +134,7 @@ public partial class SpacePopulationManager
 
     private static bool IsFreetimePlayer(GameObject obj) =>
         obj.TryGetComponent<SPlayerComponent>(out var player) &&
-        player.Player.AllowFreetimePopulation;
+        player.Player.AllowRandomPop;
 
     private PopulationContext GetPopulationContext(ZoneState state, GameObject[] players)
     {
@@ -142,7 +142,7 @@ public partial class SpacePopulationManager
         var effectiveDensity = 0;
         foreach (var player in players)
         {
-            var position = player.WorldTransform.Position;
+            var position = player.Transform.Position;
             if (!IsPopulationZoneActive(state, position) ||
                 !AllowsPopulationSpawn(state.Zone, position))
             {

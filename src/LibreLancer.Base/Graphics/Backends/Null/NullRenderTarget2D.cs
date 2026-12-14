@@ -4,10 +4,13 @@ namespace LibreLancer.Graphics.Backends.Null;
 
 internal class NullRenderTarget2D : IRenderTarget2D
 {
-    public NullRenderTarget2D(int width, int height)
+    public NullRenderTarget2D(int width, int height, SurfaceFormat colorFormat, bool hasDepth, bool hasStencil)
     {
         Width = width;
         Height = height;
+        HasColor = colorFormat != SurfaceFormat.Depth;
+        HasDepth = hasDepth;
+        HasStencil = hasStencil;
     }
     public void Dispose()
     {
@@ -32,6 +35,9 @@ internal class NullRenderTarget2D : IRenderTarget2D
 
     public int Width { get; }
     public int Height { get; }
+    public bool HasColor { get; }
+    public SurfaceFormat? ColorFormat => null;
+    public bool HasDepth { get; }
 
-    public bool HasStencil => false;
+    public bool HasStencil { get; }
 }

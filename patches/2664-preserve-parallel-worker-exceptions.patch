@@ -1,0 +1,262 @@
+diff --git a/patches/README.md b/patches/README.md
+index eedfe53..4b8108e 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 500 Client entries, five Protocol patches and two
++The active series contains 501 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -21,6 +21,7 @@ The active source bundles cover these ranges:
+ | 2661 | — | Preserve the final social-manager resource overlay |
+ | 2662 | — | Sync event participant contract documentation into the Client Protocol copy |
+ | 2663 | 2663 | Highlight exact character mentions in Gateway chat with a configurable, persisted color |
++| 2664 | 2664 | Propagate parallel worker exceptions and log server world-update failure context |
+ 
+ Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
+ contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
+diff --git a/patches/series b/patches/series
+index bf86b6d..9feb3e9 100644
+--- a/patches/series
++++ b/patches/series
+@@ -506,3 +506,4 @@ client 2655-social-ui-events-and-protocol-build.patch
+ protocol 2662-sync-event-participant-contract-docs.patch
+ client 2661-preserve-social-manager-overlay.patch
+ client 2663-configurable-chat-mention-highlighting.patch
++client 2664-preserve-parallel-worker-exceptions.patch
+diff --git a/src/LibreLancer.Base/ParallelActionRunner.cs b/src/LibreLancer.Base/ParallelActionRunner.cs
+index 89928d0..e9ea0c7 100644
+--- a/src/LibreLancer.Base/ParallelActionRunner.cs
++++ b/src/LibreLancer.Base/ParallelActionRunner.cs
+@@ -2,6 +2,7 @@ using System;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Runtime.InteropServices;
++using System.Runtime.ExceptionServices;
+ using System.Threading;
+ 
+ namespace LibreLancer;
+@@ -55,14 +56,44 @@ public class ParallelActionRunner : IDisposable
+ 
+     private void DispatchThread(int workerIndex)
+     {
+-        managedWorker?.Invoke(workerIndex);
+-        if (Interlocked.Decrement(ref remainingWorkerCounter.Value) == -1)
++        try
+         {
+-            finished.Set();
++            managedWorker?.Invoke(workerIndex);
++        }
++        catch (Exception exception)
++        {
++            Interlocked.CompareExchange(ref workerException, ExceptionDispatchInfo.Capture(exception), null);
++        }
++        finally
++        {
++            if (Interlocked.Decrement(ref remainingWorkerCounter.Value) == -1)
++                finished.Set();
+         }
+     }
+ 
+     private volatile Action<int>? managedWorker;
++    private ExceptionDispatchInfo? workerException;
++
++    private void RunParallel(Action<int> workerBody, int maximumWorkerCount)
++    {
++        workerException = null;
++        managedWorker = workerBody;
++        try
++        {
++            SignalThreads(maximumWorkerCount);
++            // Calling thread does work. No reason to spin up another worker and block this one!
++            DispatchThread(0);
++            finished.WaitOne();
++        }
++        finally
++        {
++            managedWorker = null;
++        }
++
++        var failure = workerException;
++        workerException = null;
++        failure?.Throw();
++    }
+ 
+     //We'd like to avoid the thread readonly values above being adjacent to the thread readwrite counter.
+     //If they were in the same cache line, it would cause a bit of extra contention for no reason.
+@@ -143,12 +174,7 @@ public class ParallelActionRunner : IDisposable
+         }
+         else
+         {
+-            managedWorker = workerBody;
+-            SignalThreads(maximumWorkerCount);
+-            //Calling thread does work. No reason to spin up another worker and block this one!
+-            DispatchThread(0);
+-            finished.WaitOne();
+-            managedWorker = null;
++            RunParallel(workerBody, maximumWorkerCount);
+         }
+     }
+ 
+@@ -163,6 +189,7 @@ public class ParallelActionRunner : IDisposable
+         if (managedWorker != null)
+             throw new InvalidOperationException();
+ 
++        taskCount = actions.Count;
+         if (taskCount <= 0)
+         {
+             return;
+@@ -171,24 +198,23 @@ public class ParallelActionRunner : IDisposable
+         currentTask = -1;
+         tasks = actions;
+ 
+-        if (maximumWorkerCount <= 1)
++        try
+         {
+-            for (int i = 0; i < taskCount; i++)
++            if (maximumWorkerCount <= 1)
+             {
+-                actions[i]();
++                for (int i = 0; i < taskCount; i++)
++                    actions[i]();
++            }
++            else
++            {
++                RunParallel(ActionWorker, maximumWorkerCount);
+             }
+         }
+-        else
++        finally
+         {
+-            managedWorker = ActionWorker;
+-            SignalThreads(maximumWorkerCount);
+-            //Calling thread does work. No reason to spin up another worker and block this one!
+-            DispatchThread(0);
+-            finished.WaitOne();
+-            managedWorker = null;
++            tasks = null;
++            taskCount = 0;
+         }
+-
+-        tasks = null;
+     }
+ 
+     public void RunActions(Action<int> taskBody, int taskCount, int maximumWorkerCount = int.MaxValue)
+@@ -200,22 +226,22 @@ public class ParallelActionRunner : IDisposable
+         currentTask = -1;
+         this.taskCount = taskCount;
+         this.taskBody = taskBody;
+-        if (maximumWorkerCount <= 1) {
+-            for (int i = 0; i < taskCount; i++)
++        try
++        {
++            if (maximumWorkerCount <= 1)
+             {
+-                taskBody(i);
++                for (int i = 0; i < taskCount; i++)
++                    taskBody(i);
++            }
++            else
++            {
++                RunParallel(IndexWorker, maximumWorkerCount);
+             }
+         }
+-        else
++        finally
+         {
+-            managedWorker = IndexWorker;
+-            SignalThreads(maximumWorkerCount);
+-            //Calling thread does work. No reason to spin up another worker and block this one!
+-            DispatchThread(0);
+-            finished.WaitOne();
+-            managedWorker = null;
++            this.taskBody = null;
+         }
+-        this.taskBody = null;
+     }
+ 
+     private volatile bool disposed;
+diff --git a/src/LibreLancer.Tests/ParallelActionRunnerTests.cs b/src/LibreLancer.Tests/ParallelActionRunnerTests.cs
+new file mode 100644
+index 0000000..18f6484
+--- /dev/null
++++ b/src/LibreLancer.Tests/ParallelActionRunnerTests.cs
+@@ -0,0 +1,54 @@
++using System;
++using System.Collections.Generic;
++using System.Threading;
++using LibreLancer;
++using Xunit;
++
++namespace LibreLancer.Tests;
++
++public sealed class ParallelActionRunnerTests
++{
++    [Fact]
++    public void ActionWorkerFailureIsRethrownOnCallerAndRunnerCanBeReused()
++    {
++        using var runner = new ParallelActionRunner(3);
++        var completed = 0;
++
++        var exception = Assert.Throws<InvalidOperationException>(() => runner.RunActions(index =>
++        {
++            if (index == 10)
++                throw new InvalidOperationException("world-update-test-failure");
++            Interlocked.Increment(ref completed);
++        }, 64));
++
++        Assert.Equal("world-update-test-failure", exception.Message);
++        Assert.Equal(63, completed);
++
++        var secondRunCompleted = 0;
++        runner.RunActions(_ => Interlocked.Increment(ref secondRunCompleted), 32);
++        Assert.Equal(32, secondRunCompleted);
++    }
++
++    [Fact]
++    public void ActionListOverloadDispatchesAndPropagatesWorkerFailures()
++    {
++        using var runner = new ParallelActionRunner(2);
++        var completed = 0;
++        var actions = new List<Action>();
++        for (var i = 0; i < 12; i++)
++        {
++            var index = i;
++            actions.Add(() =>
++            {
++                if (index == 3)
++                    throw new InvalidOperationException("action-list-test-failure");
++                Interlocked.Increment(ref completed);
++            });
++        }
++
++        var exception = Assert.Throws<InvalidOperationException>(() => runner.RunActions(actions));
++
++        Assert.Equal("action-list-test-failure", exception.Message);
++        Assert.Equal(11, completed);
++    }
++}
+diff --git a/src/LibreLancer/Server/GameServer.cs b/src/LibreLancer/Server/GameServer.cs
+index 4c426f7..f9b584e 100644
+--- a/src/LibreLancer/Server/GameServer.cs
++++ b/src/LibreLancer/Server/GameServer.cs
+@@ -2817,7 +2817,15 @@ namespace LibreLancer.Server
+                         totalTime.TotalSeconds,
+                         currentTick, step);
+             }
+-            updateRunner.RunActions(Worker, allSystems.Length);
++            try
++            {
++                updateRunner.RunActions(Worker, allSystems.Length);
++            }
++            catch (Exception exception)
++            {
++                FLLog.Error("Server", $"World update worker failed at tick {currentTick}: {exception.GetType().Name}: {exception.Message}");
++                throw;
++            }
+ 
+             DebugInfo = debugInfoForFrame;
+             stageEndTime = serverTiming.Elapsed;

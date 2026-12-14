@@ -1,0 +1,1010 @@
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -514,7 +514,8 @@
+         byte[]? skinnedVertexBytes = null, uint skinnedVertexCount = 0, byte[]? boneMatrixBytes = null,
+         Matrix4x4? skinnedWorld = null, Matrix4x4? skinnedNormalMatrix = null,
+         bool testPbrSpotlight = false, bool testPbrTransparency = false,
+-        bool testPbrAlphaShadow = false, bool realMaterialAlphaTest = false)
++        bool testPbrAlphaShadow = false, bool realMaterialAlphaTest = false,
++        bool hideWindowBeforeAcquire = false)
+     {
+         ArgumentNullException.ThrowIfNull(freelancerFvfDeclarationProvider);
+         var skinnedDfm = skinnedVertexBytes != null;
+@@ -557,7 +558,10 @@
+ 
+         IntPtr window = IntPtr.Zero;
+         IntPtr device = IntPtr.Zero;
++        SDL3GpuDeviceOwner? deviceOwner = null;
++        SDL3GpuUploadBatch? uploadBatch = null;
+         IntPtr commandBuffer = IntPtr.Zero;
++        SDL3GpuCommandBuffer? frameCommands = null;
+         IntPtr renderPass = IntPtr.Zero;
+         IntPtr copyPass = IntPtr.Zero;
+         IntPtr readbackBuffer = IntPtr.Zero;
+@@ -611,7 +615,7 @@
+         IntPtr shadowDepthTexture = IntPtr.Zero;
+         IntPtr hdrSceneTexture = IntPtr.Zero;
+         IntPtr normalSampler = IntPtr.Zero;
+-        bool windowClaimed = false;
++        SDL3GpuWindowBinding? swapchain = null;
+         try
+         {
+             var freelancerFvfLayout = SDL3GpuVertexInputLayout.From(vertexDeclaration);
+@@ -629,11 +633,10 @@
+             var shaderFormats = SDL3.SDL_GPUShaderFormat.SDL_GPU_SHADERFORMAT_SPIRV |
+                                 SDL3.SDL_GPUShaderFormat.SDL_GPU_SHADERFORMAT_DXIL |
+                                 SDL3.SDL_GPUShaderFormat.SDL_GPU_SHADERFORMAT_MSL;
+-            device = SDL3.SDL_CreateGPUDevice(shaderFormats, false, null!);
+-            if (device == IntPtr.Zero)
+-                throw Failure("SDL_GPU device creation failed");
+-
+-            var driver = SDL3.SDL_GetGPUDeviceDriver(device);
++            deviceOwner = SDL3GpuDeviceOwner.Create(shaderFormats);
++            device = deviceOwner.Handle;
++
++            var driver = deviceOwner.Driver;
+             var supportedFormats = SDL3.SDL_GetGPUShaderFormats(device);
+             Console.WriteLine($"SDL_GPU driver: {driver}");
+             Console.WriteLine($"SDL_GPU shader formats: {supportedFormats}");
+@@ -655,36 +658,33 @@
+             shadowPbrFragmentShader = shadowPbrShaders.Fragment;
+             shadowPbrSamplerBindings = shadowPbrShaders.SamplerBindings;
+             shadowPbrBoneStorageSlot = shadowPbrShaders.BoneStorageSlot;
++            var uploads = new SDL3GpuUploadBatch(device);
++            uploadBatch = uploads;
+             if (testPbrAlphaShadow)
+             {
+                 var alphaCasterShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 7));
+                 alphaCasterVertexShader = alphaCasterShaders.Vertex;
+                 alphaCasterFragmentShader = alphaCasterShaders.Fragment;
+                 alphaCasterSamplerBindings = alphaCasterShaders.SamplerBindings;
+-                (alphaCutoutTexture, alphaCutoutUploadBuffer) = CreatePbrDiffuseTexture(device, alphaCutout: true);
++                (alphaCutoutTexture, alphaCutoutUploadBuffer) = CreatePbrDiffuseTexture(device, uploads, alphaCutout: true);
+                 Console.WriteLine("Loaded the production PBR DEPTH_ONLY variant and uploaded a split opaque/transparent alpha fixture.");
+             }
+ 
+-            if (!SDL3.SDL_ClaimWindowForGPUDevice(device, window))
+-                throw Failure("Claiming the window for SDL_GPU failed");
+-            windowClaimed = true;
+-
+-            if (!SDL3.SDL_SetGPUSwapchainParameters(device, window,
+-                    SDL3.SDL_GPUSwapchainComposition.SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+-                    SDL3.SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_VSYNC))
+-                throw Failure("Setting SDL_GPU swapchain parameters failed");
++            swapchain = new SDL3GpuWindowBinding(device, window,
++                SDL3.SDL_GPUSwapchainComposition.SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
++                SDL3.SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_VSYNC);
+ 
+             (vertexBuffer, transferBuffer) = skinnedDfm
+-                ? CreateVertexBuffer(device, skinnedVertexBytes!, checked((int)freelancerFvfLayout.Stride))
++                ? CreateVertexBuffer(device, uploads, skinnedVertexBytes!, checked((int)freelancerFvfLayout.Stride))
+                 : realVmeshVertices == null
+-                    ? CreateVertexBuffer(device)
+-                    : CreateVertexBuffer(device, realVmeshVertices, checked((int)(freelancerFvfLayout.Stride / sizeof(float))));
+-            (indexBuffer, indexTransferBuffer) = CreateIndexBuffer(device, realVmeshIndices);
++                    ? CreateVertexBuffer(device, uploads)
++                    : CreateVertexBuffer(device, uploads, realVmeshVertices, checked((int)(freelancerFvfLayout.Stride / sizeof(float))));
++            (indexBuffer, indexTransferBuffer) = CreateIndexBuffer(device, uploads, realVmeshIndices);
+             if (realVmeshVertices != null || skinnedDfm)
+-                (copyVertexBuffer, copyTransferBuffer) = CreateVertexBuffer(device);
++                (copyVertexBuffer, copyTransferBuffer) = CreateVertexBuffer(device, uploads);
+             if (skinnedDfm)
+             {
+-                (boneStorageBuffer, boneStorageUploadBuffer) = CreateStorageBuffer(device, boneMatrixBytes!);
++                (boneStorageBuffer, boneStorageUploadBuffer) = CreateStorageBuffer(device, uploads, boneMatrixBytes!);
+                 Console.WriteLine($"Created SDL_GPU skinned DFM draw from {realVmeshDescription}; " +
+                                   $"vertices={skinnedVertexCount}, stride={freelancerFvfLayout.Stride}, " +
+                                   $"boneBytes={boneMatrixBytes!.Length}.");
+@@ -694,45 +694,57 @@
+                 : $"Created SDL_GPU complete indexed VMesh draw from {realVmeshDescription}; " +
+                   $"vertices={realVmeshVertices.Length / (freelancerFvfLayout.Stride / sizeof(float)) - 3}, " +
+                   $"stride={freelancerFvfLayout.Stride}, indices={realVmeshIndexCount}.");
+-            (diffuseTexture, textureUploadBuffer) = CreateNormalTexture(device);
++            (diffuseTexture, textureUploadBuffer) = CreateNormalTexture(device, uploads);
+             Console.WriteLine("Uploaded SDL_GPU BC5 normal texture.");
+-            (pbrDiffuseTexture, pbrDiffuseUploadBuffer) = CreatePbrDiffuseTexture(device);
++            (pbrDiffuseTexture, pbrDiffuseUploadBuffer) = CreatePbrDiffuseTexture(device, uploads);
+             Console.WriteLine("Uploaded SDL_GPU RGBA8 diffuse fixture for production PBR draws.");
+             if (realDiffuseDds != null)
+             {
+-                (realDiffuseTexture, realDiffuseUploadBuffer) = CreateDdsTexture(device, realDiffuseDds);
++                (realDiffuseTexture, realDiffuseUploadBuffer) = CreateDdsTexture(device, uploads, realDiffuseDds);
+                 Console.WriteLine("Uploaded the real MAT diffuse compressed texture and mip chain to SDL_GPU.");
+             }
+             if (realNormalDds != null)
+             {
+-                (realNormalTexture, realNormalUploadBuffer) = CreateDdsTexture(device, realNormalDds);
++                (realNormalTexture, realNormalUploadBuffer) = CreateDdsTexture(device, uploads, realNormalDds);
+                 Console.WriteLine("Uploaded the NAP Surface BC5 normal map and mip chain to SDL_GPU.");
+             }
+             if (realRoughnessDds != null)
+             {
+-                (realRoughnessTexture, realRoughnessUploadBuffer) = CreateDdsTexture(device, realRoughnessDds);
++                (realRoughnessTexture, realRoughnessUploadBuffer) = CreateDdsTexture(device, uploads, realRoughnessDds);
+                 Console.WriteLine("Uploaded the NAP Surface BC4 roughness map and mip chain to SDL_GPU.");
+             }
+             if (realMetallicDds != null)
+             {
+-                (realMetallicTexture, realMetallicUploadBuffer) = CreateDdsTexture(device, realMetallicDds);
++                (realMetallicTexture, realMetallicUploadBuffer) = CreateDdsTexture(device, uploads, realMetallicDds);
+                 Console.WriteLine("Uploaded the NAP Surface BC4 metallic map and mip chain to SDL_GPU.");
+             }
+-            (occludedTexture, occludedTextureUploadBuffer) = CreateNormalTexture(device, 153, 153);
++            (occludedTexture, occludedTextureUploadBuffer) = CreateNormalTexture(device, uploads, 153, 153);
+             Console.WriteLine("Uploaded alternate BC5 texture for the depth rejection check.");
+             normalSampler = CreateDiffuseSampler(device);
+             Console.WriteLine("Created SDL_GPU normal-map sampler.");
+ 
+-            commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-            if (commandBuffer == IntPtr.Zero)
+-                throw Failure("Acquiring an SDL_GPU command buffer failed");
+-
+-            if (!SDL3.SDL_WaitAndAcquireGPUSwapchainTexture(commandBuffer, window,
+-                    out var swapchainTexture, out var width, out var height))
+-                throw Failure("Acquiring the SDL_GPU swapchain texture failed");
+-            if (swapchainTexture == IntPtr.Zero || width == 0 || height == 0)
+-                throw Failure("SDL_GPU returned an empty swapchain image");
+-            var swapchainFormat = SDL3.SDL_GetGPUSwapchainTextureFormat(device, window);
++            var uploadCount = uploads.UploadCount;
++            uploads.Submit();
++            uploads.Dispose();
++            uploadBatch = null;
++            Console.WriteLine($"Submitted one SDL_GPU copy batch containing {uploadCount} resource uploads.");
++
++            if (hideWindowBeforeAcquire)
++            {
++                if (!SDL3.SDL_HideWindow(window))
++                    throw Failure("Hiding the SDL_GPU smoke window failed");
++                Thread.Sleep(100);
++            }
++
++            frameCommands = SDL3GpuCommandBuffer.Acquire(device);
++            commandBuffer = frameCommands.Handle;
++
++            if (!swapchain.TryAcquire(commandBuffer, out var swapchainTexture, out var width, out var height))
++            {
++                Console.WriteLine("SDL_GPU swapchain is not drawable; skipping the frame (window may be minimized).");
++                return 0;
++            }
++            var swapchainFormat = swapchain.SwapchainFormat;
+             var swapchainIsSrgb = swapchainFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB or
+                 SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+             var capturePath = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_CAPTURE");
+@@ -1166,9 +1178,7 @@
+             SDL3.SDL_EndGPUCopyPass(copyPass);
+             copyPass = IntPtr.Zero;
+ 
+-            fence = SDL3.SDL_SubmitGPUCommandBufferAndAcquireFence(commandBuffer);
+-            if (fence == IntPtr.Zero)
+-                throw Failure("Submitting the SDL_GPU draw and readback failed");
++            fence = frameCommands.SubmitAndAcquireFence();
+             commandBuffer = IntPtr.Zero;
+             Span<IntPtr> fences = stackalloc IntPtr[1];
+             fences[0] = fence;
+@@ -1421,8 +1431,10 @@
+                 SDL3.SDL_EndGPURenderPass(renderPass);
+             if (copyPass != IntPtr.Zero)
+                 SDL3.SDL_EndGPUCopyPass(copyPass);
+-            if (commandBuffer != IntPtr.Zero)
+-                SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
++            try { frameCommands?.Dispose(); }
++            catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
++            try { uploadBatch?.Dispose(); }
++            catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+             if (device != IntPtr.Zero)
+             {
+                 SDL3.SDL_WaitForGPUIdle(device);
+@@ -1518,9 +1530,9 @@
+                     SDL3.SDL_ReleaseGPUShader(device, copyVertexShader);
+                 if (copyFragmentShader != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUShader(device, copyFragmentShader);
+-                if (windowClaimed)
+-                    SDL3.SDL_ReleaseWindowFromGPUDevice(device, window);
+-                SDL3.SDL_DestroyGPUDevice(device);
++                swapchain?.Dispose();
++                try { deviceOwner?.Dispose(); }
++                catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+             }
+             if (window != IntPtr.Zero)
+                 SDL3.SDL_DestroyWindow(window);
+@@ -1882,7 +1894,8 @@
+         }
+     }
+ 
+-    private static unsafe (IntPtr VertexBuffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device)
++    private static unsafe (IntPtr VertexBuffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads)
+     {
+         // Interleaved Freelancer FVF3 layout: position, normal, and UV.
+         ReadOnlySpan<float> vertices =
+@@ -1894,10 +1907,11 @@
+              0.7f, -0.65f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f,
+              0.0f,  0.75f, 0.5f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f
+         ];
+-        return CreateVertexBuffer(device, vertices.ToArray());
++        return CreateVertexBuffer(device, uploads, vertices.ToArray());
+     }
+ 
+     private static unsafe (IntPtr VertexBuffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads,
+         float[] vertices, int strideFloats = 8)
+     {
+         if (strideFloats <= 0 || vertices.Length < strideFloats * 6 || vertices.Length % strideFloats != 0)
+@@ -1934,54 +1948,43 @@
+             Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transferBuffer);
+ 
+-        IntPtr commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
++                { transfer_buffer = transferBuffer, offset = 0 };
++            var destination = new SDL3.SDL_GPUBufferRegion
++                { buffer = vertexBuffer, offset = 0, size = byteSize };
++            uploads.UploadBuffer(sourceLocation, destination);
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Acquiring a command buffer for vertex upload failed");
+-        }
+-
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Beginning the SDL_GPU vertex upload pass failed");
+-        }
+-        var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation { transfer_buffer = transferBuffer, offset = 0 };
+-        var destination = new SDL3.SDL_GPUBufferRegion { buffer = vertexBuffer, offset = 0, size = byteSize };
+-        SDL3.SDL_UploadToGPUBuffer(copyPass, sourceLocation, destination, false);
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Submitting the SDL_GPU vertex upload failed");
++            throw;
+         }
+         return (vertexBuffer, transferBuffer);
+     }
+ 
+     private static (IntPtr Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+-        byte[] vertices, int strideBytes)
++        SDL3GpuUploadBatch uploads, byte[] vertices, int strideBytes)
+     {
+         if (strideBytes <= 0 || vertices.Length < strideBytes * 3 || vertices.Length % strideBytes != 0)
+             throw new ArgumentException("The SDL_GPU byte vertex buffer must contain complete vertices.", nameof(vertices));
+-        return CreateUploadedBuffer(device, vertices, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
++        return CreateUploadedBuffer(device, uploads, vertices, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
+             "vertex");
+     }
+ 
+-    private static (IntPtr Buffer, IntPtr TransferBuffer) CreateStorageBuffer(IntPtr device, byte[] data)
++    private static (IntPtr Buffer, IntPtr TransferBuffer) CreateStorageBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, byte[] data)
+     {
+         if (data.Length == 0 || data.Length % 64 != 0)
+             throw new ArgumentException("The SDL_GPU bone storage buffer must contain complete 64-byte matrices.", nameof(data));
+-        return CreateUploadedBuffer(device, data, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
++        return CreateUploadedBuffer(device, uploads, data, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+             "bone storage");
+     }
+ 
+     private static unsafe (IntPtr Buffer, IntPtr TransferBuffer) CreateUploadedBuffer(IntPtr device,
+-        byte[] bytes, SDL3.SDL_GPUBufferUsageFlags usage, string label)
++        SDL3GpuUploadBatch uploads, byte[] bytes, SDL3.SDL_GPUBufferUsageFlags usage, string label)
+     {
+         var byteSize = checked((uint)bytes.Length);
+         var buffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
+@@ -2011,37 +2014,26 @@
+             Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
+ 
+-        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
++                { transfer_buffer = transfer, offset = 0 };
++            var destination = new SDL3.SDL_GPUBufferRegion
++                { buffer = buffer, offset = 0, size = byteSize };
++            uploads.UploadBuffer(sourceLocation, destination);
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure($"Acquiring a command buffer for the SDL_GPU {label} upload failed");
+-        }
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure($"Beginning the SDL_GPU {label} upload pass failed");
+-        }
+-        var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation { transfer_buffer = transfer, offset = 0 };
+-        var destination = new SDL3.SDL_GPUBufferRegion { buffer = buffer, offset = 0, size = byteSize };
+-        SDL3.SDL_UploadToGPUBuffer(copyPass, sourceLocation, destination, false);
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure($"Submitting the SDL_GPU {label} upload failed");
++            throw;
+         }
+         return (buffer, transfer);
+     }
+ 
+ 
+     private static unsafe (IntPtr IndexBuffer, IntPtr TransferBuffer) CreateIndexBuffer(IntPtr device,
+-        ushort[]? realIndices = null)
++        SDL3GpuUploadBatch uploads, ushort[]? realIndices = null)
+     {
+         // The unused leading index exercises firstIndex. For real meshes, vertex_offset
+         // also includes the three dummy vertices and the production mesh base vertex.
+@@ -2078,37 +2070,26 @@
+             Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transferBuffer);
+ 
+-        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
++                { transfer_buffer = transferBuffer, offset = 0 };
++            var destination = new SDL3.SDL_GPUBufferRegion
++                { buffer = indexBuffer, offset = 0, size = byteSize };
++            uploads.UploadBuffer(sourceLocation, destination);
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Acquiring a command buffer for index upload failed");
+-        }
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Beginning the SDL_GPU index upload pass failed");
+-        }
+-        var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation { transfer_buffer = transferBuffer, offset = 0 };
+-        var destination = new SDL3.SDL_GPUBufferRegion { buffer = indexBuffer, offset = 0, size = byteSize };
+-        SDL3.SDL_UploadToGPUBuffer(copyPass, sourceLocation, destination, false);
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Submitting the SDL_GPU index upload failed");
++            throw;
+         }
+         return (indexBuffer, transferBuffer);
+     }
+ 
+ 
+     private static unsafe (IntPtr Texture, IntPtr TransferBuffer) CreatePbrDiffuseTexture(IntPtr device,
+-        bool alphaCutout = false)
++        SDL3GpuUploadBatch uploads, bool alphaCutout = false)
+     {
+         const uint width = 4;
+         const uint height = 4;
+@@ -2166,53 +2147,40 @@
+         }
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
+ 
+-        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            var source = new SDL3.SDL_GPUTextureTransferInfo
++            {
++                transfer_buffer = transfer,
++                offset = 0,
++                pixels_per_row = width,
++                rows_per_layer = height
++            };
++            var destination = new SDL3.SDL_GPUTextureRegion
++            {
++                texture = texture,
++                mip_level = 0,
++                layer = 0,
++                x = 0,
++                y = 0,
++                z = 0,
++                w = width,
++                h = height,
++                d = 1
++            };
++            uploads.UploadTexture(source, destination);
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUTexture(device, texture);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Acquiring a command buffer for the PBR diffuse fixture upload failed");
+-        }
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Beginning the PBR diffuse fixture upload pass failed");
+-        }
+-        var source = new SDL3.SDL_GPUTextureTransferInfo
+-        {
+-            transfer_buffer = transfer,
+-            offset = 0,
+-            pixels_per_row = width,
+-            rows_per_layer = height
+-        };
+-        var destination = new SDL3.SDL_GPUTextureRegion
+-        {
+-            texture = texture,
+-            mip_level = 0,
+-            layer = 0,
+-            x = 0,
+-            y = 0,
+-            z = 0,
+-            w = width,
+-            h = height,
+-            d = 1
+-        };
+-        SDL3.SDL_UploadToGPUTexture(copyPass, source, destination, false);
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Submitting the PBR diffuse fixture upload failed");
++            throw;
+         }
+         return (texture, transfer);
+     }
+ 
+     private static unsafe (IntPtr Texture, IntPtr TransferBuffer) CreateNormalTexture(IntPtr device,
+-        byte red = 204, byte green = 153)
++        SDL3GpuUploadBatch uploads, byte red = 204, byte green = 153)
+     {
+         // Two constant BC4 blocks form a deterministic BC5 RG normal block.
+         if (!SDL3.SDL_GPUTextureSupportsFormat(device,
+@@ -2256,53 +2224,40 @@
+             Marshal.WriteByte(mapped, i, block[i]);
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
+ 
+-        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            var source = new SDL3.SDL_GPUTextureTransferInfo
++            {
++                transfer_buffer = transfer,
++                offset = 0,
++                pixels_per_row = 4,
++                rows_per_layer = 4
++            };
++            var destination = new SDL3.SDL_GPUTextureRegion
++            {
++                texture = texture,
++                mip_level = 0,
++                layer = 0,
++                x = 0,
++                y = 0,
++                z = 0,
++                w = 4,
++                h = 4,
++                d = 1
++            };
++            uploads.UploadTexture(source, destination);
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUTexture(device, texture);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Acquiring a command buffer for texture upload failed");
+-        }
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Beginning the SDL_GPU texture upload pass failed");
+-        }
+-        var source = new SDL3.SDL_GPUTextureTransferInfo
+-        {
+-            transfer_buffer = transfer,
+-            offset = 0,
+-            pixels_per_row = 4,
+-            rows_per_layer = 4
+-        };
+-        var destination = new SDL3.SDL_GPUTextureRegion
+-        {
+-            texture = texture,
+-            mip_level = 0,
+-            layer = 0,
+-            x = 0,
+-            y = 0,
+-            z = 0,
+-            w = 4,
+-            h = 4,
+-            d = 1
+-        };
+-        SDL3.SDL_UploadToGPUTexture(copyPass, source, destination, false);
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Submitting the SDL_GPU texture upload failed");
++            throw;
+         }
+         return (texture, transfer);
+     }
+ 
+     private static unsafe (IntPtr Texture, IntPtr TransferBuffer) CreateDdsTexture(IntPtr device,
+-        byte[] ddsData)
++        SDL3GpuUploadBatch uploads, byte[] ddsData)
+     {
+         using var stream = new MemoryStream(ddsData, writable: false);
+         var mips = LibreLancer.ImageLib.DDS.ImageFromStream(stream);
+@@ -2375,51 +2330,38 @@
+         }
+         SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
+ 
+-        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
+-        if (commandBuffer == IntPtr.Zero)
++        try
++        {
++            for (var i = 0; i < mips.Length; i++)
++            {
++                var mip = mips[i];
++                var source = new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = transfer,
++                    offset = mipOffsets[i],
++                    pixels_per_row = 0,
++                    rows_per_layer = 0
++                };
++                var destination = new SDL3.SDL_GPUTextureRegion
++                {
++                    texture = texture,
++                    mip_level = (uint)i,
++                    layer = 0,
++                    x = 0,
++                    y = 0,
++                    z = 0,
++                    w = (uint)mip.Width,
++                    h = (uint)mip.Height,
++                    d = 1
++                };
++                uploads.UploadTexture(source, destination);
++            }
++        }
++        catch
+         {
+             SDL3.SDL_ReleaseGPUTexture(device, texture);
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Acquiring an SDL_GPU command buffer for diffuse upload failed");
+-        }
+-        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+-        if (copyPass == IntPtr.Zero)
+-        {
+-            SDL3.SDL_CancelGPUCommandBuffer(commandBuffer);
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Beginning the SDL_GPU diffuse upload pass failed");
+-        }
+-        for (var i = 0; i < mips.Length; i++)
+-        {
+-            var mip = mips[i];
+-            var source = new SDL3.SDL_GPUTextureTransferInfo
+-            {
+-                transfer_buffer = transfer,
+-                offset = mipOffsets[i],
+-                pixels_per_row = 0,
+-                rows_per_layer = 0
+-            };
+-            var destination = new SDL3.SDL_GPUTextureRegion
+-            {
+-                texture = texture,
+-                mip_level = (uint)i,
+-                layer = 0,
+-                x = 0,
+-                y = 0,
+-                z = 0,
+-                w = (uint)mip.Width,
+-                h = (uint)mip.Height,
+-                d = 1
+-            };
+-            SDL3.SDL_UploadToGPUTexture(copyPass, source, destination, false);
+-        }
+-        SDL3.SDL_EndGPUCopyPass(copyPass);
+-        if (!SDL3.SDL_SubmitGPUCommandBuffer(commandBuffer))
+-        {
+-            SDL3.SDL_ReleaseGPUTexture(device, texture);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure("Submitting the real SDL_GPU diffuse upload failed");
++            throw;
+         }
+         return (texture, transfer);
+     }
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -599,6 +599,13 @@
+         {
+             Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
+                 D3DFVF.XYZ | D3DFVF.NORMAL | D3DFVF.TEX1).GetVertexDeclaration());
++            return;
++        }
++        if (args.Length == 1 && args[0] == "--sdl-gpu-nondrawable-window-smoke")
++        {
++            Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
++                D3DFVF.XYZ | D3DFVF.NORMAL | D3DFVF.TEX1).GetVertexDeclaration(),
++                hideWindowBeforeAcquire: true);
+             return;
+         }
+         if (args.Length == 1 && args[0] == "--sdl-gpu-pbr-spotlight-smoke")
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuWindowBinding.cs
+@@ -0,0 +1,77 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>
++/// Owns the SDL_GPU claim and presentation contract for a platform-owned SDL3 window.
++/// A missing swapchain image is a normal result for a minimized or otherwise
++/// non-drawable window.
++/// </summary>
++internal sealed class SDL3GpuWindowBinding : IDisposable
++{
++    private IntPtr device;
++    private IntPtr window;
++    private bool claimed;
++
++    public SDL3.SDL_GPUTextureFormat SwapchainFormat { get; }
++
++    public SDL3GpuWindowBinding(IntPtr device, IntPtr window,
++        SDL3.SDL_GPUSwapchainComposition composition, SDL3.SDL_GPUPresentMode presentMode)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        if (window == IntPtr.Zero)
++            throw new ArgumentException("SDL window handle is null.", nameof(window));
++
++        this.device = device;
++        this.window = window;
++        if (!SDL3.SDL_ClaimWindowForGPUDevice(device, window))
++            throw Failure("Claiming the SDL window for SDL_GPU failed");
++        claimed = true;
++
++        try
++        {
++            if (!SDL3.SDL_SetGPUSwapchainParameters(device, window, composition, presentMode))
++                throw Failure("Setting SDL_GPU swapchain parameters failed");
++            SwapchainFormat = SDL3.SDL_GetGPUSwapchainTextureFormat(device, window);
++            if (SwapchainFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
++                throw Failure("The SDL_GPU window has no valid swapchain format");
++        }
++        catch
++        {
++            Dispose();
++            throw;
++        }
++    }
++
++    public bool TryAcquire(IntPtr commandBuffer, out IntPtr texture, out uint width, out uint height)
++    {
++        ObjectDisposedException.ThrowIf(device == IntPtr.Zero, this);
++        if (commandBuffer == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU command buffer handle is null.", nameof(commandBuffer));
++        if (!SDL3.SDL_WaitAndAcquireGPUSwapchainTexture(commandBuffer, window,
++                out texture, out width, out height))
++            throw Failure("Acquiring the SDL_GPU swapchain texture failed");
++        if (texture == IntPtr.Zero || width == 0 || height == 0)
++        {
++            texture = IntPtr.Zero;
++            width = height = 0;
++            return false;
++        }
++        return true;
++    }
++
++    public void Dispose()
++    {
++        if (!claimed)
++            return;
++        claimed = false;
++        SDL3.SDL_ReleaseWindowFromGPUDevice(device, window);
++        device = IntPtr.Zero;
++        window = IntPtr.Zero;
++    }
++
++    private static InvalidOperationException Failure(string operation) =>
++        new($"{operation}: {SDL3.SDL_GetError()}");
++}
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuCommandBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuCommandBuffer.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuCommandBuffer.cs
+@@ -0,0 +1,75 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Owns one acquired SDL_GPU command buffer until it is submitted or cancelled.</summary>
++internal sealed class SDL3GpuCommandBuffer : IDisposable
++{
++    private IntPtr commandBuffer;
++
++    public IntPtr Handle => commandBuffer != IntPtr.Zero
++        ? commandBuffer
++        : throw new ObjectDisposedException(nameof(SDL3GpuCommandBuffer));
++
++    private SDL3GpuCommandBuffer(IntPtr commandBuffer) => this.commandBuffer = commandBuffer;
++
++    public static SDL3GpuCommandBuffer Acquire(IntPtr device)
++    {
++        if (device == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
++        var commandBuffer = SDL3.SDL_AcquireGPUCommandBuffer(device);
++        if (commandBuffer == IntPtr.Zero)
++            throw Failure("Acquiring an SDL_GPU command buffer failed");
++        return new SDL3GpuCommandBuffer(commandBuffer);
++    }
++
++    public static void SubmitCopy(IntPtr device, Action<IntPtr> encodeCopyPass)
++    {
++        ArgumentNullException.ThrowIfNull(encodeCopyPass);
++        using var commandBuffer = Acquire(device);
++        var copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer.Handle);
++        if (copyPass == IntPtr.Zero)
++            throw Failure("Beginning the SDL_GPU copy pass failed");
++        try
++        {
++            encodeCopyPass(copyPass);
++        }
++        finally
++        {
++            SDL3.SDL_EndGPUCopyPass(copyPass);
++        }
++        commandBuffer.Submit();
++    }
++
++    public void Submit()
++    {
++        var handle = Handle;
++        if (!SDL3.SDL_SubmitGPUCommandBuffer(handle))
++            throw Failure("Submitting the SDL_GPU command buffer failed");
++        commandBuffer = IntPtr.Zero;
++    }
++
++    public IntPtr SubmitAndAcquireFence()
++    {
++        var handle = Handle;
++        var fence = SDL3.SDL_SubmitGPUCommandBufferAndAcquireFence(handle);
++        if (fence == IntPtr.Zero)
++            throw Failure("Submitting the SDL_GPU command buffer and acquiring a fence failed");
++        commandBuffer = IntPtr.Zero;
++        return fence;
++    }
++
++    public void Dispose()
++    {
++        var handle = commandBuffer;
++        if (handle == IntPtr.Zero)
++            return;
++        commandBuffer = IntPtr.Zero;
++        if (!SDL3.SDL_CancelGPUCommandBuffer(handle))
++            throw Failure("Cancelling the unsubmitted SDL_GPU command buffer failed");
++    }
++
++    private static InvalidOperationException Failure(string operation) =>
++        new($"{operation}: {SDL3.SDL_GetError()}");
++}
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUploadBatch.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUploadBatch.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUploadBatch.cs
+@@ -0,0 +1,71 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Records resource uploads into one SDL_GPU copy pass and one command-buffer submission.</summary>
++internal sealed class SDL3GpuUploadBatch : IDisposable
++{
++    private readonly SDL3GpuCommandBuffer commandBuffer;
++    private IntPtr copyPass;
++    private bool submitted;
++
++    public int UploadCount { get; private set; }
++
++    public SDL3GpuUploadBatch(IntPtr device)
++    {
++        commandBuffer = SDL3GpuCommandBuffer.Acquire(device);
++        copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer.Handle);
++        if (copyPass == IntPtr.Zero)
++        {
++            try { commandBuffer.Dispose(); }
++            catch { /* Preserve the original copy-pass creation failure. */ }
++            throw Failure("Beginning the SDL_GPU upload batch copy pass failed");
++        }
++    }
++
++    public void UploadBuffer(in SDL3.SDL_GPUTransferBufferLocation source,
++        in SDL3.SDL_GPUBufferRegion destination, bool cycle = false)
++    {
++        EnsureRecording();
++        SDL3.SDL_UploadToGPUBuffer(copyPass, source, destination, cycle);
++        UploadCount++;
++    }
++
++    public void UploadTexture(in SDL3.SDL_GPUTextureTransferInfo source,
++        in SDL3.SDL_GPUTextureRegion destination, bool cycle = false)
++    {
++        EnsureRecording();
++        SDL3.SDL_UploadToGPUTexture(copyPass, source, destination, cycle);
++        UploadCount++;
++    }
++
++    public void Submit()
++    {
++        EnsureRecording();
++        var pass = copyPass;
++        copyPass = IntPtr.Zero;
++        SDL3.SDL_EndGPUCopyPass(pass);
++        commandBuffer.Submit();
++        submitted = true;
++    }
++
++    public void Dispose()
++    {
++        if (copyPass != IntPtr.Zero)
++        {
++            var pass = copyPass;
++            copyPass = IntPtr.Zero;
++            SDL3.SDL_EndGPUCopyPass(pass);
++        }
++        commandBuffer.Dispose();
++    }
++
++    private void EnsureRecording()
++    {
++        ObjectDisposedException.ThrowIf(submitted || copyPass == IntPtr.Zero, this);
++    }
++
++    private static InvalidOperationException Failure(string operation) =>
++        new($"{operation}: {SDL3.SDL_GetError()}");
++}
+diff --git a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+@@ -0,0 +1,56 @@
++# SDL_GPU window-binding smoke (2026-10-31)
++
++Patch 2738 extracts SDL3 window claiming, SDR/vsync swapchain setup, swapchain
++format lookup, and frame-image acquisition into `SDL3GpuWindowBinding`. The
++SDL_GPU diagnostic draw uses this binding. A successful acquire returns the
++actual pixel extent; a successful SDL acquire with no image or zero extent is
++reported as a non-drawable frame so minimized windows can be skipped. The
++binding releases the window claim before device destruction, including when
++swapchain setup fails. Patch 2738 also adds `SDL3GpuCommandBuffer` to own the
++frame command buffer until submission or cancellation. The hidden-window early
++return now exercises cancellation through that owner; submitted frames
++disarm it after acquiring the completion fence. The diagnostic path now uses
++`SDL3GpuDeviceOwner` for device creation and final idle-wait/destruction.
++`SDL3GpuUploadBatch` now records all probe uploads into one SDL_GPU copy pass
++and submits that pass once. This includes vertex and index buffers, the
++synthetic diffuse and BC5 fixtures, optional real DDS texture mip levels, and
++the depth-rejection fixture. The batch owns its command buffer and cancels it
++if recording exits before submission.
++
++The Release client built successfully (`lancer.csproj`, 169 warnings, zero
++errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
++driver: it acquired the 640×360 swapchain, drew the embedded production PBR
++variant, and passed the HDR/LDR color-space readback. It also completed the
++depth-tested indexed draw and shadow readback. The log reported one copy batch
++containing five uploads. A second invocation hid the
++window before acquisition; SDL_GPU returned no drawable swapchain image and
++the smoke skipped rendering and exited successfully. This validates the
++non-drawable-window branch, but does not reproduce an operating-system minimize
++event. These are backend contract smokes, not a NAP asset run, full renderer
++execution, or hardware-vendor compatibility result.
++The current checkout no longer contains the prior NAP runtime package, so the
++real Retail DDS mip-chain upload was not rerun after this ownership refactor;
++the older NAP DDS result is not treated as verification of the new helper.
++
++The default process library path did not expose SDL3 on this host. The verified
++run used the installed Steam Runtime SDL3 explicitly:
++
++```sh
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++```
++
++The non-drawable-window run used the same command with
++`--sdl-gpu-nondrawable-window-smoke`.
++
++Artifacts and identities:
++
++- Release `LibreLancer.Base.dll` SHA-256: `d1e16e2c821a33c220c906f2bfa2bab68acad3cc555951bbba2e973ebbc975db`
++- Release `lancer.dll` SHA-256: `74790fac8028bedbc58b7f8344d9ef7963a7b666816383cfec71263f7b08ebe9`
++- SDL3 library SHA-256: `34bf2a62cb60030c184d842f0e87a49e9f1f17e680da234822a7cfbd10dac6b5`
++- Drawable smoke output SHA-256: not captured as a file in this run
++- Non-drawable smoke output SHA-256: not captured as a file in this run
++
++The remaining P5/P6 work is a production SDL_GPU `IRenderContext`, including
++resource uploads, render-pass command recording, target allocation, readback,
++and presentation integrated with the live client window.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -686,6 +686,23 @@
+    und [Render-Graph-Ressourcen-Audit]
+    (evidence/renderer/render-graph-resource-allocation-audit-20261031.md).
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad.
++   Patch 2738 bündelt den SDL3-Fensterclaim und die Swapchain-Akquisition in
++   `SDL3GpuWindowBinding` und besitzt den Frame-Kommandopuffer bis Submit oder
++   Cancel mit `SDL3GpuCommandBuffer`; `SDL3GpuDeviceOwner` übernimmt die
++   Geräteerzeugung und abschließende Freigabe. Vertex-, Index-, Fixture- und
++   `SDL3GpuUploadBatch` zeichnet Vertex-, Index-, Fixture- und optionale
++   DDS-Mip-Uploads in einen Copy-Pass und übermittelt ihn einmal. Die
++   Produktions-PBR-Probe lädt fünf synthetische Ressourcen in diesem Batch,
++   läuft auf Vulkan und besteht ihren HDR/LDR-Readback. Ein verborgenes Fenster mit nicht
++   drawable Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
++   OS-Minimierungsereignis, die Integration in den Live-Client und ein
++   vollständiger GPU-Kommandopfad sind weiterhin offen.
++   Der Upload-Batch ist ein Diagnosepfad, noch kein allgemeiner Renderer-
++   Ressourcenverwalter. Als nächstes sind SDL_GPU-Ressourcen-Lebenszyklen und
++   Pipeline-/Pass-Abbildung auf die Backendverträge zu erfassen; darauf folgt
++   die produktive `IRenderContext`-Integration in den Live-Client. Details:
++   [SDL_GPU window-binding smoke]
++   (evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md).
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 574 Client entries, five Protocol patches and two
++The active series contains 575 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -672,3 +672,4 @@
+ | 2735 | Trace the Retail BeamBolt scale value to object fields |
+ | 2736 | Retire replaced soft-particle depth target before allocation |
+ | 2737 | Record the soft-particle full-renderer resize smoke |
++| 2738 | Establish SDL_GPU upload, window, and command-buffer ownership |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -580,3 +580,4 @@
+ client 2735-retail-beambolt-scale-field-trace.patch
+ client 2736-retire-soft-particle-depth-before-replacement.patch
+ client 2737-soft-particle-full-renderer-resize-smoke.patch
++client 2738-establish-sdl-gpu-window-binding-contract.patch

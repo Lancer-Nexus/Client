@@ -1,0 +1,136 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -167,3 +167,9 @@
+ callback. The production render context still does not own these slots or wire
+ them to `RenderContext.Textures`/`Samplers`, and separate image/sampler pairs
+ remain unsupported by this resolver.
++
++Patch 2785 lets swapchain and offscreen frame sessions receive one
++device-matched `SDL3GpuTextureSlots` instance and carry it through pass rebinds.
++This provides the ownership seam for a future SDL_GPU `IRenderContext`; the
++current game still constructs `GLRenderContext`, so the live `RenderContext`
++slot arrays do not yet reach these sessions.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -719,3 +719,4 @@
+ | 2782 | Enable SDL_GPU depth-only draw passes |
+ | 2783 | Add SDL_GPU cubemap texture uploads |
+ | 2784 | Resolve SDL_GPU engine texture slots |
++| 2785 | Provide SDL_GPU texture slots to frame sessions |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -627,3 +627,4 @@
+ client 2782-enable-sdl-gpu-depth-only-draw-passes.patch
+ client 2783-add-sdl-gpu-cubemap-texture-uploads.patch
+ client 2784-resolve-sdl-gpu-engine-texture-slots.patch
++client 2785-provide-sdl-gpu-texture-slots-to-frame-sessions.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+@@ -24,12 +24,15 @@
+ 
+     public SDL3GpuDrawState(SDL3GpuRenderPass pass, SDL3GpuFrame frame,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3.SDL_GPUTextureFormat colorFormat,
+-        SDL3GpuRenderTarget2D? target = null)
++        SDL3GpuRenderTarget2D? target = null, SDL3GpuTextureSlots? textureSlots = null)
+     {
+         this.pass = pass ?? throw new ArgumentNullException(nameof(pass));
+         this.frame = frame ?? throw new ArgumentNullException(nameof(frame));
+         this.pipelines = pipelines ?? throw new ArgumentNullException(nameof(pipelines));
+         this.target = target;
++        if (textureSlots != null && textureSlots.Device != pipelines.Device)
++            throw new ArgumentException("SDL_GPU texture slots and draw pipeline cache must use the same device.", nameof(textureSlots));
++        TextureSlots = textureSlots;
+         depthFormat = target?.GpuDepthFormat ?? SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID;
+         if (colorFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID &&
+             (target == null || !target.HasDepth))
+@@ -49,10 +52,9 @@
+     public SDL3GpuDrawState RebindPass(SDL3GpuRenderPass replacement)
+     {
+         ArgumentNullException.ThrowIfNull(replacement);
+-        var rebound = new SDL3GpuDrawState(replacement, frame, pipelines, colorFormat, target)
++        var rebound = new SDL3GpuDrawState(replacement, frame, pipelines, colorFormat, target, TextureSlots)
+         {
+-            BindResources = BindResources,
+-            TextureSlots = TextureSlots
++            BindResources = BindResources
+         };
+         if (hasState)
+             rebound.ApplyState(in state);
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -33,7 +33,7 @@
+     /// <summary>Begins a clear/store swapchain pass, returning null for a minimized window.</summary>
+     public static SDL3GpuFrameSession? TryBegin(IntPtr device, SDL3GpuWindowBinding window,
+         SDL3GpuWorkQueue workQueue, SDL3GpuBufferHost buffers, SDL3.SDL_FColor clearColor,
+-        SDL3GpuGraphicsPipelineCache? pipelines = null)
++        SDL3GpuGraphicsPipelineCache? pipelines = null, SDL3GpuTextureSlots? textureSlots = null)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -41,7 +41,8 @@
+         ArgumentNullException.ThrowIfNull(workQueue);
+         ArgumentNullException.ThrowIfNull(buffers);
+         if (window.Device != device || workQueue.Device != device || buffers.Device != device ||
+-            pipelines != null && pipelines.Device != device)
++            pipelines != null && pipelines.Device != device ||
++            textureSlots != null && textureSlots.Device != device)
+             throw new ArgumentException("SDL_GPU window, frame, buffer host, pipeline cache and work queue must use the same device.");
+         if (!float.IsFinite(clearColor.r) || !float.IsFinite(clearColor.g) ||
+             !float.IsFinite(clearColor.b) || !float.IsFinite(clearColor.a))
+@@ -80,7 +81,8 @@
+             dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, frame);
+             if (pipelines != null)
+             {
+-                drawState = new SDL3GpuDrawState(pass, frame, pipelines, window.SwapchainFormat);
++                drawState = new SDL3GpuDrawState(pass, frame, pipelines, window.SwapchainFormat,
++                    textureSlots: textureSlots);
+                 dispatcher.DrawState = drawState;
+             }
+             dispatcher.Attach();
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+@@ -38,7 +38,8 @@
+         SDL3GpuWorkQueue workQueue, SDL3GpuBufferHost buffers,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3.SDL_FColor clearColor,
+         float clearDepth = 1.0f, bool clearColorAttachment = true,
+-        bool clearDepthAttachment = true, bool clearStencilAttachment = true)
++        bool clearDepthAttachment = true, bool clearStencilAttachment = true,
++        SDL3GpuTextureSlots? textureSlots = null)
+     {
+         if (device == IntPtr.Zero)
+             throw new ArgumentException("SDL_GPU device handle is null.", nameof(device));
+@@ -51,6 +52,8 @@
+         if (target.ColorTextureDevice != device || workQueue.Device != device ||
+             buffers.Device != device || pipelines.Device != device)
+             throw new ArgumentException("SDL_GPU offscreen target, frame, buffers and pipeline cache must use the same device.");
++        if (textureSlots != null && textureSlots.Device != device)
++            throw new ArgumentException("SDL_GPU offscreen texture slots must use the same device.", nameof(textureSlots));
+ 
+         buffers.SubmitUploads();
+         var frame = SDL3GpuFrame.CreateOffscreen(device, (uint)target.Width,
+@@ -62,7 +65,7 @@
+             pass = target.BeginPass(device, frame.CommandBuffer, clearColor, clearDepth,
+                 clearColorAttachment, clearDepthAttachment, clearStencilAttachment);
+             var drawState = new SDL3GpuDrawState(pass, frame, pipelines,
+-                target.GpuColorFormat, target);
++                target.GpuColorFormat, target, textureSlots);
+             dispatcher = new SDL3GpuPassDrawDispatcher(buffers, pass, frame)
+             {
+                 DrawState = drawState
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+@@ -11,6 +11,7 @@
+     private readonly Texture?[] textures = new Texture[TextureSlots.Capacity];
+     private readonly SamplerState[] samplers = new SamplerState[TextureSlots.Capacity];
+     private readonly SDL3GpuSamplerCache samplerCache;
++    public IntPtr Device => samplerCache.Device;
+ 
+     public SDL3GpuTextureSlots(SDL3GpuSamplerCache samplerCache)
+     {

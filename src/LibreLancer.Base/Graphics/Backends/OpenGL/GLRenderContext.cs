@@ -2,13 +2,19 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using LibreLancer.Graphics;
 using LibreLancer.Graphics.Vertices;
 
 namespace LibreLancer.Graphics.Backends.OpenGL;
 
 internal class GLRenderContext : IRenderContext
 {
+    private bool disposed;
+
     public bool SupportsWireframe => !GL.GLES;
+    public bool ReadbackIsBottomUp => true;
+    public bool SupportsGpuTimerQueries => GLExtensions.TimerQuery;
+    public IGpuTimerQuery? CreateGpuTimerQuery() => SupportsGpuTimerQueries ? new GLGpuTimerQuery() : null;
 
     public AntialiasMode MaxAntialias { get; private set; }
     public int MaxAnisotropy { get; private set; }
@@ -41,8 +47,8 @@ internal class GLRenderContext : IRenderContext
     Queue<SyncPoint> frameSyncs = new();
     SyncPoint currentFrame = new();
     private List<(IntPtr Fence, Action Callback)> Fences = new();
-    private GLTexture?[] textures = new GLTexture?[8];
-    private SamplerState[] samplers = new SamplerState[8];
+    private GLTexture?[] textures = new GLTexture?[TextureSlots.Capacity];
+    private SamplerState[] samplers = new SamplerState[TextureSlots.Capacity];
     private int lastTextureApply = 0;
 
     private static int[] stencilFuncs =
@@ -72,6 +78,7 @@ internal class GLRenderContext : IRenderContext
     private GLRenderContext(IntPtr glContext)
     {
         this.glContext = glContext;
+        Array.Fill(samplers, SamplerState.LinearRepeat);
         glVersion = GL.GetString(GL.GL_VERSION);
         glRenderer = GL.GetString(GL.GL_RENDERER);
         renderName = $"OpenGL Renderer - {glVersion} ({glRenderer})";
@@ -103,7 +110,9 @@ internal class GLRenderContext : IRenderContext
         var ptr = CreateGLContext(sdlWindow);
         if (ptr != IntPtr.Zero)
         {
-            return new GLRenderContext(ptr);
+            var context = new GLRenderContext(ptr);
+            context.lastHeight = context.GetDrawableSize(sdlWindow).Y;
+            return context;
         }
 
         return null;
@@ -155,6 +164,17 @@ internal class GLRenderContext : IRenderContext
             SDL3.SDL_GL_DestroyContext(ctx);
         else
             SDL2.SDL_GL_DeleteContext(ctx);
+    }
+
+    public void Dispose()
+    {
+        if (disposed)
+            return;
+        disposed = true;
+        var ownedContext = glContext;
+        glContext = IntPtr.Zero;
+        if (ownedContext != IntPtr.Zero)
+            SDLGL_Delete(ownedContext);
     }
 
 
@@ -232,7 +252,7 @@ internal class GLRenderContext : IRenderContext
         applied.CullFaces = CullFaces.Back;
         applied.BlendMode = BlendMode.Normal;
         applied.ScissorEnabled = false;
-        applied.DepthFunction = GL.GL_LEQUAL;
+        applied.DepthFunction = (int)DepthFunction.LessEqual;
         applied.DepthRange = new Vector2(0, 1);
         applied.ColorWrite = true;
         applied.DepthWrite = true;
@@ -244,11 +264,24 @@ internal class GLRenderContext : IRenderContext
 
     public void AddFence(IntPtr fence, Action callback) => Fences.Add((fence, callback));
 
+    public void AfterGpuWork(Action release)
+    {
+        if (!GLExtensions.Sync) { GL.Finish(); release(); return; }
+        var fence = GL.FenceSync(0x9117, 0); // GL_SYNC_GPU_COMMANDS_COMPLETE
+        if (fence == IntPtr.Zero) throw new InvalidOperationException("GPU retirement fence creation failed");
+        try { GL.Flush(); }
+        catch { GL.DeleteSync(fence); throw; }
+        AddFence(fence, release);
+    }
+    public void CompleteGpuWork() { GL.Finish(); QueryFences(); }
+
     public void QueryFences()
     {
+        List<Exception>? errors = null;
         for (int i = 0; i < Fences.Count; i++)
         {
             var r = GL.ClientWaitSync(Fences[i].Fence, 0, 0);
+            if (r == 0x911D) throw new InvalidOperationException("GPU fence wait failed; resources remain pending");
             if (r == GL.GL_CONDITION_SATISFIED ||
                 r == GL.GL_ALREADY_SIGNALED)
             {
@@ -256,15 +289,20 @@ internal class GLRenderContext : IRenderContext
                 var cb = Fences[i].Callback;
                 Fences.RemoveAt(i);
                 i--;
-                cb();
+                try { cb(); } catch (Exception ex) { (errors ??= new()).Add(ex); }
             }
         }
+        if (errors != null) throw new AggregateException("GPU fence callbacks failed", errors);
     }
+
+    public bool RenderDocMaterialMarkersEnabled => GL.RenderDocMaterialMarkersEnabled;
+    public void PushRenderDocMaterialMarker(string label) => GL.PushRenderDocMaterialMarker(label);
+    public void PopRenderDocMaterialMarker() => GL.PopRenderDocMaterialMarker();
 
     public void SetTextureSlot(int slot, Texture? texture)
     {
         textures[slot] = texture?.Backing as GLTexture;
-        lastTextureApply = slot;
+        lastTextureApply = Math.Max(lastTextureApply, slot);
     }
 
     public void SetSamplerState(int slot, SamplerState state)
@@ -339,6 +377,11 @@ internal class GLRenderContext : IRenderContext
         matrices.CameraPosition = Vector3.Zero;
     }
 
+    internal void ForgetShader(GLShader shader)
+    {
+        if (ReferenceEquals(applied.Shader, shader)) applied.Shader = null;
+    }
+
     public void ApplyShader(IShader shader)
     {
         if(shader.HasUniformBlock(1) && shader.UniformBlockTag(1) != cameraTag)
@@ -353,6 +396,10 @@ internal class GLRenderContext : IRenderContext
         {
             var unit = gShader.Textures[i].Unit;
             var sampler = gShader.Textures[i].Sampler;
+            if ((uint)unit >= (uint)textures.Length)
+                throw new InvalidOperationException($"Shader {shader.GetType().Name} texture unit {unit} exceeds OpenGL slot capacity {textures.Length}");
+            if ((uint)sampler >= (uint)samplers.Length)
+                throw new InvalidOperationException($"Shader {shader.GetType().Name} sampler slot {sampler} exceeds OpenGL slot capacity {samplers.Length}");
             var t = textures[unit];
             if (t != null && !t.IsDisposed)
                 t.SetSamplerState(unit, samplers[sampler]);
@@ -393,6 +440,12 @@ internal class GLRenderContext : IRenderContext
             applied.DepthEnabled = requested.DepthEnabled;
         }
 
+        if (requested.DepthFunction != applied.DepthFunction)
+        {
+            GL.DepthFunc(((DepthFunction)requested.DepthFunction).ToGL());
+            applied.DepthFunction = requested.DepthFunction;
+        }
+
 
         if (requested.CullEnabled != applied.CullEnabled)
         {
@@ -421,6 +474,11 @@ internal class GLRenderContext : IRenderContext
         if (requested.StencilEnabled && (requested.Stencil != applied.Stencil))
         {
             var s = requested.Stencil;
+            if ((uint)s.Function >= (uint)stencilFuncs.Length ||
+                (uint)s.Fail >= (uint)stencilOps.Length ||
+                (uint)s.DepthFail >= (uint)stencilOps.Length ||
+                (uint)s.Pass >= (uint)stencilOps.Length)
+                throw new InvalidOperationException($"Invalid stencil state: function={s.Function}, fail={s.Fail}, depthFail={s.DepthFail}, pass={s.Pass}");
             GL.StencilFunc(stencilFuncs[(int)s.Function], s.Reference, s.Mask);
             GL.StencilOp(stencilOps[(int)s.Fail], stencilOps[(int)s.DepthFail], stencilOps[(int)s.Pass]);
             requested.Stencil = applied.Stencil;
@@ -456,6 +514,8 @@ internal class GLRenderContext : IRenderContext
         // Set texture state.
         // We check unit 0 every time as we use that
         // unit for modifying texture data.
+        if ((uint)lastTextureApply >= (uint)textures.Length)
+            throw new InvalidOperationException($"OpenGL texture state high-water mark {lastTextureApply} exceeds slot capacity {textures.Length}");
         for (int i = 0; i <= lastTextureApply; i++)
         {
             var t = textures[i];
@@ -595,6 +655,7 @@ internal class GLRenderContext : IRenderContext
 
     public void ClearAll()
     {
+        SetDepthClearValue(1f);
         GL.Clear(GL.GL_COLOR_BUFFER_BIT | DepthBit);
     }
 
@@ -605,7 +666,21 @@ internal class GLRenderContext : IRenderContext
 
     public void ClearDepth()
     {
+        ClearDepth(1f);
+    }
+
+    public void ClearDepth(float depth)
+    {
+        SetDepthClearValue(depth);
         GL.Clear(DepthBit);
+    }
+
+    private static void SetDepthClearValue(float depth)
+    {
+        if (GL.GLES)
+            GL.ClearDepthf(depth);
+        else
+            GL.ClearDepth(depth);
     }
 
     public void MemoryBarrier()
@@ -643,7 +718,9 @@ internal class GLRenderContext : IRenderContext
         GraphicsFeature.DebugInfo => GLExtensions.DebugInfo,
         GraphicsFeature.LargeStorageBuffers => SSBO,
         GraphicsFeature.S3TC => GLExtensions.S3TC,
+        GraphicsFeature.RGTC => GLExtensions.RGTC,
         GraphicsFeature.GLES => GL.GLES,
+        GraphicsFeature.ZeroToOneClipDepth => false,
         _ => false
     };
 
@@ -675,6 +752,59 @@ internal class GLRenderContext : IRenderContext
         }
         frameSyncs.Enqueue(currentFrame);
         currentFrame = new();
+    }
+
+    public unsafe void ReadBackbuffer(Span<Bgra8> pixels, int width, int height)
+    {
+        var required = checked(width * height);
+        if (width <= 0 || height <= 0 || pixels.Length < required)
+            throw new ArgumentException("Invalid backbuffer readback dimensions or destination length");
+
+        GL.GetIntegerv(GL.GL_READ_FRAMEBUFFER_BINDING, out var previousReadFramebuffer);
+        GL.GetIntegerv(GL.GL_PIXEL_PACK_BUFFER_BINDING, out var previousPackBuffer);
+        GL.GetIntegerv(GL.GL_PACK_ALIGNMENT, out var previousPackAlignment);
+        var previousDefaultReadBuffer = GL.GL_BACK;
+        try
+        {
+            // ReadPixels treats the pointer as an offset when a pack buffer is bound.
+            GL.BindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0);
+            GL.PixelStorei(GL.GL_PACK_ALIGNMENT, 1);
+            GL.BindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0);
+            GL.GetIntegerv(GL.GL_READ_BUFFER, out previousDefaultReadBuffer);
+            GL.ReadBuffer(GL.GL_BACK);
+            var redBits = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_RED_SIZE, SDL2.SDL_GLattr.SDL_GL_RED_SIZE);
+            var greenBits = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_GREEN_SIZE, SDL2.SDL_GLattr.SDL_GL_GREEN_SIZE);
+            var blueBits = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_BLUE_SIZE, SDL2.SDL_GLattr.SDL_GL_BLUE_SIZE);
+            var alphaBits = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_ALPHA_SIZE, SDL2.SDL_GLattr.SDL_GL_ALPHA_SIZE);
+            var doubleBuffered = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_DOUBLEBUFFER, SDL2.SDL_GLattr.SDL_GL_DOUBLEBUFFER);
+            var sampleBuffers = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_MULTISAMPLEBUFFERS, SDL2.SDL_GLattr.SDL_GL_MULTISAMPLEBUFFERS);
+            var samples = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_MULTISAMPLESAMPLES, SDL2.SDL_GLattr.SDL_GL_MULTISAMPLESAMPLES);
+            var srgbCapable = GetGlAttribute(SDL3.SDL_GLAttr.SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, SDL2.SDL_GLattr.SDL_GL_FRAMEBUFFER_SRGB_CAPABLE);
+            var srgbEnabled = GL.GLES ? "n/a" : GL.IsEnabled(GL.GL_FRAMEBUFFER_SRGB) ? "true" : "false";
+            FLLog.Info("Screenshot", $"OpenGL readback target=default/{GL.GL_BACK}; size={width}x{height}; " +
+                $"rgbaBits={redBits}/{greenBits}/{blueBits}/{alphaBits}; " +
+                $"doubleBuffered={doubleBuffered != 0}; sampleBuffers={sampleBuffers}; samples={samples}; " +
+                $"framebufferSrgbCapable={srgbCapable}; framebufferSrgbEnabled={srgbEnabled}");
+            fixed (Bgra8* ptr = pixels)
+                GL.ReadPixels(0, 0, width, height, GL.GL_BGRA, GL.GL_UNSIGNED_BYTE, (IntPtr)ptr);
+        }
+        finally
+        {
+            GL.PixelStorei(GL.GL_PACK_ALIGNMENT, previousPackAlignment);
+            GL.BindBuffer(GL.GL_PIXEL_PACK_BUFFER, (uint)previousPackBuffer);
+            // Read buffer selection is framebuffer state. Restore the default target's
+            // selection before restoring the previously bound read framebuffer.
+            GL.BindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0);
+            GL.ReadBuffer(previousDefaultReadBuffer);
+            GL.BindFramebuffer(GL.GL_READ_FRAMEBUFFER, (uint)previousReadFramebuffer);
+        }
+    }
+
+    private static int GetGlAttribute(SDL3.SDL_GLAttr sdl3Attribute, SDL2.SDL_GLattr sdl2Attribute)
+    {
+        if (SDL3.Supported)
+            return SDL3.SDL_GL_GetAttribute(sdl3Attribute, out var value) ? value : -1;
+        return SDL2.SDL_GL_GetAttribute(sdl2Attribute, out var sdl2Value) == 0 ? sdl2Value : -1;
     }
 
     public Point GetDrawableSize(IntPtr sdlWindow)
@@ -721,8 +851,9 @@ internal class GLRenderContext : IRenderContext
     public IRenderTarget2D CreateRenderTarget2D(ITexture2D texture, IDepthBuffer? buffer) =>
         new GLRenderTarget2D(this, (GLTexture2D)texture, buffer as GLDepthBuffer);
 
-    public IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples)
-        => new GLMultisampleTarget(this, width, height, samples);
+    public IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples,
+        SurfaceFormat colorFormat = SurfaceFormat.Bgra8)
+        => new GLMultisampleTarget(this, width, height, samples, colorFormat);
 
     public IStorageBuffer CreateStorageBuffer(int size, int stride)
         => SSBO

@@ -1,3 +1,4 @@
+using LibreLancer;
 using System.IO;
 using System.Numerics;
 using LibreLancer.Data.GameData;
@@ -47,10 +48,10 @@ public class ModelImageRenderer
     public static void RenderToPng(GameResourceManager resources, RigidModel model, int width, int height, string outfile, AntialiasMode aaMode = AntialiasMode.None)
     {
         //Set up state
-        var renderContext = resources.GLWindow.RenderContext;
+        var renderContext = resources.RenderWindow.RenderContext;
         var commandBuffer = new CommandBuffer(renderContext);
         var restoreTarget = renderContext.RenderTarget;
-        var renderTarget = new RenderTarget2D(resources.GLWindow.RenderContext, width, height);
+        var renderTarget = new RenderTarget2D(resources.RenderWindow.RenderContext, width, height);
 
         //Set antialiasing if asked
         AntialiasTarget aaRenderTarget = null;
@@ -94,7 +95,7 @@ public class ModelImageRenderer
         //Save to file
         var data = new Bgra8[width * height];
         renderTarget.Texture.GetData(data);
-        using var of = File.Create(outfile);
+        using var of = SDLIOStream.OpenWrite(outfile);
         ImageLib.PNG.Save(of, width, height, data, true);
         renderTarget.Dispose();
     }

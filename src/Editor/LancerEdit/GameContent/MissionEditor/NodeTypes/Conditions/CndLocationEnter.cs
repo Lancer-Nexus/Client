@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
@@ -22,8 +24,23 @@ public class CndLocationEnter : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Location", undoBuffer, () => ref Data.Room);
-        Controls.InputTextIdUndo("Base", undoBuffer, () => ref Data.Base);
+        var selectedBase = gameData.GameData.Items.Bases.Get(Data.Base);
+        var rooms = selectedBase?.Rooms
+            .Select(x => x.Nickname)
+            .Order()
+            .ToArray() ?? Array.Empty<string>();
+
+        if (Controls.BeginEditorTable("OnLocationEnterFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, gameData.BasesByName);
+
+            ImGui.BeginDisabled(selectedBase is null);
+            nodePopups.StringCombo("Location", undoBuffer, () => ref Data.Room, rooms);
+            ImGui.EndDisabled();
+
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

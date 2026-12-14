@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,7 +25,11 @@ public sealed class ActSpawnLoot : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Loot", undoBuffer, () => ref Data.Loot, lookups.Loots);
+        if (Controls.BeginEditorTable("ActSpawnLootFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Loot", undoBuffer, () => ref Data.Loot, lookups.Loots);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

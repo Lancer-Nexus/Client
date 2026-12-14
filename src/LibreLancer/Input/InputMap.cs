@@ -80,8 +80,8 @@ public class InputMap
 
     public void LoadMapping()
     {
-        if (!File.Exists(FilePath)) return;
-        using var stream = File.OpenRead(FilePath);
+        if (!SDLIOStream.FileExists(FilePath)) return;
+        using var stream = SDLIOStream.OpenRead(FilePath);
         for (int i = 0; i < Actions.Length; i++) Actions[i] = new InputBinding();
         foreach (var section in IniFile.ParseFile(FilePath, stream))
         {
@@ -110,6 +110,8 @@ public class InputMap
                     Actions[i].Secondary.ToInt32());
             }
         }
-        File.WriteAllText(FilePath, builder.ToString());
+        using var stream = SDLIOStream.OpenWrite(FilePath);
+        using var writer = new StreamWriter(stream);
+        writer.Write(builder);
     }
 }

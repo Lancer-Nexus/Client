@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using ZstdSharp;
+using LibreLancer;
 
 namespace LibreLancer.Data.IO;
 
@@ -16,7 +17,7 @@ public sealed class LrpkFileSystem : BaseFileSystemProvider
 
     public LrpkFileSystem(string filename)
     {
-        openStream = () => File.OpenRead(filename);
+        openStream = () => SDLIOStream.OpenRead(filename);
         Refresh();
     }
 

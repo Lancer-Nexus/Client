@@ -78,10 +78,22 @@ namespace LibreLancer.Thn
 			Points = [];
 			for (int i = 1; i <= points.Length; i++) {
 				var p = (ThornTable)points[i];
-				var v = new Vector4((float)p[1], (float)p[2], (float)p[3], (float)p[4]);
+                float x, y, z, w;
+                var v = new Vector4(GetFloat(p, 1), GetFloat(p, 2), GetFloat(p, 3), GetFloat(p, 4));
 				Points.Add(v);
 			}
 		}
+
+        float GetFloat(ThornTable t, int i)
+        {
+            if (!t.TryGetValue(i, out var o) ||
+                o is not float f)
+            {
+                FLLog.Warning("Thn", $"Failed to get component {i} in PCurve element, default to 0.0");
+                return 0;
+            }
+            return f;
+        }
 
         private static float EvaluateFreeform(Vector4 pa, Vector4 pb, float time)
         {

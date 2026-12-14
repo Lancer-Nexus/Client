@@ -23,9 +23,15 @@ public class CndNpcSystemExit : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        ImGui.Text("This node type has not been tested. Proceed with caution.");
-        Controls.InputTextIdUndo("System", undoBuffer, () => ref Data.System);
-        Controls.InputStringList("Ships", undoBuffer, Data.Ships);
+        ImGui.Text("This node type has not been tested. Proceed \nwith caution.");
+        ImGui.NewLine();
+        if (Controls.BeginEditorTable("OnNPCSystemExitFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("System", undoBuffer, () => ref Data.System, gameData.SystemsByName);
+            nodePopups.StringComboList("Ships", undoBuffer, Data.Ships, lookups.Ships);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

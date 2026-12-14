@@ -24,6 +24,14 @@ public static class IniDiagnostic
 
     public static void UnknownEntry(Entry e, Section s)
     {
+        // Mod data carries malformed keys such as ":gap"; they cannot match any
+        // field, so do not report them as schema gaps.
+        if (e.Name.StartsWith(':'))
+        {
+            FLLog.Debug("Ini", "Ignoring malformed entry " + e.Name + FormatLine(s.File, e.Line, s));
+            return;
+        }
+
         FLLog.Warning("Ini", "Unknown entry " + e.Name + FormatLine(s.File, e.Line, s));
     }
 
@@ -32,8 +40,23 @@ public static class IniDiagnostic
         FLLog.Warning("Ini", "Unknown section " + section.Name + FormatLine(section.File, section.Line));
     }
 
+    // Discovery repeats a few keys per file; one line per key and file is enough
+    // to point at the data, a line per occurrence only adds noise.
+    private static readonly System.Collections.Generic.HashSet<string> ReportedDuplicates =
+        new(System.StringComparer.OrdinalIgnoreCase);
+    private static readonly object DuplicateLock = new();
+
     public static void DuplicateEntry(Entry e, Section s)
     {
+        var key = s.File + "|" + s.Name + "|" + e.Name;
+        lock (DuplicateLock)
+        {
+            if (!ReportedDuplicates.Add(key))
+            {
+                return;
+            }
+        }
+
         FLLog.Warning("Ini", "Duplicate of " + e.Name + FormatLine(s.File, e.Line, s));
     }
 

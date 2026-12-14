@@ -157,9 +157,11 @@ namespace LibreLancer.Utf.Mat
                 }
             }
 
-            if (SideMaterialNames.Count < 6)
+            // Radius-only sphs have no sides to draw; everything else now renders
+            // (single-material spheres reuse their material for all six faces).
+            if (SideMaterialNames.Count == 0)
             {
-                FLLog.Warning("Sph", $"Sph {path} does not contain all 6 sides and will not render");
+                FLLog.Warning("Sph", $"Sph {path} has no sides and will not render");
             }
         }
 
@@ -184,17 +186,20 @@ namespace LibreLancer.Utf.Mat
                 BoundingBox = BoundingBox.CreateFromSphere(new BoundingSphere(Vector3.Zero, Radius))
             };
 
-            if (drawable && SideMaterials.Length >= 6)
+            if (drawable && SideMaterials.Length >= 1)
             {
                 var sphere = resources.GetQuadSphere(24);
 
                 for (int i = 0; i < 6; i++)
                 {
+                    // Single-material spheres (solar/suns/sun.sph has one side, M0) reuse
+                    // that material for every cube face instead of being left blank.
+                    var matIndex = Math.Min(i, SideMaterialNames.Count - 1);
                     Vector3 pos;
                     sphere.GetDrawParameters(faces[i], out var start, out var count, out pos);
                     var dc = new MeshDrawcall
                     {
-                        MaterialCrc = CrcTool.FLModelCrc(SideMaterialNames[i]),
+                        MaterialCrc = CrcTool.FLModelCrc(SideMaterialNames[matIndex]),
                         BaseVertex = 0,
                         StartIndex = start,
                         PrimitiveCount = count

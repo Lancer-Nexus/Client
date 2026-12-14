@@ -1,0 +1,229 @@
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -5,6 +5,7 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Buffers;
++using System.Globalization;
+ using BepuUtilities.Collections;
+ using LibreLancer.Client.Components;
+ using System.Numerics;
+@@ -41,6 +42,11 @@
+         private readonly float[] lensFlareProbeHistory = new float[25];
+         private readonly bool[] lensFlareProbeTargets = new bool[25];
+         private readonly bool[] lensFlareProbeActive = new bool[25];
++        private int lensFlareProbeRayHitCount;
++        private int lensFlareProbeFirstHitIndex = -1;
++        private string? lensFlareProbeFirstHitObject;
++        private int lensFlareProbeFirstExternalHitIndex = -1;
++        private string? lensFlareProbeFirstExternalHitObject;
+         private float lensFlareZoneFade;
+         private float lensFlareZoneTargetFade;
+         private readonly Dictionary<string, SunLensFlareMaterial> lensFlareMaterials = new(StringComparer.OrdinalIgnoreCase);
+@@ -77,6 +83,31 @@
+ 			Sun = sun;
+             pos = Vector3.Zero;
+             Array.Fill(lensFlareProbeHistory, 1f);
++        }
++
++        internal string CaptureProbeSummary()
++        {
++            var activeCount = 0;
++            var rayHitCount = 0;
++            for (var i = 0; i < lensFlareProbeActive.Length; i++)
++            {
++                if (!lensFlareProbeActive[i])
++                    continue;
++                activeCount++;
++                if (!lensFlareProbeTargets[i])
++                    rayHitCount++;
++            }
++
++            static string F(float value) => value.ToString("0.000", CultureInfo.InvariantCulture);
++            return $"{Sun.Nickname}:active={activeCount};rayHits={rayHitCount};" +
++                   $"lastRayHits={lensFlareProbeRayHitCount};" +
++                   $"targetVisibility={F(lensFlareProbeTargetVisibility)};" +
++                   $"visibility={F(lensFlareProbeVisibility)};" +
++                   $"firstHitProbe={lensFlareProbeFirstHitIndex};" +
++                   $"firstHitObject={lensFlareProbeFirstHitObject ?? "none"};" +
++                   $"firstExternalHitProbe={lensFlareProbeFirstExternalHitIndex};" +
++                   $"firstExternalHitObject={lensFlareProbeFirstExternalHitObject ?? "none"};" +
++                   $"zoneFade={F(lensFlareZoneFade)}";
+         }
+ 
+         private static void AddQuad(VertexBillboardColor2[] vx, ref int i, Vector3 pos, Vector2 size, float angle, Color4 c1, Color4 c2)
+@@ -132,12 +163,17 @@
+             return false;
+         }
+ 
+-        private static void GetProbeVisibility(ICamera camera, SystemRenderer sys,
++        private void GetProbeVisibility(ICamera camera, SystemRenderer sys,
+             Vector4 sunClip, Vector2 sunNdc, float projectedSunRadius, int probeTier,
+             bool[] probeTargets, bool[] probeActive)
+         {
+             Array.Clear(probeTargets);
+             Array.Clear(probeActive);
++            lensFlareProbeRayHitCount = 0;
++            lensFlareProbeFirstHitIndex = -1;
++            lensFlareProbeFirstHitObject = null;
++            lensFlareProbeFirstExternalHitIndex = -1;
++            lensFlareProbeFirstExternalHitObject = null;
+             var physics = sys.World.Physics;
+             if (physics == null || !Matrix4x4.Invert(camera.ViewProjection, out var inverseViewProjection))
+             {
+@@ -236,6 +272,28 @@
+                 {
+                     var probeIndex = rayProbeIndices[i];
+                     probeTargets[probeIndex] = !rays[i].Hit;
++                    if (rays[i].Hit)
++                    {
++                        lensFlareProbeRayHitCount++;
++                        if (lensFlareProbeFirstHitIndex < 0)
++                        {
++                            lensFlareProbeFirstHitIndex = probeIndex;
++                            lensFlareProbeFirstHitObject = hitObjects[i]?.Tag is GameObject firstHitObject
++                                ? firstHitObject.Nickname ?? firstHitObject.Kind.ToString()
++                                : hitObjects[i]?.GetType().Name;
++                        }
++
++                        if (lensFlareProbeFirstExternalHitIndex < 0 &&
++                            hitObjects[i]?.Tag is GameObject hitObject)
++                        {
++                            var hitSun = hitObject.RenderComponent as SunRenderer;
++                            if (hitSun == null || !ReferenceEquals(hitSun.Sun, Sun))
++                            {
++                                lensFlareProbeFirstExternalHitIndex = probeIndex;
++                                lensFlareProbeFirstExternalHitObject = hitObject.Nickname ?? hitObject.Kind.ToString();
++                            }
++                        }
++                    }
+                 }
+             }
+             finally
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -1733,6 +1733,7 @@
+             return $"ship pos={FormatCaptureVector(ship.Position)} rot={FormatCaptureQuaternion(ship.Orientation)}; " +
+                    $"fade=[{CaptureFadeSummary()}]; " +
+                    $"colorPipeline=[{sysrender.CaptureColorPipelineSummary()}]; " +
++                   $"sunProbes=[{string.Join("|", world.Objects.Select(x => x.RenderComponent).OfType<SunRenderer>().Select(x => x.CaptureProbeSummary()))}]; " +
+                    $"atmosphereBurn(active={atmosphereBurnActive}, attached={atmosphereBurnEffect != null}, " +
+                    $"effect={atmosphereBurnEquipment?.Effect?.AlePath ?? "missing"}, " +
+                    $"emitters={atmosphereBurnParticles?.Emitters.Count ?? 0}); " +
+--- a/docs/evidence/renderer/sun-probe-occluder-nap-20261025.md
++++ b/docs/evidence/renderer/sun-probe-occluder-nap-20261025.md
+@@ -3,45 +3,49 @@
+ ## Planet attempt: invalid isolation
+ 
+ Two generated NAP-only EW06 saves place the camera behind `Ew06_robot_planet`
+-and point it toward `Ew06_sun_1000_1`. One nominally overlaps the star and
+-planet discs; the other offsets the planet. Both camera-to-sun segments cross
++and point it toward `Ew06_sun_1000_1`. Both camera-to-sun segments cross
+ `Zone_Ew06_artifacts`, linked to the asteroid field. Its ellipsoid is centered
+ at `(4388,0,15324)` with horizontal axes of 40,000 units; the closest segment
+ distances are about 11,307 and 16,738 units. The separate zone fade suppresses
+-the flare, so the captures do not isolate the planet or establish physics ray
+-hits. The EW06 Sun2 off-axis control still verifies the flare toggle.
++the flare, so these captures do not isolate planet occlusion. The EW06 Sun2
++off-axis control verifies the flare toggle.
+ 
+-## Ship attempt: aligned geometry, probe response still unverified
++## Controlled ship attempt: physical probe hit confirmed
+ 
+-A QA-only overlay adds a small `area_nomads` encounter sphere near the camera
+--to-Sun2 centerline and disables the broad EW06 radiation encounter for the
+-controlled pair. The `clear` clone sets both encounter densities to zero; the
+-`occluder` clone enables only the line fixture. Both clones use the same Release
+-assemblies, save, camera, NAP world data, and `render_sun_lens_flare=on` setting.
+-They are separate application directories under `Data/NAP/QA/` with independent
+-active manifests. Each archive and active manifest was verified before and
+-after its launch. All generated package inputs are under `Data/NAP/`.
++Two isolated application clones use the same Release build, save, camera,
++`lens-flare-zone-probe.ini`, NAP system and flare setting. The clear clone sets
++both the broad EW06 radiation encounter and the narrow QA encounter density to
++zero. The occluder clone disables the broad encounter and enables a 100-unit
++`area_nomads` sphere near the Sun2 camera ray. Both package archives and active
++manifests were verified before and after runtime captures. Package inputs are
++under `Data/NAP/QA/sun-probe-occluder-20261026/`.
+ 
+-The clear capture reports `worldObjects=10` and `nearby=[]`. The occluder
+-capture reports four Nomad ships. The nearest listed ship is at
+-`(675.0687,44807.0234,-634.4698)`; using the logged camera position and the
+-EW06 Sun2 position, its perpendicular distance from the camera-to-sun center
+-ray is about 32 units at a distance of about 987 units. This confirms close
+-geometric alignment, but does not prove that the ship collider intersects a
+-flare probe ray.
++The capture summary now reports active sun probes, ray-hit counts, aggregate
++target/current visibility and the first hit object outside the sun being
++rendered. In the clear capture, EW06 Sun2 has 25 active probes and one ray hit:
++probe 0 hits the star object `Ew06_sun_1000_1`; target visibility is `0.960`.
++The 4 Nomad sample captures have hit counts `1, 2, 1, 1`. In sample 2, probe 0
++hits the same star and probe 19 additionally hits
++`spacepop_582029ea2e3646419e055361aaf6d681_2_1`. That ship is at
++`(694.4964,44795.9219,-628.0746)`, about 14 units from the camera-to-sun center
++ray at an along-ray distance of 999 units. Its additional hit lowers target and
++current aggregate visibility to `0.920`. This confirms that the NAP Nomad
++physics collider can occlude a per-star probe. Three other samples did not
++intersect a ship, so the encounter is geometrically close but not deterministic.
+ 
+-For the 300×250 crop `(668,235)–(968,485)`, clear versus occluder changes 509
+-pixels above RGB magnitude 2 and 425 above magnitude 12 (maximum channel
+-difference 255). Those pixels include the ships and target brackets in front
+-of the sun. In the left-bead region `(500,300)–(690,430)`, the captures are
+-identical above magnitude 2 (maximum difference 1); the main green sun glow is
+-also visually unchanged. The observed image therefore does not establish a
+-per-probe flare fade from the aligned ships. A direct capture of probe ray-hit
+-and visibility-history values, or a fixture known to intersect the physics
+-colliders, is still needed.
++The returned pixel change remains subtle. The Retail-matched visibility curve
++feeds bead radius, and the measured `0.920` target yields only a `0.9936` radius
++factor; the unobscured left-bead crop shows no pixel change above RGB magnitude
++2 in this sample. A visually stronger hit and fade capture needs a fixture with
++repeatable probe coverage. The baseline center hit on the target star also
++remains part of the probe result; whether Retail intentionally counts it has
++not been independently verified.
+ 
+-## Artifacts
++## Build and artifacts
+ 
+-The verified package variants, manifests, runtime logs, scripts, captures and
+-SHA-256 inventory are retained in
++`BuildEngine` completed successfully with the diagnostic change. The built
++`LibreLancer.dll` was staged under the QA directory before use; its hash is
++recorded in `built-release/LibreLancer.dll.sha256`. The verified package
++variants, manifests, runtime logs, scripts, captures and SHA-256 inventory are
++retained in
+ [`Data/NAP/QA/sun-probe-occluder-20261026`](../../../../Data/NAP/QA/sun-probe-occluder-20261026/README.md).
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -13,7 +13,7 @@
+ | Metallic/Roughness | Ergänzende Karten sind in Materialauflösung und PBR-Shader eingebunden; DFM besitzt einen skinned PBR-Pfad. PBR berücksichtigt lineare Vertex-Tints und `Oc`-Materialopazität. Ein SDL_GPU-Pixeltest prüft jetzt zusätzlich die Alpha-Ausgabe des Produktions-PBR-Shaders mit Source-over-Blending. | Kartenwirkung ist asset- und materialabhängig. Transparenzsortierung, getönte/transparente Spielmaterialien, vollständige Asset-Abdeckung und systematische Spielabnahme fehlen noch. |
+ | Cubemaps / Reflexion | PBR bindet GGX-vorgefilterte Specular-Cubes und cosine-konvolvierte diffuse Irradiance. DDS-Cubemaps unterstützen zusätzlich lineare DX10-RGBA16F-Daten für HDR-Werte über 1. Die drei erzeugten Umwelt-Cubes und Metadaten liegen in `Data/NAP/Surface/` und `Data/SDK/fx/SurfaceMaps.ini`. | Ein NAP-only-LancerEdit-A/B lädt `envcube_sun` als `TextureCube`; im LI-Elite-Modellcrop ändern sich 13.492/99.000 Pixel, der Hintergrund bleibt pixelidentisch. Der Effekt ist subtil. Retail-Orientierung, Materialkalibrierung und Ingame-/Hardwareabnahme bleiben offen. Siehe [HDR-Cubemap-Laufzeittest](evidence/renderer/hdr-cubemap-live-ab-20261018/README.md). |
+ | Legacy-Environment-Maps | Bestehende Freelancer-Cubemap-Reflexionen lassen sich unabhängig vom PBR-IBL per Einstellung oder `--render-legacy-environment-maps=on|off` umschalten. Der Standard bleibt `on`, damit ältere Materialien ihr bisheriges Verhalten behalten. | Beide Startwerte laden bis ins Intro. Der gleiche Kamera-A/B-Bildvergleich fehlt noch; externe Bildschirmaufnahmen waren in der letzten Sitzung schwarz. |
+-| Sonnen-Lens-Flare | Retail-`[LensFlare]`-Profile werden in `Sun` übernommen und als bildschirmorientierte Beads mit Atlas-UVs und eigenem `render_sun_lens_flare`-Schalter gerendert. Die Bead-Reihenfolge, Radiusbegrenzung, Screen-Center-Positionierung und Center-Fade stammen aus `FUN_0050f850` der Retail-EXE. StarArch-`tex_shape`-Einträge werden jetzt im Renderer registriert, damit die Flare-Atlasformen auflösbar sind. Die Sichtbarkeitshistorie wird pro Probe mit den konfigurierten Glow-Fade-Zeiten geglättet und danach separat mit den Stern-Intensitätszeiten aggregiert. | Der EW06-Sun2-NAP-only-Release-A/B bestätigt den Flare-Schalter im bekannten Off-Axis-Save. Der Planet-Okkluder-Versuch bleibt ungültig, weil beide Sichtlinien `Zone_Ew06_artifacts` kreuzen. Ein isolierter NAP-Klon spawnt nun vier Nomaden nahe der Sonnen-Mittelachse; der nächste Schiffsrumpf liegt rechnerisch etwa 32 Einheiten neben dem Kamerastrahl. Im gleichpositionierten Clear-Capture ohne Population bleiben die linken Flare-Beads pixelidentisch (maximale Abweichung 1), obwohl der Okkluder-Capture Schiffe vor der Sonne zeigt. Die Geometrie ist ausgerichtet, eine Reaktion der Physik-Proben ist weiterhin nicht belegt; Ray-Hit-/History-Telemetrie oder ein nachweislich kollidierender Fixture bleibt nötig. Retail-Bildabgleich, Atlas-Ausrichtung, qualifizierte Mehrfach-Treffer, die exakte sekundäre Ringhistorie und die unbekannte Kameradetail-Einheit bleiben offen. Siehe [Lens-Flare-Audit](evidence/renderer/lens-flare-retail-audit-20261020.md), [Runtime-Toggle](evidence/renderer/lens-flare-runtime-toggle-20261025.md), [Per-Probe-Sichtbarkeitshistorie](evidence/renderer/sun-lens-flare-per-probe-history-20261025.md) und [NAP-Okkluder-Versuch](evidence/renderer/sun-probe-occluder-nap-20261025.md). |
++| Sonnen-Lens-Flare | Retail-`[LensFlare]`-Profile werden in `Sun` übernommen und als bildschirmorientierte Beads mit Atlas-UVs und eigenem `render_sun_lens_flare`-Schalter gerendert. Die Bead-Reihenfolge, Radiusbegrenzung, Screen-Center-Positionierung und Center-Fade stammen aus `FUN_0050f850` der Retail-EXE. StarArch-`tex_shape`-Einträge werden jetzt im Renderer registriert, damit die Flare-Atlasformen auflösbar sind. Die Sichtbarkeitshistorie wird pro Probe mit den konfigurierten Glow-Fade-Zeiten geglättet und danach separat mit den Stern-Intensitätszeiten aggregiert. | Der EW06-Sun2-NAP-only-Release-A/B bestätigt den Flare-Schalter im bekannten Off-Axis-Save. Der Planet-Okkluder-Versuch bleibt ungültig, weil beide Sichtlinien `Zone_Ew06_artifacts` kreuzen. Eine neue Capture-Diagnose protokolliert pro Stern aktive Proben, Trefferzahl, Sichtbarkeit und das erste getroffene Weltobjekt. Im Clear-Klon trifft nur Probe 0 den Zielstern (25 Proben aktiv, Ziel-Sichtbarkeit 0,96). In einem von vier Schiff-Captures trifft zusätzlich Probe 19 den Nomaden `spacepop_…_2_1` rund 14 Einheiten neben der Sonnenachse; die Ziel-Sichtbarkeit sinkt auf 0,92. Damit ist ein physischer Schiffstreffer im Client-Probenpfad nachgewiesen. Der gerenderte Radius ändert sich durch die Retail-Kurve nur um 0,64 Prozent und im linken Bead-Crop nicht sichtbar. Reproduzierbare Probeabdeckung, Stern-Selbsttreffer-Semantik, Retail-Kandidatenfilter, Atlas-Ausrichtung und die sekundäre Ringhistorie bleiben offen. Siehe [Lens-Flare-Audit](evidence/renderer/lens-flare-retail-audit-20261020.md), [Runtime-Toggle](evidence/renderer/lens-flare-runtime-toggle-20261025.md), [Per-Probe-Sichtbarkeitshistorie](evidence/renderer/sun-lens-flare-per-probe-history-20261025.md) und [NAP-Okkluder-Versuch](evidence/renderer/sun-probe-occluder-nap-20261025.md). |
+ | HDR und Tonemapping | Linearisiertes Scene-Target, ACES-Tonemapping, linearisierte PBR-Albedo-/Licht-/Emissionswerte und exakte sRGB-Ausgabe im PBR-LDR-Pfad. System- und Nebel-Clearfarben werden ebenfalls vor dem HDR-Clear linearisiert; LDR bleibt unverändert. Ein Source-Audit hat alle 19 Ingame-Fragmentshader und den Postprocess-Ausgang geprüft; 2 Farbraum- und 21 Ambientlicht-Regressionstests bestehen. | Retail-Farbannahmen, visuelle Gleichheit zwischen Legacy/PBR, transparente Effekte, Fog und zusammengesetzte Ingame-Szenen brauchen weiterhin feste Bildvergleiche, Original-Client-Referenz und Hardware-GPU-Abnahme. HDR/LDR-Vergleiche: `docs/evidence/renderer/postprocess-four-mode-ab-20261017/` und der same-session-Hi02-Lauf `docs/evidence/renderer/hdr-ldr-hi02-live-ab-20261018/`; letzterer zeigt in dieser Legacy-Szene nur geringe Pixelabweichung und ersetzt keine Material-/Emissions-Referenz. Shaderaudit: `docs/evidence/renderer/hdr-shader-color-contract-audit-20261018.md`; Clear-Farbvertrag: `docs/evidence/renderer/hdr-clear-color-contract-20261018.md`. |
+ | Bloom | HDR-Extraktion mittelt jetzt ein vollständiges 4×4-Quellfenster in Viertelauflösung; aufrundende Zielmaße behalten Randpixel bei ungeraden Fenstergrößen. Basis-, mittlere und breite Blur-Stufen sowie Schwelle, Radius, Auflösung und Kernel sind konfigurierbar. | Die Extraktion beseitigt das bisherige Unterabtasten der zentralen vier Texel. Der Code führt alle drei Stufen aus. NAP-only M01A-Läufe am 19.10. vergleichen Bloom ein/aus und schalten in einem dritten Lauf zusätzlich Partikeleffekte aus. Der große Ring verschwindet mit den Explosionspartikeln; NAP-Fuse- und ALE-Daten verknüpfen ihn mit dem `planetflare`-Flashbang der Freeport-7-Explosion und grenzen ihn von Bloom ab. Die bewegten Frames sind nicht pixelgenau, die einzelne Flashbang-Instanz bleibt offen. Siehe [`NAP M01A Bloom-/Partikelmatrix`](evidence/renderer/nap-full-runtime-20261019/README.md). GPU-Kosten bleiben offen. |
+ | Partikelpfad | `ParticleBuffer.RemoveAt` verschiebt beim Entfernen die kürzere Seite des Ringpuffers und bewahrt dabei die Reihenfolge. Basic-, orientierte, rechteckige und Perp-Partikel überspringen jetzt CPU-Arbeit für Alpha-Werte bis `ParticleEffectPool.MinimumVisibleAlpha`; bei Perp-Partikeln wird zuerst die akkumulierte Orientierung aktualisiert. | `AddParticle` verwirft dieselben Alpha-Werte, daher ändern sich weder sichtbare Geometrie noch Blend-Reihenfolge. Wie häufig der Fall auftritt und welchen Framezeitgewinn er bringt, ist noch nicht gemessen. Beam-Punkte bleiben unverändert, da ihr Entfernen die Beam-Topologie verändern könnte. |
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 577 Client patches and two native patches. Each
++The active series contains 578 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -512,3 +512,4 @@
+ | 2594 | Correct lens-flare audit after per-probe visibility history |
+ | 2595 | Document sun-probe occluder QA confound |
+ | 2596 | Document controlled sun-probe ship occluder and remaining runtime evidence gap |
++| 2597 | Add sun-probe ray-hit capture diagnostics and update controlled occluder evidence |
+--- a/patches/series
++++ b/patches/series
+@@ -578,3 +578,4 @@
+ client 2594-correct-lens-flare-audit-after-probe-history.patch
+ client 2595-document-sun-probe-occluder-qa-confound.patch
+ client 2596-document-controlled-sun-probe-ship-occluder-evidence.patch
++client 2597-add-sun-probe-ray-hit-capture-diagnostics.patch

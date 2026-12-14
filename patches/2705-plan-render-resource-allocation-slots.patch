@@ -1,0 +1,242 @@
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -39,6 +39,11 @@
+         return false;
+     }
+ 
++    /// <summary>Whether a resource is eligible for a renderer-owned transient allocation.</summary>
++    public bool CanAllocateTransient(SystemRenderResourceId resource) =>
++        TryGet(resource, out var lifetime) && !lifetime.IsExternal && !lifetime.IsConditional &&
++        CanBeTransient(lifetime.Description);
++
+     /// <summary>
+     /// Returns true only when two distinct, renderer-owned resources have
+     /// identical declared allocation requirements and disjoint lifetimes.
+@@ -47,9 +52,7 @@
+     {
+         if (first == second || !TryGet(first, out var a) || !TryGet(second, out var b))
+             return false;
+-        if (a.IsExternal || b.IsExternal || a.IsConditional || b.IsConditional)
+-            return false;
+-        if (!CanBeTransient(a.Description) || !CanBeTransient(b.Description))
++        if (!CanAllocateTransient(first) || !CanAllocateTransient(second))
+             return false;
+         if (!SameAllocationRequirements(a.Description, b.Description))
+             return false;
+@@ -58,6 +61,7 @@
+ 
+     private static bool CanBeTransient(SystemRenderResourceDescription description) =>
+         description.Owner == SystemRenderResourceOwner.Renderer &&
++        description.Aspect == SystemRenderResourceAspect.Color &&
+         description.Extent is SystemRenderResourceExtentKind.Framebuffer or
+             SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled &&
+         description.Resolve == SystemRenderResourceResolveBehavior.None &&
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceAllocationPlan.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceAllocationPlan.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceAllocationPlan.cs
+@@ -0,0 +1,95 @@
++using System;
++using System.Collections.Generic;
++
++namespace LibreLancer.Graphics;
++
++/// <summary>Maps one logical resource to a compatible physical allocation slot.</summary>
++public readonly record struct SystemRenderResourceAllocation(
++    SystemRenderResourceId Resource,
++    int Slot,
++    int FirstUse,
++    int LastUse,
++    SystemRenderResourceDescription Description);
++
++/// <summary>
++/// Backend-neutral slot assignments derived from a compiled resource lifetime
++/// plan. The backend still resolves extents and formats and creates the targets.
++/// </summary>
++public sealed class SystemRenderResourceAllocationPlan
++{
++    private sealed class Slot(SystemRenderResourceDescription description)
++    {
++        public SystemRenderResourceDescription Description { get; } = description;
++        public List<SystemRenderResourceId> Resources { get; } = new();
++    }
++
++    private readonly SystemRenderResourceAllocation[] allocations;
++    private readonly SystemRenderResourceDescription[] slots;
++
++    private SystemRenderResourceAllocationPlan(SystemRenderResourceAllocation[] allocations,
++        SystemRenderResourceDescription[] slots)
++    {
++        this.allocations = allocations;
++        this.slots = slots;
++    }
++
++    public ReadOnlySpan<SystemRenderResourceAllocation> Allocations => allocations;
++    public int SlotCount => slots.Length;
++
++    public SystemRenderResourceDescription GetSlotDescription(int slot)
++    {
++        if ((uint)slot >= (uint)slots.Length)
++            throw new ArgumentOutOfRangeException(nameof(slot));
++        return slots[slot];
++    }
++
++    public static SystemRenderResourceAllocationPlan Create(SystemRenderResourceLifetimePlan lifetimes)
++    {
++        ArgumentNullException.ThrowIfNull(lifetimes);
++        var ordered = new List<SystemRenderResourceLifetime>();
++        foreach (var lifetime in lifetimes.Lifetimes)
++            if (lifetimes.CanAllocateTransient(lifetime.Resource))
++                ordered.Add(lifetime);
++        ordered.Sort(static (a, b) =>
++        {
++            var firstUse = a.FirstUse.CompareTo(b.FirstUse);
++            return firstUse != 0 ? firstUse : ((int)a.Resource).CompareTo((int)b.Resource);
++        });
++
++        var slots = new List<Slot>();
++        var assignments = new List<SystemRenderResourceAllocation>(ordered.Count);
++        foreach (var lifetime in ordered)
++        {
++            var slotIndex = -1;
++            for (var i = 0; i < slots.Count; i++)
++            {
++                var compatible = true;
++                foreach (var other in slots[i].Resources)
++                {
++                    if (lifetimes.CanAlias(lifetime.Resource, other))
++                        continue;
++                    compatible = false;
++                    break;
++                }
++                if (!compatible)
++                    continue;
++                slotIndex = i;
++                break;
++            }
++
++            if (slotIndex < 0)
++            {
++                slotIndex = slots.Count;
++                slots.Add(new Slot(lifetime.Description));
++            }
++            slots[slotIndex].Resources.Add(lifetime.Resource);
++            assignments.Add(new SystemRenderResourceAllocation(lifetime.Resource, slotIndex,
++                lifetime.FirstUse, lifetime.LastUse, lifetime.Description));
++        }
++
++        var descriptions = new SystemRenderResourceDescription[slots.Count];
++        for (var i = 0; i < slots.Count; i++)
++            descriptions[i] = slots[i].Description;
++        return new SystemRenderResourceAllocationPlan(assignments.ToArray(), descriptions);
++    }
++}
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -266,6 +266,36 @@
+         Assert.True(weights.IsConditional);
+         Assert.False(plan.CanAlias(SystemRenderResourceId.SmaaEdges,
+             SystemRenderResourceId.SmaaWeights));
++    }
++
++    [Fact]
++    public void AllocationPlanSharesOnlyDisjointTransientResources()
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("write edges", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaEdges, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        graph.AddResourceAction("read edges", () => { }, SystemRenderResource.SmaaEdges,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 1);
++        graph.AddResourceAction("write weights", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaWeights, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 2);
++        graph.AddResourceAction("read weights", () => { }, SystemRenderResource.SmaaWeights,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 3);
++        graph.AddResourceAction("read external depth", () => { }, SystemRenderResource.SmaaDepth,
++            SystemRenderResource.None, SystemRenderResource.SmaaDepth,
++            SystemRenderResource.None, priority: 4);
++
++        var lifetimes = graph.AnalyzeResourceLifetimes(SystemRenderResource.SmaaDepth);
++        var allocations = SystemRenderResourceAllocationPlan.Create(lifetimes);
++
++        Assert.Equal(2, allocations.Allocations.Length);
++        Assert.Equal(1, allocations.SlotCount);
++        Assert.Equal(allocations.Allocations[0].Slot, allocations.Allocations[1].Slot);
++        Assert.DoesNotContain(allocations.Allocations.ToArray(), x =>
++            x.Resource == SystemRenderResourceId.SmaaDepth);
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -121,10 +121,19 @@
+ allocation and failure behavior remains conditional, so those resources are
+ not alias candidates under the current conservative rule.
+ 
++Patch 2705 turns eligible intervals into a backend-neutral slot plan. Resources
++are assigned in first-use order and share a slot only if each existing member
++has matching declared requirements and a disjoint interval. External,
++conditional, imported, frame-target-owned, persistent atlas, and depth/stencil
++aspect resources are excluded until their coupled backing and view relationship
++is explicit. The plan still contains abstract extents and format constraints;
++no backend target is created or rebound from it yet.
++
+ This is an allocation contract inventory, not a resolved allocation plan.
+ Detailed mip/layer views, conditional lifetime bounds, synchronization,
+-backend format resolution, and GPU retirement are still outstanding. The
+-analysis does not enable resource aliasing.
++backend format resolution, GPU retirement, and consuming the slot plan in a
++backend allocator are still outstanding. The planner does not itself enable
++resource aliasing.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. No resource aliasing or backend execution is claimed by this audit.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -584,9 +584,13 @@
+    angelegt. Patch 2704 erweitert den Graph um Bloom-Extraktion, die drei
+    horizontalen und vertikalen Blur-Paare sowie die Laufzeitveröffentlichung
+    ihrer Ausgaben. Die Abhängigkeitstests prüfen die Reihenfolge bis Tone Map.
+-   Optionale Bloom-Ziele bleiben aus Alias-Kandidaten ausgeschlossen.
++   Patch 2705 weist nicht überlappenden Ressourcen mit gleichen deklarierten
++   Anforderungen backendneutrale Allokations-Slots zu. Externe, optionale,
++   persistente sowie Depth-/Stencil-Aspekte werden bis zur Beschreibung ihrer
++   gekoppelten Backings ausgeschlossen. Extents und Formate sind noch abstrakt;
++   der Slot-Plan wird noch von keinem Backend konsumiert.
+    Mip-/Layerbereiche, Synchronisierung, Backend-Ausführung und GPU-Freigabe
+-   sind weiterhin offen; Aliasing wird noch nicht genutzt.
++   sind weiterhin offen; GPU-Aliasing wird noch nicht genutzt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung und Ressourcen-Fehlerwiederherstellung bleiben offen.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 541 Client entries, five Protocol patches and two
++The active series contains 542 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -639,3 +639,4 @@
+ | 2702 | Schedule SMAA GPU subpasses as individual frame-graph actions |
+ | 2703 | Analyze conservative render-resource lifetimes and alias candidates |
+ | 2704 | Schedule Bloom extraction and blur subpasses in the frame graph |
++| 2705 | Plan backend-neutral slots for compatible transient render resources |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -547,3 +547,4 @@
+ client 2702-schedule-smaa-gpu-subpasses-as-frame-graph-actions.patch
+ client 2703-analyze-render-resource-lifetimes.patch
+ client 2704-schedule-bloom-subpasses-as-frame-graph-actions.patch
++client 2705-plan-render-resource-allocation-slots.patch

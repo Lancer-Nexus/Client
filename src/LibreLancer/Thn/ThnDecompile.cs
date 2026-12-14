@@ -99,7 +99,7 @@ namespace LibreLancer.Thn
             {
                 Log = false
             };
-            var output = runner.DoBytes(File.ReadAllBytes(file), file);
+            var output = runner.DoBytes(SDLIOStream.ReadAllBytes(file), file);
             foreach (var kv in output)
             {
                 switch (kv.Key.ToLowerInvariant())

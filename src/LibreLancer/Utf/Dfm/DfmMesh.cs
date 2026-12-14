@@ -5,6 +5,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Threading.Tasks;
+using LibreLancer.Render.Materials;
 using LibreLancer.Data;
 using LibreLancer.Graphics;
 using LibreLancer.Render;
@@ -46,6 +48,47 @@ namespace LibreLancer.Utf.Dfm
         private VertexBuffer vertexBuffer = null!;
         private ElementBuffer elementBuffer = null!;
         private bool ready = false;
+        private DfmVertex[] sourceVertices = [];
+        private readonly Dictionary<(FaceGroup Group, int Uv), TangentEntry> tangentEntries = new();
+
+        private sealed class TangentEntry(Task<DfmTangentVertex[]> task)
+        {
+            public Task<DfmTangentVertex[]> Task = task;
+            public DfmTangentBuffer? Resource;
+            public long NextUploadAttempt;
+            public bool Failed;
+        }
+
+        // Called on the render thread after the material library is registered.
+        private VertexBuffer? TryGetTangentBuffer(FaceGroup group, int uv)
+        {
+            if (!res.SurfaceGeneratedTangentsEnabled) return null;
+            if (uv == 1 && (UV1 == null || UV1Indices == null)) return null;
+            var key = (group, uv);
+            if (!tangentEntries.TryGetValue(key, out var entry))
+            {
+                entry = new(Task.Run(() => DfmTangentBuilder.Build(sourceVertices, group, uv)));
+                tangentEntries.Add(key, entry);
+                return null;
+            }
+            if (entry.Failed) return null;
+            if (entry.Resource is { IsDisposed: false }) return entry.Resource.Buffer;
+            if (!entry.Task.IsCompleted || Environment.TickCount64 < entry.NextUploadAttempt) return null;
+            try
+            {
+                var vertices = entry.Task.GetAwaiter().GetResult();
+                if (vertices.Length == 0) { entry.Failed = true; return null; }
+                entry.Resource = res.TryAllocateDfmTangentVertices(vertices);
+                if (entry.Resource == null) entry.NextUploadAttempt = Environment.TickCount64 + 1000;
+                return entry.Resource?.Buffer;
+            }
+            catch (Exception ex)
+            {
+                entry.Failed = true;
+                FLLog.Warning("DFM", $"Unable to prepare tangent mesh for {group.MaterialName}: {ex.GetBaseException().Message}");
+                return null;
+            }
+        }
 
         public DfmMesh(IntermediateNode root, Dictionary<int, DfmPart> parts)
         {
@@ -192,6 +235,7 @@ namespace LibreLancer.Utf.Dfm
 
         public void Initialize(ResourceManager cache, RenderContext rstate)
         {
+            if (ready) return;
             res = cache;
             List<DfmVertex> vertices = [];
 
@@ -249,7 +293,8 @@ namespace LibreLancer.Utf.Dfm
             }
 
             vertexBuffer = new VertexBuffer(rstate, typeof(DfmVertex), vertices.Count);
-            vertexBuffer.SetData<DfmVertex>(vertices.ToArray());
+            sourceVertices = vertices.ToArray();
+            vertexBuffer.SetData<DfmVertex>(sourceVertices);
 
             int indexCount = 0;
 
@@ -308,16 +353,39 @@ namespace LibreLancer.Utf.Dfm
                     primCount = faceGroup.FaceIndices!.Length / 3;
                     primType = PrimitiveTypes.TriangleList;
                 }
+                VertexBuffer? drawBuffer = null;
+                if (mat.Render is BasicMaterial basic)
+                {
+                    var hasAuthoredNormalMap = !string.IsNullOrWhiteSpace(basic.NmSampler);
+                    var hasSurfaceNormalMap = res.SurfaceNormalMapsEnabled && basic.SurfaceBinding?.Normal != null;
+                    if (hasAuthoredNormalMap || hasSurfaceNormalMap)
+                        drawBuffer = TryGetTangentBuffer(faceGroup, basic.NormalMapUvChannel);
+                }
+                else if (mat.Render is DetailMapMaterial detail && res.SurfaceNormalMapsEnabled &&
+                         detail.SurfaceBinding?.Normal != null)
+                {
+                    drawBuffer = TryGetTangentBuffer(faceGroup, detail.SurfaceBinding.NormalUvChannel);
+                }
+                var start = faceGroup.StartIndex;
+                var baseVertex = 0;
+                if (drawBuffer != null)
+                {
+                    primType = PrimitiveTypes.TriangleList;
+                    primCount = drawBuffer.VertexCount / 3;
+                    start = 0;
+                    baseVertex = -1; // Per-corner non-indexed draw: no 16-bit index overflow.
+                }
+                if (primCount <= 0) continue;
                 buffer.AddCommand(
                     mat.Render,
                     null,
                     wh,
                     light,
-                    vertexBuffer,
+                    drawBuffer ?? vertexBuffer,
                     1.0f,
                     primType,
-                    0,
-                    faceGroup.StartIndex,
+                    baseVertex,
+                    start,
                     primCount,
                     SortLayers.OPAQUE,
                     0,

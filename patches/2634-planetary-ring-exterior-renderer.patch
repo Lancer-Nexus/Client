@@ -1,0 +1,368 @@
+--- a/src/LibreLancer.Data/GameData/World/SystemObject.cs
++++ b/src/LibreLancer.Data/GameData/World/SystemObject.cs
+@@ -3,6 +3,7 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System.Numerics;
++using LibreLancer.Data;
+ using LibreLancer.Data.GameData.Archetypes;
+ using LibreLancer.Data.Schema.Effects;
+ 
+@@ -44,6 +45,14 @@
+     public GateTunnel? GateTunnelData;
+     public string? RingZone;
+     public string? RingFile;
++    public Zone? RingBounds;
++    public Color4 RingColor = Color4.White;
++    public float RingOpacity = 0.7f;
++    public float RingInnerEdge = 0.1f;
++    public float RingOuterEdge = 0.3f;
++    public int RingSegments = 64;
++    public TextureShape? RingTextureShape;
++    public string[] RingTextureLibraries = [];
+ 
+     //Editor only
+     public string? Comment;
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -11,6 +11,7 @@
+ using System.Numerics;
+ using System.Resources;
+ using System.Runtime;
++using LibreLancer.Data.Ini;
+ using LibreLancer.Data.GameData;
+ using LibreLancer.Data.GameData.Archetypes;
+ using LibreLancer.Data.GameData.Items;
+@@ -1716,6 +1717,13 @@
+                 }
+             }
+ 
++            foreach (var obj in sys.Objects)
++            {
++                if (obj.RingZone != null && sys.ZoneDict.TryGetValue(obj.RingZone, out var ringZone) &&
++                    ringZone.Shape == ShapeKind.Ring)
++                    obj.RingBounds = ringZone;
++            }
++
+             tasks.Begin(() =>
+             {
+                 if (inisys.Asteroids != null)
+@@ -2716,6 +2724,49 @@
+         obj.GateTunnelData = flData.GateTunnels.GetGateTunnel(obj.JumpEffectData?.JumpTunnel);
+         obj.RingZone = o.RingZone;
+         obj.RingFile = o.RingFile;
++        if (!string.IsNullOrWhiteSpace(o.RingFile))
++        {
++            var ringPath = DataPath(o.RingFile);
++            if (ringPath != null)
++            {
++                var ringSections = IniFile.ParseFile(ringPath, VFS).ToArray();
++                foreach (var section in ringSections)
++                {
++                    if (section.Name.Equals("TexturePanels", StringComparison.OrdinalIgnoreCase) &&
++                        section["file"] is { Count: > 0 } panelFile)
++                    {
++                        var panelPath = DataPath(panelFile[0].ToString());
++                        if (panelPath != null)
++                        {
++                            var panels = new TexturePanels(panelPath, VFS);
++                            obj.RingTextureLibraries = panels.Files.Select(DataPath)
++                                .Where(x => x != null).Cast<string>().ToArray();
++                            var exterior = ringSections
++                                .FirstOrDefault(x => x.Name.Equals("Exterior", StringComparison.OrdinalIgnoreCase));
++                            var shapeName = exterior?["shape"] is { Count: > 0 } shapeEntry
++                                ? shapeEntry[0].ToString()
++                                : null;
++                            if (shapeName != null && panels.Shapes.TryGetValue(shapeName, out var textureShape))
++                                obj.RingTextureShape = textureShape;
++                        }
++                    }
++                    if (!section.Name.Equals("Exterior", StringComparison.OrdinalIgnoreCase))
++                        continue;
++                    if (section["color"] is { Count: >= 3 } color)
++                        obj.RingColor = new Color4(color[0].ToInt32() / 255f,
++                            color[1].ToInt32() / 255f, color[2].ToInt32() / 255f, 1);
++                    if (section["opacity"] is { Count: > 0 } opacity)
++                        obj.RingOpacity = Math.Clamp(opacity[0].ToSingle(), 0, 1);
++                    if (section["inner_edge"] is { Count: > 0 } innerEdge)
++                        obj.RingInnerEdge = Math.Clamp(innerEdge[0].ToSingle(), 0, 1);
++                    if (section["outer_edge"] is { Count: > 0 } outerEdge)
++                        obj.RingOuterEdge = Math.Clamp(outerEdge[0].ToSingle(), 0, 1);
++                    if (section["num_segments"] is { Count: > 0 } segments)
++                        obj.RingSegments = Math.Clamp(segments[0].ToInt32(), 16, 256);
++                    break;
++                }
++            }
++        }
+         obj.Comment = o.Comment is not null ? CommentEscaping.Unescape(o.Comment) : null;
+ 
+         if (o.DockWith != null)
+--- a/src/LibreLancer/World/GameWorld.cs
++++ b/src/LibreLancer/World/GameWorld.cs
+@@ -129,6 +129,11 @@
+             g.SystemObject = obj;
+             g.SetTransform(new Transform3D(obj.Position, obj.Rotation));
+ 
++            if (Renderer != null && obj.RingBounds is { } ringBounds)
++                g.ExtraRenderers.Add(new PlanetaryRingRenderer(Renderer, ringBounds, obj.RingColor,
++                    obj.RingOpacity, obj.RingInnerEdge, obj.RingOuterEdge, obj.RingTextureShape,
++                    obj.RingTextureLibraries, obj.RingSegments));
++
+             if (loadout != null)
+             {
+                 g.SetLoadout(loadout, res, snd, DefaultObjectType);
+@@ -206,6 +211,8 @@
+             {
+                 foreach (var g in objects)
+                 {
++                    foreach (var ring in g.ExtraRenderers.OfType<PlanetaryRingRenderer>())
++                        ring.Dispose();
+                     g.Unregister(this);
+                 }
+             }
+@@ -637,6 +644,9 @@
+ 
+         public void Dispose()
+         {
++            foreach (var g in objects)
++                foreach (var ring in g.ExtraRenderers.OfType<PlanetaryRingRenderer>())
++                    ring.Dispose();
+             Physics?.Dispose();
+             Zones?.Dispose();
+         }
+--- /dev/null
++++ b/src/LibreLancer/Render/PlanetaryRingRenderer.cs
+@@ -0,0 +1,151 @@
++// MIT License - Copyright (c) Callum McGing
++// This file is subject to the terms and conditions defined in
++// LICENSE, which is part of this source code package
++
++using System;
++using System.Numerics;
++using LibreLancer.Data;
++using LibreLancer.Data.GameData.World;
++using LibreLancer.Graphics;
++using LibreLancer.Graphics.Vertices;
++using LibreLancer.Resources;
++using LibreLancer.Shaders;
++using LibreLancer.Utf.Mat;
++
++namespace LibreLancer.Render;
++
++/// <summary>Initial exterior renderer for planetary ring zones.</summary>
++public sealed unsafe class PlanetaryRingRenderer : ObjectRenderer, IDisposable
++{
++    private readonly int segments;
++    private readonly Zone zone;
++    private readonly VertexBuffer vertices;
++    private readonly RingMaterial material;
++    private readonly RectangleF uvRect;
++    private readonly float innerRadius;
++    private readonly float outerRadius;
++    private readonly float innerEdge;
++    private readonly float outerEdge;
++    private readonly Color4 ringColor;
++    private readonly float opacity;
++    private bool disposed;
++
++    public PlanetaryRingRenderer(SystemRenderer system, Zone zone, Color4 color, float opacity,
++        float innerEdge, float outerEdge, TextureShape? textureShape, string[] textureLibraries, int segmentCount)
++    {
++        this.zone = zone;
++        ringColor = color;
++        this.opacity = Math.Clamp(opacity, 0, 1);
++        outerRadius = Math.Max(1, zone.Size.X);
++        innerRadius = Math.Clamp(zone.Size.Z, 0, outerRadius - 1);
++        this.innerEdge = Math.Clamp(innerEdge, 0, 1);
++        this.outerEdge = Math.Clamp(outerEdge, 0, 1);
++        segments = Math.Clamp(segmentCount, 16, 256);
++        vertices = new VertexBuffer(system.RenderContext, typeof(VertexPositionColorTexture), segments * 3 * 6, true);
++        Texture2D texture = system.ResourceManager.WhiteTexture;
++        if (textureLibraries != null)
++            foreach (var library in textureLibraries)
++                system.ResourceManager.LoadResourceFile(library);
++        if (textureShape is { } shape)
++        {
++            texture = system.ResourceManager.FindTexture(shape.Texture) as Texture2D ?? texture;
++            if (texture.Width > 1 && texture.Height > 1)
++                uvRect = new RectangleF(shape.Dimensions.X / texture.Width, shape.Dimensions.Y / texture.Height,
++                    shape.Dimensions.Width / texture.Width, shape.Dimensions.Height / texture.Height);
++        }
++        if (uvRect.Width == 0 || uvRect.Height == 0)
++            uvRect = new RectangleF(0, 0, 1, 1);
++        material = new RingMaterial(texture);
++        LitAmbient = false;
++        LitDynamic = false;
++        NoFog = true;
++        InheritCull = false;
++    }
++
++    public override void Update(double time, Transform3D transform) { }
++
++    public override bool PrepareRender(ICamera camera, NebulaRenderer? nr, SystemRenderer sys, bool forceCull)
++    {
++        if (disposed)
++            return false;
++        sys.AddObject(this);
++        return true;
++    }
++
++    public override void Draw(ICamera camera, CommandBuffer commands, SystemLighting lights, NebulaRenderer nr)
++    {
++        if (disposed) return;
++        var verts = (VertexPositionColorTexture*)vertices.BeginStreaming();
++        var count = 0;
++        var width = outerRadius - innerRadius;
++        var radial = new[]
++        {
++            innerRadius,
++            innerRadius + width * innerEdge,
++            outerRadius - width * outerEdge,
++            outerRadius
++        };
++        var alpha = new[] { 0f, 1f, 1f, 0f };
++        for (var i = 0; i < segments; i++)
++        {
++            var a0 = MathF.Tau * i / segments;
++            var a1 = MathF.Tau * (i + 1) / segments;
++            var cs = new[] { new Vector2(MathF.Cos(a0), MathF.Sin(a0)), new Vector2(MathF.Cos(a1), MathF.Sin(a1)) };
++            for (var band = 0; band < radial.Length - 1; band++)
++            {
++                var p00 = Point(cs[0], radial[band]);
++                var p10 = Point(cs[1], radial[band]);
++                var p01 = Point(cs[0], radial[band + 1]);
++                var p11 = Point(cs[1], radial[band + 1]);
++                var c0 = new Color4(ringColor.R, ringColor.G, ringColor.B, alpha[band] * opacity);
++                var c1 = new Color4(ringColor.R, ringColor.G, ringColor.B, alpha[band + 1] * opacity);
++                var u0 = i / (float)segments;
++                var u1 = (i + 1) / (float)segments;
++                var radialU0 = uvRect.X + uvRect.Width * band / (radial.Length - 1);
++                var radialU1 = uvRect.X + uvRect.Width * (band + 1) / (radial.Length - 1);
++                var aroundV0 = uvRect.Y + uvRect.Height * u0;
++                var aroundV1 = uvRect.Y + uvRect.Height * u1;
++                verts[count++] = new VertexPositionColorTexture(p00, c0, new Vector2(radialU0, aroundV0));
++                verts[count++] = new VertexPositionColorTexture(p10, c0, new Vector2(radialU0, aroundV1));
++                verts[count++] = new VertexPositionColorTexture(p11, c1, new Vector2(radialU1, aroundV1));
++                verts[count++] = new VertexPositionColorTexture(p00, c0, new Vector2(radialU0, aroundV0));
++                verts[count++] = new VertexPositionColorTexture(p11, c1, new Vector2(radialU1, aroundV1));
++                verts[count++] = new VertexPositionColorTexture(p01, c1, new Vector2(radialU1, aroundV0));
++            }
++        }
++        vertices.EndStreaming(count);
++        var z = RenderHelpers.GetZ(camera.Position, zone.Position);
++        commands.AddCommand(material, null, commands.WorldBuffer.Identity, Lighting.Empty, vertices, 1,
++            PrimitiveTypes.TriangleList, -1, 0, count / 3, SortLayers.OBJECT, z);
++    }
++
++    private Vector3 Point(Vector2 direction, float radius)
++    {
++        var local = new Vector3(direction.X * radius, 0, direction.Y * radius);
++        return Vector3.Transform(local, zone.RotationMatrix) + zone.Position;
++    }
++
++    public void Dispose()
++    {
++        if (disposed) return;
++        disposed = true;
++        vertices.Dispose();
++    }
++
++    private sealed class RingMaterial(Texture2D texture) : RenderMaterial(null)
++    {
++        private bool previousDepthWrite;
++        public override void Use(RenderContext rstate, IVertexType vertextype, ref Lighting lights, int userData)
++        {
++            previousDepthWrite = rstate.DepthWrite;
++            rstate.DepthWrite = false;
++            rstate.Textures[0] = texture;
++            rstate.Samplers[0] = new SamplerState(rstate.PreferredFilterLevel, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
++            rstate.BlendMode = BlendMode.Normal;
++            rstate.Shader = AllShaders.Sprite.Get(0);
++        }
++        public override void AfterDraw(RenderContext rstate) => rstate.DepthWrite = previousDepthWrite;
++        public override bool IsTransparent => true;
++        public override bool DisableCull => true;
++    }
++}
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -151,11 +151,17 @@
+   Mehrfach-`NebulaLight`-Abschnitte sind im
+   [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung)
+   festgehalten.
+-- [x] Planetare `ring`-Dateireferenzen bis ins Datenmodell verfolgt; ein
+-  Renderer-Verbraucher fehlt im aktuellen Quellbaum. `Zone.ShapeKind.Ring`
+-  funktioniert separat als Geometrie für Zonenabfragen.
+-- [ ] Nebel- und Ringbefunde im Originalspiel visuell vergleichen; insbesondere
+-  die Omega-13-`rock_wisp`-Puffs und die planetaren Ringassets prüfen.
++- [x] Planetare `ring`-Dateireferenzen bis ins Datenmodell und zur
++  Zonenabfrage verfolgt. Der erste Exterior-Renderer ist implementiert;
++  verbleibende Retail-Paritätslücken stehen im Ring-Audit.
++- [x] Retail-Ringdaten in EW05 konkret abgeglichen und einen ersten
++  ringzonenbasierten Exterior-Renderer umgesetzt: Ringfarbe, Deckkraft,
++  Innen-/Außenkante, Rotation, Abmessungen, Segmentzahl und Exterior-
++  Texturstreifen wirken. Detailtextur, Distanz-Fade und driftende `[Clouds]`
++  Puffs sind noch offen. Bericht mit SHA-256 und Grenzen:
++  [Ring-Paritätsaudit](evidence/renderer/planetary-ring-parity-audit-20261026.md).
++- [ ] Retail-versus-Client-Runtimebilder für Omega-13-`rock_wisp`-Puffs und
++  planetare Ringsysteme aufnehmen; Retail-Verhalten bleibt visuell unbestätigt.
+ 
+ - [ ] Das Omega-13-Schwarze-Loch sowie betroffene Ringsysteme im Client laden und
+   Darstellung, Sichtbarkeit, Speicherbedarf und Laufzeitstabilität prüfen.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -551,3 +551,4 @@
+ | 2631 | Fix guild and alliance list selection and invitation response controls |
+ | 2632 | Bind the Social Manager HUD buttons directly to their window |
+ | 2633 | Use WattleScript string concatenation in Social Manager |
++| 2634 | Render a procedural exterior surface for objects linked to planetary ring zones |
+--- a/patches/series
++++ b/patches/series
+@@ -615,3 +615,4 @@
+ client 2631-guild-alliance-ui-selection.patch
+ client 2632-explicit-social-window-button.patch
+ client 2633-fix-social-manager-string-concat.patch
++client 2634-planetary-ring-exterior-renderer.patch
+--- /dev/null
++++ b/docs/evidence/renderer/planetary-ring-parity-audit-20261026.md
+@@ -0,0 +1,40 @@
++# Planetary ring parity audit — 2026-10-26
++
++## Retail evidence
++
++Retail reference files are from the staged QA copy under
++`Data/NAP/QA/retail-atmosphere-reference-20261025/retail-install`; no Retail
++client was launched for this implementation pass. The EW05 system INI SHA-256
++is `2abf08effc77ea4f2c730785d11158517d04a77b0f11efd6652d88919e895dad`;
++`DATA/SOLAR/RINGS/ew05_ring.ini` is
++`328dab4e1d9ef81ee4bf09827027e0c629e64288bf4f419b8c40a12e2d847021`.
++
++Retail EW05 defines two `ring` references on gravity buoys, each tied to a ring
++zone. The zones are rotated rings with sizes `18000, 7000, 500` and
++`15000, 5000, 500`; this ties the visual ring asset to its spatial bounds.
++Retail ring INIs describe an `Exterior` layer (shape, detail texture/tile,
++color, opacity, radial edge controls, segment count, fade/transition distance)
++and optional `Clouds` (puff count/radius/colors/alpha/shapes/weights/drift and
++near fade). `shapes.ini` resolves the exterior strips and detail tile through
++`rings.txm`.
++
++## Implemented Client path
++
++The Client resolves each system object's `RingZone` to its runtime ring-zone
++geometry and parses `color`, `opacity`, `inner_edge` and `outer_edge` from its
++ring INI. `PlanetaryRingRenderer` now draws a transparent annulus
++with Retail-configured segment count, inner/outer alpha ramps, the zone rotation
++and position, configured color/opacity, and the Retail exterior shape strip
++resolved from `shapes.ini` and loaded from `rings.txm`. Its vertex buffer is
++released when the system changes or the world is disposed. EW05's two ring references
++therefore produce separate rings with their configured white/orange tint and
++zone dimensions.
++
++## Remaining parity work
++
++This is a first exterior pass, not a complete Retail reconstruction. It does
++not draw the `ringdetail` overlay, and Retail `fade_range`/`transition_dist`
++and `[Clouds]` puff settings are not yet applied. There is no controlled
++Retail-versus-Client runtime image comparison, so the geometry profile and blending are not
++pixel-validated. The QA Retail launch remains at EULA. Those limitations should
++be addressed before calling planetary-ring parity complete.

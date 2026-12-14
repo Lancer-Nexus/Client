@@ -1,0 +1,140 @@
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -134,11 +134,13 @@
+   `empty_cube_frequency`, Feldfarben, Billboard-`start_dist` und
+   `fade_dist_percent` erreichen Laufzeitverbraucher. Retail nutzt
+   `Band.render_parts` und `Band.fade` beim Geometrieaufbau; der Client-
+-  Renderer ignoriert beide Werte. Retail legt `ExclusionBand` als separates
++  Renderer nutzt `render_parts` inzwischen zur Aufteilung der Zylinderseiten,
++  verwendet `fade` aber noch nicht. Retail legt `ExclusionBand` als separates
+   zonengebundenes Objekt ab und rendert es über dieselbe Bandroutine, sobald
+   dessen Partbereich an der Reihe ist. Der Client überträgt und zeichnet
+   Exclusion-Bänder jetzt zonengebunden, verwendet dafür aber den festen
+-  Zylinderpfad ohne Retail-Partauswahl, `render_parts` oder `fade`. Weitere
++  Zylinderpfad ohne Retail-Geometrieauflösung oder Frame-Partdispatch.
++  `fade` bleibt ungenutzt. Weitere
+   ungeverbrauchte Felder und das Exclusion-Verhalten stehen im nachfolgenden
+   Befund; visuelle Abnahme bleibt offen.
+ - [x] Parser-Inventar für `Data/SDK/solar/SolarArch.ini` erstellt: alle 28
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -52,8 +52,9 @@
+   über `GameItemDb` bis Renderer/Komponente geprüft. `fill_dist`,
+   `empty_cube_frequency`, Farben, Billboard-`start_dist` und
+   `fade_dist_percent` werden verwendet. Retail nutzt `Band.render_parts` und
+-  `Band.fade` beim Aufbau der Ringgeometrie; der Client zeichnet dagegen einen
+-  festen 20-seitigen Zylinder und ignoriert beide Werte. Retail speichert
++  `Band.fade` beim Aufbau der Ringgeometrie; der Client bildet
++  `render_parts` nun als zusammenhängende Draw-Bereiche des festen
++  20-seitigen Zylinders ab, verwendet aber `fade` noch nicht. Retail speichert
+   `ExclusionBand` als separates zonengebundenes Objekt und rendert es über
+   dieselbe Bandroutine, sobald dessen Partbereich an der Reihe ist. Der Client
+   überträgt Exclusion-Bänder nun zonengebunden ins Laufzeitmodell und zeichnet
+--- a/docs/evidence/renderer/asteroid-band-retail-static-20261030.md
++++ b/docs/evidence/renderer/asteroid-band-retail-static-20261030.md
+@@ -4,10 +4,12 @@
+ 
+ The Retail client does more than parse `[Band]`'s `render_parts` and `fade`.
+ Ghidra shows both values being read during band geometry preparation. In the
+-current Client source, the band is drawn as a fixed 20-sided open cylinder;
+-`RenderParts` and `Fade` are retained in the data model but are not read by the
+-renderer. This confirms a source-level gap, but does not establish exact visual
+-parity or the meaning of each `fade` component. Retail `[ExclusionBand]`
++current Client source, the band is drawn as a fixed 20-sided open cylinder.
++`RenderParts` partitions its sides into contiguous draw ranges, clamped to 1–10;
++all ranges are still drawn each frame. This approximates Retail part batching at
++the fixed Client geometry resolution, but does not reproduce generated segment
++counts or frame-level part dispatch. `Fade` remains unused, and the meaning of
++each `fade` component is not yet established. Retail `[ExclusionBand]`
+ records are stored as separate zone-associated band objects and the field draw
+ dispatcher sends matching part ranges through the shared band draw routine.
+ 
+@@ -64,21 +66,26 @@
+ `/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-30-asteroid-band-exclusionband-followup.json`.
+ The draw-dispatch follow-up bundle (seven Evidence records) is
+ `/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-30-retail-exclusion-band-draw-dispatch.json`.
++The part and fade review (five Evidence records) is
++`/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-30-retail-band-part-fade-review.json`.
+ 
+ ## Client source comparison
+ 
+ `AsteroidFieldRenderer` draws the band using a 20-sided `OpenCylinder` and
+ consumes `Height`, `OffsetDistance`, `Shape`, `ColorShift`, and `TextureAspect`.
+-It does not consume `AsteroidBand.RenderParts` or `AsteroidBand.Fade`.
++`RenderParts` partitions the 20 cylinder sides into contiguous draw ranges
++(clamped to 1–10); `Fade` remains unused.
+ 
+ ## Client comparison and remaining work
+ 
+ `AsteroidFieldRenderer` supports a primary band and zoned exclusion bands on
+ spherical or ellipsoid zones. It draws each with a fixed 20-sided
+ `OpenCylinder` and consumes `Height`, `OffsetDistance`, `Shape`,
+-`ColorShift`, and `TextureAspect`. It still does not consume
+-`RenderParts` or `Fade`, nor does it reproduce Retail's part-range
+-selection.
++`ColorShift`, and `TextureAspect`. It uses `RenderParts` to partition the
++20 sides into contiguous draw ranges, clamped to 1–10 ranges, and still draws
++all ranges each frame. This mirrors Retail's part batching at the Client's
++fixed geometry resolution; it does not reproduce the Retail-generated segment
++count or frame-level part dispatch. `Fade` remains unused.
+ 
+ Determine the four `fade` values' visual effect and compare matched Retail and
+ Client captures before implementing the remaining geometry changes. No runtime
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -618,3 +618,4 @@
+ | 2681 | Correct Retail client-asteroid cutoff evidence |
+ | 2682 | Trace Retail exclusion-band render data |
+ | 2683 | Render zoned asteroid exclusion bands |
++| 2684 | Partition asteroid-band draw ranges |
+--- a/patches/series
++++ b/patches/series
+@@ -526,3 +526,4 @@
+ client 2681-correct-retail-client-asteroid-cutoff-evidence.patch
+ client 2682-trace-retail-exclusion-band-render-data.patch
+ client 2683-render-zoned-asteroid-exclusion-bands.patch
++client 2684-partition-asteroid-band-draw-ranges.patch
+--- a/src/LibreLancer/Render/AsteroidFieldRenderer.cs
++++ b/src/LibreLancer/Render/AsteroidFieldRenderer.cs
+@@ -491,9 +491,13 @@
+                 return;
+ 
+             var bandHandle = buffer.WorldBuffer.SubmitMatrix(ref transform);
+-            for (var i = 0; i < SIDES; i++)
+-            {
+-                var p = bandCylinder.GetSidePosition(i);
++            var partCount = Math.Clamp(band.RenderParts, 1, SIDES / 2);
++            for (var part = 0; part < partCount; part++)
++            {
++                var firstSide = part * SIDES / partCount;
++                var endSide = (part + 1) * SIDES / partCount;
++                var middleSide = firstSide + (endSide - firstSide) / 2;
++                var p = bandCylinder.GetSidePosition(middleSide);
+                 var zcoord = RenderHelpers.GetZ(transform, cameraPos, p);
+                 p = Vector3.Transform(p, transform);
+                 var lt = RenderHelpers.ApplyLights(lighting, 0, p, lightingRadius, nr);
+@@ -501,12 +505,19 @@
+                 var canFogCullBand = lt.FogMode == FogModes.Linear &&
+                                      (nr == null || nr.FogTransitionOpacity() >= 1f);
+ 
+-                if (!canFogCullBand || Vector3.DistanceSquared(cameraPos, p) <=
+-                    (lightingRadius + lt.FogRange.Y) * (lightingRadius + lt.FogRange.Y))
+-                {
++                var visible = !canFogCullBand;
++                var maximumFogDistance = lightingRadius + lt.FogRange.Y;
++                for (var side = firstSide; canFogCullBand && side < endSide && !visible; side++)
++                {
++                    var sidePosition = Vector3.Transform(bandCylinder.GetSidePosition(side), transform);
++                    visible = Vector3.DistanceSquared(cameraPos, sidePosition) <=
++                              maximumFogDistance * maximumFogDistance;
++                }
++
++                if (visible)
+                     buffer.AddCommand(bandData.Material, null, bandHandle, lt, bandCylinder.VertexBuffer, 1.0f,
+-                        PrimitiveTypes.TriangleList, 0, i * 6, 2, SortLayers.OBJECT, zcoord);
+-                }
++                        PrimitiveTypes.TriangleList, 0, firstSide * 6, (endSide - firstSide) * 2,
++                        SortLayers.OBJECT, zcoord);
+             }
+         }
+ 

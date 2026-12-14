@@ -1,0 +1,208 @@
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+index 817b917..d31bdb6 100644
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -760,6 +760,12 @@ Freelancer-Funktion.
+    with its prior draw state. This preserves command order for mixed screen and
+    offscreen work and shares one frame submission/fence. It is build-verified;
+    the full game frame graph is not yet routed through this coordinator.
++   Patch 2794 applies `GraphicsState` through this coordinator and switches its
++   active target in order: end the prior offscreen pass, enter the new target
++   without an implicit clear, and bind the requested state. It also adds
++   pipeline-backed no-vertex-buffer draws for fullscreen geometry. This is the
++   session-level bridge needed by `IRenderContext`; the interface and SDL3 game
++   loop still do not construct or use it.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+index 954c297..b811853 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -728,3 +728,4 @@ jump-gate route.
+ | 2791 | Fix sampler-slot metadata for GL-less combined-image bundles |
+ | 2792 | Bind SDL_GPU separate image/sampler pairs from engine slots |
+ | 2793 | Record SDL_GPU offscreen passes in the swapchain frame |
++| 2794 | Apply render state through SDL_GPU frame sessions |
+diff --git a/patches/series b/patches/series
+index 4056349..c377d35 100644
+--- a/patches/series
++++ b/patches/series
+@@ -636,3 +636,4 @@ client 2790-smoke-sdl-gpu-multisample-resolve.patch
+ client 2791-fix-sampler-slot-for-gl-less-bundles.patch
+ client 2792-bind-sdl-gpu-separate-image-sampler-pairs.patch
+ client 2793-record-offscreen-passes-in-the-swapchain-frame.patch
++client 2794-apply-render-state-through-sdl-gpu-frame-sessions.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+index 76433c7..de12fc5 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+@@ -64,19 +64,43 @@ internal sealed class SDL3GpuDrawState
+     public void PrepareDraw(IVertexType vertexType, PrimitiveTypes primitiveType)
+     {
+         ArgumentNullException.ThrowIfNull(vertexType);
++        ValidateTargetState();
+         var shader = state.Shader as SDL3GpuShader
+                      ?? throw new InvalidOperationException("SDL_GPU draw state requires an SDL_GPU shader.");
++        var pipelineState = SDL3GpuPipelineState.FromGraphicsState(in state);
++        var vertexLayout = SDL3GpuVertexInputLayout.From(vertexType);
++        var pipeline = pipelines.GetOrCreate(shader.VertexHandle, shader.FragmentHandle,
++            colorFormat, in pipelineState, vertexLayout, primitiveType, depthFormat,
++            SDL3GpuMultisampleTarget.ToSampleCount(target?.SampleCount ?? 1));
++        PrepareDraw(shader, pipeline);
++    }
++
++    public void PrepareDrawNoVertexBuffer(PrimitiveTypes primitiveType)
++    {
++        ValidateTargetState();
++        var shader = state.Shader as SDL3GpuShader
++                     ?? throw new InvalidOperationException("SDL_GPU draw state requires an SDL_GPU shader.");
++        var pipelineState = SDL3GpuPipelineState.FromGraphicsState(in state);
++        var pipeline = pipelines.GetOrCreate(shader.VertexHandle, shader.FragmentHandle,
++            colorFormat, in pipelineState, vertexLayout: null, primitiveType, depthFormat,
++            SDL3GpuMultisampleTarget.ToSampleCount(target?.SampleCount ?? 1));
++        PrepareDraw(shader, pipeline);
++    }
++
++    private void ValidateTargetState()
++    {
++        if (!hasState)
++            throw new InvalidOperationException("SDL_GPU draw state must be applied before drawing.");
+         if ((state.DepthEnabled || state.DepthWrite) && (target == null || !target.HasDepth))
+             throw new NotSupportedException("SDL_GPU draw state enables depth without an attached depth target.");
+         if ((state.DepthEnabled || state.DepthWrite) && depthFormat == SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_INVALID)
+             throw new NotSupportedException("SDL_GPU draw state enables depth without a compatible depth format.");
+         if (state.StencilEnabled && (target == null || !target.HasStencil))
+             throw new NotSupportedException("SDL_GPU draw state enables stencil without an attached stencil target.");
+-        var pipelineState = SDL3GpuPipelineState.FromGraphicsState(in state);
+-        var vertexLayout = SDL3GpuVertexInputLayout.From(vertexType);
+-        var pipeline = pipelines.GetOrCreate(shader.VertexHandle, shader.FragmentHandle,
+-            colorFormat, in pipelineState, vertexLayout, primitiveType, depthFormat,
+-            SDL3GpuMultisampleTarget.ToSampleCount(target?.SampleCount ?? 1));
++    }
++
++    private void PrepareDraw(SDL3GpuShader shader, SDL3GpuGraphicsPipeline pipeline)
++    {
+         pass.BindPipeline(pipeline.Handle);
+         shader.PushUniforms(frame.CommandBuffer);
+ 
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+index 9c38f52..1f3fc82 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrameSession.cs
+@@ -1,4 +1,5 @@
+ using System;
++using LibreLancer.Graphics.Backends;
+ using LibreLancer.Platforms;
+ 
+ namespace LibreLancer.Graphics.Backends.SDL3Gpu;
+@@ -11,6 +12,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+     private SDL3GpuRenderPass? pass;
+     private SDL3GpuPassDrawDispatcher? dispatcher;
+     private SDL3GpuOffscreenSession? offscreenSession;
++    private ISDL3GpuRenderTarget? activeTarget;
+     private readonly SDL3GpuGraphicsPipelineCache? pipelines;
+     private bool disposing;
+ 
+@@ -124,6 +126,7 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+                 clearColorAttachment, clearDepthAttachment, clearStencilAttachment,
+                 DrawState?.TextureSlots, ResumeFromOffscreen);
+             offscreenSession = session;
++            activeTarget = target;
+             return session;
+         }
+         catch
+@@ -136,10 +139,59 @@ internal sealed class SDL3GpuFrameSession : IDisposable
+     private void ResumeFromOffscreen()
+     {
+         offscreenSession = null;
++        activeTarget = null;
+         if (!disposing && frame is { } activeFrame)
+             ResumeSwapchainPass(activeFrame);
+     }
+ 
++    /// <summary>Applies the engine state and switches render passes when its target changes.</summary>
++    public void ApplyState(in GraphicsState requested)
++    {
++        if (frame == null)
++            throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
++
++        var requestedTarget = requested.RenderTarget switch
++        {
++            null => null,
++            ISDL3GpuRenderTarget target => target,
++            _ => throw new NotSupportedException("SDL_GPU frames can render only to SDL_GPU render targets.")
++        };
++
++        if (!ReferenceEquals(requestedTarget, activeTarget))
++        {
++            if (offscreenSession != null)
++                offscreenSession.Submit();
++            if (requestedTarget != null)
++                BeginOffscreen(requestedTarget, ToClearColor(requested.ClearColor),
++                    clearColorAttachment: false, clearDepthAttachment: false,
++                    clearStencilAttachment: false);
++            else
++                activeTarget = null;
++        }
++
++        var drawState = offscreenSession?.DrawState ?? DrawState;
++        drawState?.ApplyState(in requested);
++    }
++
++    public void DrawNoVertexBuffer(PrimitiveTypes primitiveType, int primitiveCount)
++    {
++        if (frame == null)
++            throw new ObjectDisposedException(nameof(SDL3GpuFrameSession));
++        if (offscreenSession != null)
++            offscreenSession.DrawNoVertexBuffer(primitiveType, primitiveCount);
++        else
++            (dispatcher ?? throw new InvalidOperationException("SDL_GPU frame has no active draw pass."))
++            .DrawNoVertexBuffer(primitiveType, primitiveCount);
++    }
++
++    private static SDL3.SDL_FColor ToClearColor(Color4 color) => new()
++    {
++        r = color.R,
++        g = color.G,
++        b = color.B,
++        a = color.A
++    };
++
+     /// <summary>Blits a completed color target to the acquired swapchain image and resumes drawing.</summary>
+     public void BlitToScreen(ISDL3GpuRenderTarget source, Point offset)
+     {
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+index bacaddb..bcd70ff 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuOffscreenSession.cs
+@@ -22,6 +22,10 @@ internal sealed class SDL3GpuOffscreenSession : IDisposable
+     public uint Width => Frame.Width;
+     public uint Height => Frame.Height;
+ 
++    public void DrawNoVertexBuffer(PrimitiveTypes primitiveType, int primitiveCount) =>
++        (dispatcher ?? throw new ObjectDisposedException(nameof(SDL3GpuOffscreenSession)))
++        .DrawNoVertexBuffer(primitiveType, primitiveCount);
++
+     private SDL3GpuOffscreenSession(SDL3GpuBufferHost buffers,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3GpuFrame frame,
+         SDL3GpuRenderPass pass, SDL3GpuPassDrawDispatcher dispatcher,
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+index 2a68775..2dc965f 100644
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuPassDrawDispatcher.cs
+@@ -76,6 +76,14 @@ internal sealed class SDL3GpuPassDrawDispatcher : IDisposable
+         pass.DrawIndexed(checked((uint)indices.Length), 1, 0, baseVertex);
+     }
+ 
++    public void DrawNoVertexBuffer(PrimitiveTypes primitiveType, int primitiveCount)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        (DrawState ?? throw new InvalidOperationException("SDL_GPU draw pass has no active renderer state."))
++            .PrepareDrawNoVertexBuffer(primitiveType);
++        pass.Draw(checked((uint)GetArrayLength(primitiveType, primitiveCount)), 1, 0);
++    }
++
+     private void ValidateVertex(SDL3GpuVertexBuffer vertexBuffer)
+     {
+         ArgumentNullException.ThrowIfNull(vertexBuffer);

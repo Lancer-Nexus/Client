@@ -25,8 +25,12 @@ public sealed class ActSetNnHidden : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Objective", undoBuffer, () => ref Data.Objective, lookups.Objectives);
-        Controls.CheckboxUndo("Hidden", undoBuffer, () => ref Data.Hide);
+        if (Controls.BeginEditorTable("ActSetNnHiddenFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Objective", undoBuffer, () => ref Data.Objective, lookups.Objectives);
+            Controls.CheckboxUndo("Hidden", undoBuffer, () => ref Data.Hide);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

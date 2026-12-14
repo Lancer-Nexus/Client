@@ -25,6 +25,10 @@ World Time: {12:F2}
     {
         Game.Debug.Draw(delta, () =>
         {
+            Game.Debug.CaptureRenderMemoryEstimate(
+                sysrender.EstimatedAAMemoryBytes,
+                sysrender.EstimatedBloomPassMemoryBytes,
+                sysrender.EstimatedToneMapOutputMemoryBytes);
             ImGui.Checkbox("Object List", ref showObjectList);
             ImGui.Text($"Object Count: {world.Objects.Count}");
             string selObj = "None";
@@ -38,7 +42,7 @@ World Time: {12:F2}
                 else
                 {
                     selObj =
-                        Selection.Selected.Name?.GetName(Game.GameData, player.WorldTransform.Position) ??
+                        Selection.Selected.Name?.GetName(Game.GameData, player.Transform.Position) ??
                         "unknown object";
                 }
 
@@ -53,7 +57,16 @@ World Time: {12:F2}
             ImGui.Text(text);
             ImGui.Text(
                 $"Render Resolution: {Game.RenderContext.CurrentViewport.Width}x{Game.RenderContext.CurrentViewport.Height}");
-            ImGui.Text($"Player Position: {player.WorldTransform.Position}");
+            ImGui.Text($"Frame lights accepted: {sysrender.SystemLighting.FrameTransientLightCount}/{sysrender.SystemLighting.MaxFrameLights} (persistent: {sysrender.SystemLighting.Lights.Count})");
+            ImGui.Text($"Weapon muzzle lights accepted: {sysrender.SystemLighting.FrameWeaponMuzzleLightCount}");
+            ImGui.Text($"Active effect lights: {sysrender.ActiveTransientEffectLightCount}/{sysrender.Settings.TransientEffectLightBudget}");
+            ImGui.Text($"Effect light frame candidates: {sysrender.FrameEffectLightCandidates}; accepted: {sysrender.FrameEffectLightsAccepted}; priority rejected: {sysrender.FrameEffectLightsRejectedByPriority}; budget rejected: {sysrender.FrameEffectLightsRejectedByBudget}");
+            ImGui.Text($"Effect light enabled: {sysrender.TransientEffectLightsEnabled}; last distance/range/priority: {sysrender.LastEffectLightDistance:F1}/{sysrender.LastEffectLightRange:F1}/{sysrender.LastEffectLightPriority:F3}");
+            ImGui.Text($"Shadow map: {sysrender.ShadowMapStatus}");
+            ImGui.Text($"Active scene AA target estimate: {sysrender.EstimatedAAMemoryBytes / (1024.0 * 1024.0):F1} MiB");
+            ImGui.Text($"Bloom pass targets estimate: {sysrender.EstimatedBloomPassMemoryBytes / (1024.0 * 1024.0):F1} MiB");
+            ImGui.Text($"Tone-map output target estimate: {sysrender.EstimatedToneMapOutputMemoryBytes / (1024.0 * 1024.0):F1} MiB");
+            ImGui.Text($"Player Position: {player.Transform.Position}");
             ImGui.Text($"PredictionErrorPos: {player.PhysicsComponent!.PredictionErrorPos}");
             ImGui.Text($"PredictionErrorQuat: {player.PhysicsComponent!.PredictionErrorQuat} ({MathHelper.QuatError(
                 player.PhysicsComponent!.PredictionErrorQuat, Quaternion.Identity)})");
@@ -117,6 +130,7 @@ World Time: {12:F2}
 
             ImGui.Checkbox("Draw autopilot avoidance", ref world.RenderAutopilotDebug);
             ImGui.Checkbox("Draw formation lines", ref world.RenderFormationDebug);
+            ImGui.Checkbox("Draw selection rects", ref showPickRects);
 
             bool hasDebug = world.Physics!.DebugRenderer != null;
             ImGui.Checkbox("Draw hitboxes", ref hasDebug);
@@ -167,7 +181,7 @@ World Time: {12:F2}
                             (player.Formation?.Contains(selected) == true ? player.Formation : null);
             if (formation == null)
                 return;
-            shipPosition = selected.PhysicsComponent?.Body?.Position ?? selected.WorldTransform.Position;
+            shipPosition = selected.PhysicsComponent?.Body?.Position ?? selected.Transform.Position;
             targetPosition = formation.GetShipPosition(selected);
         }
 

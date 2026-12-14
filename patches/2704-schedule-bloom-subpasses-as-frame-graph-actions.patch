@@ -1,0 +1,506 @@
+diff --git a/src/LibreLancer.Base/Graphics/BloomPass.cs b/src/LibreLancer.Base/Graphics/BloomPass.cs
+--- a/src/LibreLancer.Base/Graphics/BloomPass.cs
++++ b/src/LibreLancer.Base/Graphics/BloomPass.cs
+@@ -3,7 +3,7 @@
+ 
+ namespace LibreLancer.Graphics;
+ 
+-internal sealed class BloomPass : IPostProcessPass
++internal sealed class BloomPass : IPostProcessPass, IFrameGraphPostProcessPass
+ {
+     private readonly RenderContext context;
+     private RenderTarget2D? extracted;
+@@ -13,6 +13,19 @@
+     private int width;
+     private int height;
+     private bool failed;
++    private Texture2D? frameSource;
++    private Texture2D? frameBase;
++    private Texture2D? frameMedium;
++    private Texture2D? frameWide;
++    private float frameRadius;
++    private float frameResolutionScale;
++    private float frameThreshold;
++    private int frameKernelPairs;
++    private bool frameEnabled;
++    private bool frameExtracted;
++    private bool baseHorizontal;
++    private bool mediumHorizontal;
++    private bool wideHorizontal;
+     public Action<SystemRenderSubpass, SystemRenderSubpassEvent>? GpuSubpassMarker { get; set; }
+     public long EstimatedMemoryBytes => (extracted?.EstimatedMemoryBytes ?? 0) +
+         blur.EstimatedMemoryBytes + mediumBlur.EstimatedMemoryBytes + wideBlur.EstimatedMemoryBytes;
+@@ -40,6 +53,201 @@
+         context.BloomWideTexture = bloom?.Wide;
+         context.BloomMediumWeight = bloom?.MediumWeight ?? 0f;
+         context.BloomWideWeight = bloom?.WideWeight ?? 0f;
++    }
++
++    public int AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
++        Action<PostProcessContext> updateContext, Action clearContext, bool clearOnSuccess,
++        int priorityBase, string namePrefix)
++    {
++        ArgumentNullException.ThrowIfNull(graph);
++        ArgumentNullException.ThrowIfNull(contextFactory);
++        ArgumentNullException.ThrowIfNull(updateContext);
++        ArgumentNullException.ThrowIfNull(clearContext);
++        ArgumentException.ThrowIfNullOrWhiteSpace(namePrefix);
++
++        Add(SystemRenderSubpass.BloomExtract, Extract, requiredReads: true, offset: 0);
++        Add(SystemRenderSubpass.BloomHorizontalBlur, DrawBaseHorizontal, requiredReads: false, offset: 1);
++        Add(SystemRenderSubpass.BloomVerticalBlur, DrawBaseVertical, requiredReads: false, offset: 2);
++        Add(SystemRenderSubpass.BloomMediumHorizontalBlur, DrawMediumHorizontal, requiredReads: false, offset: 3);
++        Add(SystemRenderSubpass.BloomMediumVerticalBlur, DrawMediumVertical, requiredReads: false, offset: 4);
++        Add(SystemRenderSubpass.BloomWideHorizontalBlur, DrawWideHorizontal, requiredReads: false, offset: 5);
++        Add(SystemRenderSubpass.BloomWideVerticalBlur, DrawWideVertical, requiredReads: false, offset: 6);
++
++        const SystemRenderResource outputReads = SystemRenderResource.BloomBlurredColor |
++            SystemRenderResource.BloomMediumBlurredColor | SystemRenderResource.BloomWideBlurredColor;
++        var publishName = $"{namePrefix} Bloom output publication";
++        graph.AddResourceAction(publishName, () =>
++        {
++            try
++            {
++                var value = contextFactory();
++                Publish(ref value);
++                updateContext(value);
++                if (clearOnSuccess)
++                    clearContext();
++            }
++            catch
++            {
++                clearContext();
++                throw;
++            }
++        }, outputReads, SystemRenderResource.None, outputReads, SystemRenderResource.None,
++            checked(priorityBase + 7));
++        return checked(priorityBase + 7);
++
++        void Add(SystemRenderSubpass pass, Action<PostProcessContext> execute,
++            bool requiredReads, int offset)
++        {
++            var descriptor = SystemRenderPasses.GetSubpass(pass);
++            graph.AddResourceAction($"{namePrefix} {descriptor.Name}", () =>
++            {
++                try
++                {
++                    var value = contextFactory();
++                    if (pass == SystemRenderSubpass.BloomExtract)
++                        BeginFrame(value);
++                    execute(value);
++                }
++                catch
++                {
++                    clearContext();
++                    throw;
++                }
++            }, descriptor.Reads, descriptor.Writes,
++                requiredReads ? SystemRenderResource.None : descriptor.Reads,
++                descriptor.Writes, checked(priorityBase + offset));
++        }
++    }
++
++    private void BeginFrame(PostProcessContext value)
++    {
++        GpuSubpassMarker = value.GpuSubpassMarker;
++        frameSource = value.Source;
++        frameEnabled = value.BloomEnabled;
++        frameThreshold = value.BloomThreshold;
++        frameRadius = value.BloomRadius;
++        frameResolutionScale = value.BloomResolutionScale;
++        frameKernelPairs = value.BloomKernelPairs;
++        frameBase = frameMedium = frameWide = null;
++        frameExtracted = baseHorizontal = mediumHorizontal = wideHorizontal = false;
++    }
++
++    private void Extract(PostProcessContext value)
++    {
++        if (!frameEnabled || frameSource == null)
++            return;
++        var source = frameSource;
++        var targetWidth = CalculateBloomExtractExtent(source.Width);
++        var targetHeight = CalculateBloomExtractExtent(source.Height);
++        if (failed && (width != targetWidth || height != targetHeight))
++            failed = false;
++        if (failed)
++            return;
++        if (width != targetWidth || height != targetHeight || extracted == null)
++        {
++            DisposeTargets();
++            width = targetWidth;
++            height = targetHeight;
++            try
++            {
++                extracted = new RenderTarget2D(context, width, height, null, false,
++                    SurfaceFormat.HdrBlendable);
++            }
++            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
++            {
++                FailExtraction($"Bloom targets are unavailable; continuing without bloom. {ex.Message}");
++                return;
++            }
++        }
++
++        try
++        {
++            GpuSubpassMarker?.Invoke(SystemRenderSubpass.BloomExtract, SystemRenderSubpassEvent.Begin);
++            var succeeded = false;
++            try
++            {
++                Draw(value.Graphics.BloomExtractShader, source, extracted!, new Vector4(
++                    1f / source.Width, 1f / source.Height, frameThreshold, 0.5f));
++                succeeded = true;
++                frameExtracted = true;
++            }
++            finally
++            {
++                GpuSubpassMarker?.Invoke(SystemRenderSubpass.BloomExtract,
++                    succeeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
++            }
++        }
++        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
++        {
++            FailExtraction($"Bloom rendering failed; continuing without bloom. {ex.Message}");
++        }
++    }
++
++    private void FailExtraction(string message)
++    {
++        DisposeTargets();
++        failed = true;
++        FLLog.Warning("Graphics", message);
++    }
++
++    private void DrawBaseHorizontal(PostProcessContext value)
++    {
++        if (frameExtracted && extracted != null &&
++            blur.Prepare(extracted.Texture, frameResolutionScale, SurfaceFormat.HdrBlendable))
++            baseHorizontal = blur.DrawHorizontal(extracted.Texture, frameRadius, frameKernelPairs,
++                GpuSubpassMarker);
++    }
++
++    private void DrawBaseVertical(PostProcessContext value)
++    {
++        if (baseHorizontal && blur.DrawVertical(frameRadius, frameKernelPairs, GpuSubpassMarker))
++            frameBase = blur.OutputTexture;
++    }
++
++    private void DrawMediumHorizontal(PostProcessContext value)
++    {
++        if (frameBase != null && frameExtracted && extracted != null &&
++            mediumBlur.Prepare(extracted.Texture, frameResolutionScale * 0.5f,
++                SurfaceFormat.HdrBlendable))
++            mediumHorizontal = mediumBlur.DrawHorizontal(extracted.Texture, frameRadius,
++                frameKernelPairs, GpuSubpassMarker, SystemRenderSubpass.BloomMediumHorizontalBlur);
++    }
++
++    private void DrawMediumVertical(PostProcessContext value)
++    {
++        if (mediumHorizontal && mediumBlur.DrawVertical(frameRadius, frameKernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomMediumVerticalBlur))
++            frameMedium = mediumBlur.OutputTexture;
++    }
++
++    private void DrawWideHorizontal(PostProcessContext value)
++    {
++        if (frameBase != null && frameExtracted && extracted != null &&
++            wideBlur.Prepare(extracted.Texture, frameResolutionScale * 0.25f,
++                SurfaceFormat.HdrBlendable))
++            wideHorizontal = wideBlur.DrawHorizontal(extracted.Texture, frameRadius,
++                frameKernelPairs, GpuSubpassMarker, SystemRenderSubpass.BloomWideHorizontalBlur);
++    }
++
++    private void DrawWideVertical(PostProcessContext value)
++    {
++        if (wideHorizontal && wideBlur.DrawVertical(frameRadius, frameKernelPairs,
++                GpuSubpassMarker, SystemRenderSubpass.BloomWideVerticalBlur))
++            frameWide = wideBlur.OutputTexture;
++    }
++
++    private void Publish(ref PostProcessContext value)
++    {
++        value.BloomTexture = frameBase;
++        value.BloomMediumTexture = frameBase == null ? null : frameMedium ?? frameBase;
++        value.BloomWideTexture = frameBase == null ? null : frameWide ?? frameBase;
++        value.BloomMediumWeight = frameMedium != null ? (frameWide != null ? 0.30f : 0.40f) : 0f;
++        value.BloomWideWeight = frameWide != null ? (frameMedium != null ? 0.20f : 0.25f) : 0f;
++        const PostProcessResource bloomResources = PostProcessResource.BloomBase |
++            PostProcessResource.BloomMedium | PostProcessResource.BloomWide;
++        value.AvailableResources &= ~bloomResources;
++        if (frameBase != null)
++            value.AvailableResources |= bloomResources;
+     }
+ 
+     private BloomLayers? Process(Texture2D source, float threshold, float radius, float resolutionScale,
+diff --git a/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs b/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs
+--- a/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs
++++ b/src/LibreLancer.Base/Graphics/SeparableGaussianBlurPass.cs
+@@ -20,6 +20,8 @@
+ 
+     public long EstimatedMemoryBytes =>
+         (horizontal?.EstimatedMemoryBytes ?? 0) + (blurred?.EstimatedMemoryBytes ?? 0);
++    public Texture2D? HorizontalTexture => horizontal?.Texture;
++    public Texture2D? OutputTexture => blurred?.Texture;
+ 
+     public SeparableGaussianBlurPass(RenderContext context) => this.context = context;
+ 
+@@ -29,12 +31,21 @@
+         SystemRenderSubpass horizontalPass = SystemRenderSubpass.BloomHorizontalBlur,
+         SystemRenderSubpass verticalPass = SystemRenderSubpass.BloomVerticalBlur)
+     {
+-        radius = float.IsFinite(radius) ? Math.Clamp(radius, 0.25f, 4f) : 1f;
+-        resolutionScale = float.IsFinite(resolutionScale) ? Math.Clamp(resolutionScale, 0.03125f, 1f) : 1f;
+-        kernelPairs = Math.Clamp(kernelPairs, 1, 4);
++        if (!Prepare(source, resolutionScale, targetFormat))
++            return null;
++        if (!DrawHorizontal(source, radius, kernelPairs, marker, horizontalPass) ||
++            !DrawVertical(radius, kernelPairs, marker, verticalPass))
++            return null;
++        return blurred!.Texture;
++    }
++
++    public bool Prepare(Texture2D source, float resolutionScale, SurfaceFormat targetFormat)
++    {
++        resolutionScale = float.IsFinite(resolutionScale)
++            ? Math.Clamp(resolutionScale, 0.03125f, 1f)
++            : 1f;
+         if (source.Width <= 0 || source.Height <= 0)
+-            return null;
+-
++            return false;
+         // Sampling a full-resolution source into smaller targets gives callers
+         // a controllable quality/performance trade-off without another pass.
+         var targetWidth = Math.Max(1, (int)MathF.Round(source.Width * resolutionScale));
+@@ -42,7 +53,7 @@
+         if (failed && (width != targetWidth || height != targetHeight || format != targetFormat))
+             failed = false;
+         if (failed)
+-            return null;
++            return false;
+ 
+         if (width != targetWidth || height != targetHeight || format != targetFormat ||
+             horizontal == null || blurred == null)
+@@ -61,26 +72,56 @@
+                 DisposeTargets();
+                 failed = true;
+                 FLLog.Warning("Graphics", $"Gaussian blur targets are unavailable; continuing without blur. {ex.Message}");
+-                return null;
++                return false;
+             }
+         }
++        return true;
++    }
+ 
++    public bool DrawHorizontal(Texture2D source, float radius, int kernelPairs,
++        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
++        SystemRenderSubpass pass = SystemRenderSubpass.BloomHorizontalBlur)
++    {
++        if (failed || horizontal == null || blurred == null || source.Width <= 0)
++            return false;
++        radius = float.IsFinite(radius) ? Math.Clamp(radius, 0.25f, 4f) : 1f;
++        kernelPairs = Math.Clamp(kernelPairs, 1, 4);
+         try
+         {
+             Draw(source, horizontal!, new Vector4(1f / source.Width, 0f, radius, kernelPairs),
+-                horizontalPass, marker);
+-            Draw(horizontal!.Texture, blurred!, new Vector4(0f, 1f / height, radius, kernelPairs),
+-                verticalPass, marker);
++                pass, marker);
++            return true;
+         }
+         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+         {
+             DisposeTargets();
+             failed = true;
+             FLLog.Warning("Graphics", $"Gaussian blur failed; continuing without blur. {ex.Message}");
+-            return null;
++            return false;
+         }
++    }
+ 
+-        return blurred!.Texture;
++    public bool DrawVertical(float radius, int kernelPairs,
++        Action<SystemRenderSubpass, SystemRenderSubpassEvent>? marker,
++        SystemRenderSubpass pass = SystemRenderSubpass.BloomVerticalBlur)
++    {
++        if (failed || horizontal == null || blurred == null)
++            return false;
++        radius = float.IsFinite(radius) ? Math.Clamp(radius, 0.25f, 4f) : 1f;
++        kernelPairs = Math.Clamp(kernelPairs, 1, 4);
++        try
++        {
++            Draw(horizontal.Texture, blurred, new Vector4(0f, 1f / height, radius, kernelPairs),
++                pass, marker);
++            return true;
++        }
++        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
++        {
++            DisposeTargets();
++            failed = true;
++            FLLog.Warning("Graphics", $"Gaussian blur failed; continuing without blur. {ex.Message}");
++            return false;
++        }
+     }
+ 
+     private void Draw(Texture2D source, RenderTarget2D target, Vector4 parameters,
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessPipeline.cs
+@@ -47,7 +47,8 @@
+ internal interface IFrameGraphPostProcessPass
+ {
+     int AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
+-        Action clearContext, bool clearOnSuccess, int priorityBase, string namePrefix);
++        Action<PostProcessContext> updateContext, Action clearContext, bool clearOnSuccess,
++        int priorityBase, string namePrefix);
+ }
+ 
+ /// <summary>Runs enabled scene post-processing and final antialiasing stages in dependency order.</summary>
+diff --git a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+--- a/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
++++ b/src/LibreLancer.Base/Graphics/PostProcessExecutionPlan.cs
+@@ -188,6 +188,7 @@
+             {
+                 nextPriority = expanded.AddToFrameGraph(graph,
+                     () => runtimeContext.Value,
++                    context => runtimeContext.Value = context,
+                     () => runtimeContext.Value = default,
+                     isLast,
+                     nextPriority,
+diff --git a/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs b/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
+--- a/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
++++ b/src/LibreLancer.Base/Graphics/SmaaPostProcessPass.cs
+@@ -34,10 +34,12 @@
+     }
+ 
+     public int AddToFrameGraph(SystemRenderPassGraph graph, Func<PostProcessContext> contextFactory,
+-        Action clearContext, bool clearOnSuccess, int priorityBase, string namePrefix)
++        Action<PostProcessContext> updateContext, Action clearContext, bool clearOnSuccess,
++        int priorityBase, string namePrefix)
+     {
+         ArgumentNullException.ThrowIfNull(graph);
+         ArgumentNullException.ThrowIfNull(contextFactory);
++        ArgumentNullException.ThrowIfNull(updateContext);
+         ArgumentNullException.ThrowIfNull(clearContext);
+         ArgumentException.ThrowIfNullOrWhiteSpace(namePrefix);
+ 
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -176,6 +176,46 @@
+             "SMAA blend weights",
+             "SMAA neighborhood blend"
+         }, order);
++    }
++
++    [Fact]
++    public void BloomSubpassesCompileBeforeTheirConsumersAndToneMap()
++    {
++        var graph = new SystemRenderPassGraph();
++        var order = new System.Collections.Generic.List<string>();
++        var passes = new[]
++        {
++            SystemRenderSubpass.BloomExtract,
++            SystemRenderSubpass.BloomWideVerticalBlur,
++            SystemRenderSubpass.BloomWideHorizontalBlur,
++            SystemRenderSubpass.BloomMediumVerticalBlur,
++            SystemRenderSubpass.BloomMediumHorizontalBlur,
++            SystemRenderSubpass.BloomVerticalBlur,
++            SystemRenderSubpass.BloomHorizontalBlur,
++            SystemRenderSubpass.ToneMap
++        };
++
++        for (var i = 0; i < passes.Length; i++)
++        {
++            var descriptor = SystemRenderPasses.GetSubpass(passes[i]);
++            graph.AddResourceAction(descriptor.Name, () => order.Add(descriptor.Name),
++                descriptor.Reads, descriptor.Writes, descriptor.OptionalReads,
++                descriptor.Writes, i);
++        }
++
++        graph.Execute(SystemRenderResource.PostProcessColor);
++
++        Assert.True(order.IndexOf("Bloom extraction") < order.IndexOf("Bloom horizontal blur"));
++        Assert.True(order.IndexOf("Bloom extraction") < order.IndexOf("Bloom medium horizontal blur"));
++        Assert.True(order.IndexOf("Bloom extraction") < order.IndexOf("Bloom wide horizontal blur"));
++        Assert.True(order.IndexOf("Bloom horizontal blur") < order.IndexOf("Bloom vertical blur"));
++        Assert.True(order.IndexOf("Bloom medium horizontal blur") <
++                    order.IndexOf("Bloom medium vertical blur"));
++        Assert.True(order.IndexOf("Bloom wide horizontal blur") <
++                    order.IndexOf("Bloom wide vertical blur"));
++        Assert.True(order.IndexOf("Bloom vertical blur") < order.IndexOf("Tone map"));
++        Assert.True(order.IndexOf("Bloom medium vertical blur") < order.IndexOf("Tone map"));
++        Assert.True(order.IndexOf("Bloom wide vertical blur") < order.IndexOf("Tone map"));
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -115,14 +115,16 @@
+ possible alias only when both resources are renderer-owned, unconditional,
+ have identical declared allocation requirements, and their intervals do not
+ overlap. This is analysis only: it neither allocates nor binds GPU targets.
+-The still-grouped Bloom stage has one conservative stage-level interval, so
+-its extraction and blur temporaries cannot yet be independently scheduled or
+-reused.
++Patch 2704 expands Bloom extraction and all three horizontal/vertical blur
++pairs into separate graph actions, followed by runtime output publication.
++Their texture dependencies now contribute individual intervals. Optional
++allocation and failure behavior remains conditional, so those resources are
++not alias candidates under the current conservative rule.
+ 
+ This is an allocation contract inventory, not a resolved allocation plan.
+-Detailed mip/layer views, Bloom's nested subpass schedule, conditional lifetime
+-bounds, synchronization, backend format resolution, and GPU retirement are
+-still outstanding. The analysis does not enable resource aliasing.
++Detailed mip/layer views, conditional lifetime bounds, synchronization,
++backend format resolution, and GPU retirement are still outstanding. The
++analysis does not enable resource aliasing.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. No resource aliasing or backend execution is claimed by this audit.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -581,10 +581,12 @@
+    konservative Alias-Kandidaten nur für identische Anforderungen ohne
+    Überlappung. Optionale und externe Ressourcen bleiben ausgeschlossen.
+    Das ist eine Analyse; Targets werden weiter von ihren bisherigen Besitzern
+-   angelegt. Bloom-Extraktion und sechs Blur-Richtungen sind weiterhin eine
+-   gruppierte Stage, ihre Einzelintervalle fehlen. Mip-/Layerbereiche,
+-   Synchronisierung, Backend-Ausführung und GPU-Freigabe sind ebenfalls offen;
+-   Aliasing wird noch nicht genutzt.
++   angelegt. Patch 2704 erweitert den Graph um Bloom-Extraktion, die drei
++   horizontalen und vertikalen Blur-Paare sowie die Laufzeitveröffentlichung
++   ihrer Ausgaben. Die Abhängigkeitstests prüfen die Reihenfolge bis Tone Map.
++   Optionale Bloom-Ziele bleiben aus Alias-Kandidaten ausgeschlossen.
++   Mip-/Layerbereiche, Synchronisierung, Backend-Ausführung und GPU-Freigabe
++   sind weiterhin offen; Aliasing wird noch nicht genutzt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung und Ressourcen-Fehlerwiederherstellung bleiben offen.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 540 Client entries, five Protocol patches and two
++The active series contains 541 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -638,3 +638,4 @@
+ | 2701 | Schedule post-process stages in the SystemRenderer frame graph |
+ | 2702 | Schedule SMAA GPU subpasses as individual frame-graph actions |
+ | 2703 | Analyze conservative render-resource lifetimes and alias candidates |
++| 2704 | Schedule Bloom extraction and blur subpasses in the frame graph |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -546,3 +546,4 @@
+ client 2701-schedule-postprocess-stages-in-system-renderer-frame-graph.patch
+ client 2702-schedule-smaa-gpu-subpasses-as-frame-graph-actions.patch
+ client 2703-analyze-render-resource-lifetimes.patch
++client 2704-schedule-bloom-subpasses-as-frame-graph-actions.patch

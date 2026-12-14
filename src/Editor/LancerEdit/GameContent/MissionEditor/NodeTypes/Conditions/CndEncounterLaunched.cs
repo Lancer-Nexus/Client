@@ -24,7 +24,12 @@ public class CndEncounterLaunched : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Encounter", undoBuffer, () => ref Data.Encounter);
+        if (Controls.BeginEditorTable("OnEncounterLaunchedFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Encounter", undoBuffer, () => ref Data.Encounter, gameData.Encounters.Archetypes);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

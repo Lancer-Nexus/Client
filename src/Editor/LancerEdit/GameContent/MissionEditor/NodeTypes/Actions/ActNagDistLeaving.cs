@@ -68,6 +68,8 @@ public sealed class ActNagDistLeaving : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActNagDistLeavingFields", ImGui.GetContentRegionAvail().X))
+        {
         Controls.InputTextIdUndo("Nickname", undoBuffer, () => ref Data.Nickname);
         Controls.InputTextIdUndo("NagFrom", undoBuffer, () => ref Data.NagFrom);
         Controls.IdsInputStringUndo("Mission Fail IDS", gameData, popup, undoBuffer,
@@ -79,9 +81,11 @@ public sealed class ActNagDistLeaving : NodeTriggerEntry
         if(ImGui.RadioButton("Use Position", !isObject) && isObject)
             undoBuffer.Commit(new SetPointAction(this));
         if (isObject)
-            Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsWithPlayer);
         else
             Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

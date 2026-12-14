@@ -44,7 +44,7 @@ namespace LancerEdit
                 teximportprev = null;
             }
 
-            var src = TextureImport.OpenBuffer(File.ReadAllBytes(filename), win.RenderContext);
+            var src = TextureImport.OpenBuffer(SDLIOStream.ReadAllBytes(filename), win.RenderContext);
             if (src.IsError)
             {
                 win.ErrorDialog(src.AllMessages());
@@ -106,7 +106,7 @@ namespace LancerEdit
                             {
                                 var node = new LUtfNode() { Children = new List<LUtfNode>()};
                                 node.Children.Add(new LUtfNode()
-                                    {Name = "MIPS", Parent = node, Data = File.ReadAllBytes(texFilename)});
+                                    {Name = "MIPS", Parent = node, Data = SDLIOStream.ReadAllBytes(texFilename)});
                                 utf = UiIconGenerator.Generate(iconName, node, teximportprev.Format == SurfaceFormat.Dxt5);
                             }
                             else

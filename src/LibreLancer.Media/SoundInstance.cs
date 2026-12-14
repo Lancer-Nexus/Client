@@ -39,14 +39,23 @@ public class SoundInstance
     internal SourceProperties SetProperties;
     internal bool Active;
     internal bool Looping;
+    internal volatile bool PlayingOnSDL3;
+    internal volatile int SDL3QueuedBytes;
+    internal double SDL3RemainingDuration;
     internal double StartTime;
     internal int Source = -1;
     internal uint Buffer;
-    internal SoundData Data;
+    // Only accessed by audio thread
+    internal SoundData.SoundDataRef? CurrentReference;
+    internal double Duration => data.Duration;
+
+    // Read-only view for the SDL3 path, which takes its own SoundDataRef.
+    internal SoundData SoundData => data;
 
     public volatile bool Playing = false;
 
     private readonly AudioManager man;
+    private SoundData data;
 
     public int Priority = 0;
     public SoundCategory Category { get; private set; }
@@ -55,7 +64,7 @@ public class SoundInstance
     internal SoundInstance(AudioManager manager, SoundData data, SoundCategory category)
     {
         man = manager;
-        Data = data;
+        this.data = data;
         Category = category;
         SetProperties.DefaultValues();
     }
@@ -82,7 +91,7 @@ public class SoundInstance
 
     public void Play(bool loop = false, float timeOffset = 0)
     {
-        if(Data.Disposed)
+        if(data.Disposed)
         {
             throw new ObjectDisposedException("SoundInstance.Data");
         }
@@ -92,6 +101,7 @@ public class SoundInstance
         {
             Type = AudioEvent.Play,
             Instance = this,
+            DataRef = data.Acquire(),
             Data = new(timeOffset, loop ? 1f : 0f, 0f)
         });
     }

@@ -31,6 +31,12 @@ namespace LibreLancer.Interface
                     case ChatCategory.Console: return "Console->";
                     case ChatCategory.Local: return "Local->";
                     case ChatCategory.System: return "System->";
+                    case ChatCategory.World: return "World->";
+                    case ChatCategory.Region: return "Region->";
+                    case ChatCategory.Guild: return "Guild->";
+                    case ChatCategory.Alliance: return "Alliance->";
+                    case ChatCategory.Party: return "Party->";
+                    case ChatCategory.Whisper: return "Whisper (/w or /r)->";
                     default: return ">";
                 }
             }
@@ -40,6 +46,14 @@ namespace LibreLancer.Interface
         {
             get => editBase.Text;
             set => editBase.Text = value;
+        }
+
+        public void WhisperTo(long characterId)
+        {
+            if (characterId <= 0) return;
+            Category = ChatCategory.Whisper;
+            CurrentText = $"/w {characterId} " + CurrentText;
+            Visible = true;
         }
 
         public int MaxChars = 160;

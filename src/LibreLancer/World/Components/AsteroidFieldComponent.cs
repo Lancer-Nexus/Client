@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using BepuUtilities.Collections;
+using LibreLancer.Client.Components;
 using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Physics;
@@ -25,6 +26,8 @@ namespace LibreLancer.World.Components
         private readonly StaticAsteroid[] mines;
         private readonly Dictionary<Vector3, float> mineRechargeTimes = new();
         private readonly Random random = new();
+        private const double UpdateInterval = 0.2;
+        private double updateAccumulator;
 
         public AsteroidFieldComponent(AsteroidField field, ResourceManager res, GameObject parent) : base(parent)
         {
@@ -51,11 +54,6 @@ namespace LibreLancer.World.Components
         }
 
         private readonly float activateDist;
-
-        private AsteroidExclusionZone? GetExclusionZone(Vector3 pt)
-        {
-            return Field.ExclusionZones.FirstOrDefault(f => f.Zone?.ContainsPoint(pt) ?? false);
-        }
 
         private PhysicsWorld? phys;
 
@@ -182,6 +180,15 @@ namespace LibreLancer.World.Components
                 return;
             }
 
+            updateAccumulator += time;
+            if (updateAccumulator < UpdateInterval)
+            {
+                return;
+            }
+
+            time = updateAccumulator;
+            updateAccumulator = 0;
+
             foreach (var key in mineRechargeTimes.Keys.ToArray())
             {
                 var rechargeTime = mineRechargeTimes[key] - (float) time;
@@ -205,6 +212,13 @@ namespace LibreLancer.World.Components
 
             foreach (var pobj in phys.DynamicObjects)
             {
+                if (world.Server == null &&
+                    (pobj.Tag is not GameObject clientObject ||
+                     !clientObject.TryGetComponent<CLocalPlayerComponent>(out _)))
+                {
+                    continue;
+                }
+
                 var pos = pobj.Position;
                 if (Vector3.DistanceSquared(Field.Zone!.Position, pos) > activateDist)
                 {
@@ -216,7 +230,7 @@ namespace LibreLancer.World.Components
                     go.TryGetComponent<SPlayerComponent>(out _))
                 {
                     if (Field.Zone.ContainsPoint(pos) &&
-                        GetExclusionZone(pos) == null)
+                        !AsteroidFieldShared.IsDynamicAsteroidExcluded(pos, Field.ExclusionZones))
                     {
                         players.Add(go);
                     }
@@ -360,12 +374,9 @@ namespace LibreLancer.World.Components
                                 continue;
                             }
 
-                            if (!AsteroidFieldShared.CubeExists(center, Field.EmptyCubeFrequency, out var tval))
-                            {
-                                continue;
-                            }
-
-                            if (GetExclusionZone(center) != null)
+                            if (!AsteroidFieldShared.TryGetEmptyCubeFrequency(
+                                    center, Field.EmptyCubeFrequency, Field.ExclusionZones, out var emptyFrequency) ||
+                                !AsteroidFieldShared.CubeExists(center, emptyFrequency, out var tval))
                             {
                                 continue;
                             }
@@ -424,7 +435,7 @@ namespace LibreLancer.World.Components
             {
                 var spawnGroup = GetSpawnID(index, p);
                 int spawnCount = spawnCounts.GetValueOrDefault(spawnGroup);
-                var pos = p.LocalTransform.Position;
+                var pos = p.Transform.Position;
                 while(spawnCount < asteroids.Count)
                 {
                     spawnCount++;
@@ -505,7 +516,7 @@ namespace LibreLancer.World.Components
                 if (other?.Tag is GameObject g && g.TryGetComponent<SHealthComponent>(out var health))
                 {
                     health.DamageExplosion(explosion.HullDamage, explosion.EnergyDamage, null, minePosition,
-                        explosion.Radius);
+                        explosion.Radius, world);
                 }
             }
         }

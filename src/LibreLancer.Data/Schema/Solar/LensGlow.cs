@@ -16,9 +16,9 @@ public partial class LensGlow
     public string? Shape;
     [Entry("radius_scale")]
     public int RadiusScale;
-    [Entry("inner_color")]
+    [Entry("inner_color", FloatColor = true)]
     public Color3f InnerColor;
-    [Entry("outer_color")]
+    [Entry("outer_color", FloatColor = true)]
     public Color3f OuterColor;
     [Entry("glow_fade_in_seconds")]
     public float GlowFadeInSeconds;

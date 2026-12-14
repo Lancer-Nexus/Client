@@ -1,0 +1,145 @@
+diff --git a/src/LibreLancer.Base/Shaders/SDLGPUSmoke.vert.hlsl b/src/LibreLancer.Base/Shaders/SDLGPUSmoke.vert.hlsl
+--- a/src/LibreLancer.Base/Shaders/SDLGPUSmoke.vert.hlsl
++++ b/src/LibreLancer.Base/Shaders/SDLGPUSmoke.vert.hlsl
+@@ -2,7 +2,7 @@
+ {
+     [[vk::location(0)]] float3 position : TEXCOORD0;
+     [[vk::location(1)]] float3 normal : TEXCOORD1;
+-    [[vk::location(2)]] float2 uv : TEXCOORD2;
++    [[vk::location(3)]] float2 uv : TEXCOORD2;
+ };
+ 
+ struct Output
+diff --git a/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+--- a/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+@@ -7,18 +7,19 @@
+ substantially brighter ACES-mapped result. A temporary raw-sample shader
+ diagnostic returned `(20,82,158,255)`, matching the HDR target's clear color
+ `(0.08,0.32,0.62)` instead of its rendered center. The production shader was
+-restored after this diagnostic. A subsequent clear-versus-geometry A/B narrows
+-the issue: sampling a bright RGBA16F clear through the same copy pass succeeds,
+-while the geometry-written source fails. See
++restored after this diagnostic. The clear-versus-geometry A/B showed that
++sampling a bright RGBA16F clear worked while the geometry case failed. The
++cause was a mismatched vertex input location: the copy vertex shader read UV at
++location 2, but the FVF layout puts `Texture1` at location 3. Correcting the
++location restored the expected center pixel. See
+ [HDR target clear/draw A/B](sdl-gpu-hdr-copy-ab-20261101.md).
+ 
+ The investigation also found overlapping CPU readback ranges: the 8-byte
+ RGBA16F sample occupied offsets 40–47 while the RGBA8 fixture probe started at
+ 44. The fixture probe now starts at offset 48, and the corrected HDR value above
+-was captured after that fix. This repaired the diagnostic data but did not fix
+-the render-target-to-sampler result. The remaining issue is isolated to the
+-HDR-target sampling transition, source draw, or sampling coordinates; no fix is
+-claimed.
++was captured after that fix. The independent UV-location correction fixes the
++copy result; together the two changes make the HDR readback accurate and sample
++the rendered center.
+ 
+ Commands:
+ 
+@@ -30,6 +31,5 @@
+   dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
+ ```
+ 
+-The default command reproduces the HDR center mismatch. The second command
+-passes using the uploaded RGBA fixture as the copy shader source. Both runs use
+-synthetic data without NAP assets.
++The default command now passes with the expected HDR center. The fixture
++control also passes. Both runs use synthetic data without NAP assets.
+diff --git a/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md b/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md
+--- a/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md
+@@ -8,6 +8,16 @@
+ |---|---:|---:|---|
+ | Clear only (`LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL=1`) | `(1.600,1.199,1.773,1.000)` | `(226,214,230,255)` | Pass |
+ | Production smoke geometry | `(1.600,1.199,1.774,1.000)` | `(23,118,174,255)` | Fails expected `(226,214,230,255)` |
++
++## Fix
++
++The copy shader's UV input was declared at vertex location 2, but the
++Freelancer FVF declaration assigns `Texture1` to location 3. SDL_GPU therefore
++received the default `(0,0)` UV and sampled the HDR target's clear corner. The
++uniform fixture control concealed this because every texel contained the same
++color. `SDLGPUSmoke.vert.hlsl` now reads UV at location 3. With the production
++copy shader restored, the ordinary draw smoke reads the expected center
++`(226,214,230,255)` and exits successfully.
+ 
+ The clear-only run proves the RGBA16F sample, combined descriptor, copy shader,
+ ACES conversion and readback work in this setup. The failure depends on the
+@@ -27,5 +37,6 @@
+   dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
+ ```
+ 
+-The clear-only command exits successfully. The ordinary command reproduces the
+-center mismatch. Both runs use synthetic data and no NAP archive.
++The clear-only command and post-fix ordinary command both exit successfully.
++The table records the pre-fix ordinary result. Both runs use synthetic data and
++no NAP archive.
+diff --git a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+@@ -39,11 +39,12 @@
+   SSAO, and tonemap shaders. Patch 2771 covers SMAA's edge, weight, and
+   neighborhood passes with per-texture samplers. The live `IRenderContext`
+   adapter and visual parity for each shader family remain open.
+-- The default HDR-source smoke still fails. Its separate probes now report
+-  scene center `(1.600,1.199,1.774,1.000)` and copied center
+-  `(23,118,174,255)`; the fixture-source control passes at `(192,172,0,255)`.
+-  The prior HDR probe overlapped the RGBA8 fixture probe and corrupted blue and
+-  alpha; that diagnostic layout is fixed, but the render-target sampling issue
+-  remains open. See [HDR copy probe](sdl-gpu-hdr-copy-probe-20261101.md).
++- The default HDR-source smoke failure was traced to the copy vertex shader
++  reading UV at location 2 while the FVF layout provides it at location 3.
++  Patch 2807 fixes the input location; the ordinary Vulkan smoke now reads the
++  expected center `(226,214,230,255)`. Patch 2805 also separates the overlapping
++  HDR/fixture readback ranges. Details:
++  [HDR copy probe](sdl-gpu-hdr-copy-probe-20261101.md) and
++  [HDR target clear/draw A/B](sdl-gpu-hdr-copy-ab-20261101.md).
+ - This is synthetic Vulkan evidence; no active NAP manifest or retail scene was
+   used for this check.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1859,16 +1859,10 @@
+ 
+ Patch 2805 corrects the SDL_GPU HDR-copy smoke's overlapping readback layout:
+ the RGBA16F center now occupies bytes 40–47 and the RGBA8 fixture starts at 48.
+-The production HDR center reads `(1.600,1.199,1.774,1.000)`, but the copy target
+-still reads `(23,118,174,255)`; an isolated raw-sample diagnostic returned the
+-HDR clear color instead. The fixture-source control passes. This narrows the
+-remaining failure to the HDR render-target sampling transition or source
+-binding, without claiming a renderer fix. See
+-[SDL_GPU HDR copy probe](evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md).
+-Patch 2806 adds a `LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL` A/B branch to the
+-synthetic smoke. A bright RGBA16F clear samples and tone-maps correctly through
+-the existing copy pass; the same expected center fails when written by the
+-source geometry. The finding narrows the outstanding defect to the source draw
+-or its interaction with the next sample pass. It does not establish a Vulkan
+-barrier defect or a renderer fix. See
+-[HDR target clear/draw A/B](evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md).
++Patch 2806 adds a clear-only source control to isolate RGBA16F sampling from
++geometry. The A/B exposed that `SDLGPUSmoke.vert.hlsl` read UV at location 2,
++while the Freelancer FVF layout places `Texture1` at location 3. Patch 2807
++corrects the input location. The normal Vulkan smoke now reads the expected
++HDR-copy center `(226,214,230,255)`; the clear-only and fixture controls also
++pass. See [HDR copy probe](evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md)
++and [HDR target clear/draw A/B](evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md).
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -741,3 +741,4 @@
+ | 2804 | Validate live SDL_GPU context presentation and screenshot readback |
+ | 2805 | Fix SDL_GPU HDR copy smoke readback probe overlap |
+ | 2806 | Add SDL_GPU HDR clear-versus-draw copy control |
++| 2807 | Match SDL_GPU smoke UV input to Freelancer FVF layout |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -649,3 +649,4 @@
+ client 2804-validate-live-sdl-gpu-context-presentation.patch
+ client 2805-fix-sdl-gpu-hdr-copy-probe-overlap.patch
+ client 2806-add-sdl-gpu-hdr-clear-draw-copy-control.patch
++client 2807-match-sdl-gpu-smoke-uv-input-to-fvf-layout.patch

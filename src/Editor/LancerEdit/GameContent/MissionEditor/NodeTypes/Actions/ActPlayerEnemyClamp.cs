@@ -25,8 +25,12 @@ public sealed class ActPlayerEnemyClamp : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputIntUndo("Min", undoBuffer, () => ref Data.Min, 1, 10, default, new(0, Data.Max));
-        Controls.InputIntUndo("Max", undoBuffer, () => ref Data.Max, 1, 10, default, new(Data.Min, 100));
+        if (Controls.BeginEditorTable("ActPlayerEnemyClampFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputIntUndo("Min", undoBuffer, () => ref Data.Min, 1, 10, default, new(0, Data.Max));
+            Controls.InputIntUndo("Max", undoBuffer, () => ref Data.Max, 1, 10, default, new(Data.Min, 100));
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

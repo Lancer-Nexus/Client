@@ -1,0 +1,167 @@
+diff --git a/docs/evidence/renderer/opengl-shadow-texture-slot-binding-20261024.md b/docs/evidence/renderer/opengl-shadow-texture-slot-binding-20261024.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/opengl-shadow-texture-slot-binding-20261024.md
+@@ -0,0 +1,20 @@
++# OpenGL shadow texture slot binding — 2026-10-24
++
++## Fix
++
++`GLRenderContext.SetTextureSlot` now keeps the highest pending texture slot with `Math.Max`. `BasicMaterial` installs the shadow atlas at slot 6 before binding lower-numbered material textures; the old assignment replaced the high-water mark and skipped slot 6 during OpenGL state application. The draw could therefore sample a stale texture from slot 6.
++
++## Runtime evidence
++
++The QA captures use the active NAP snapshot under `Data/NAP/QA/renderer-alpha-shadow-20261023`; the launch script verifies the active manifest before starting and the stage/application hashes match for the runtime assemblies.
++
++- Before the fix, the same-session receiver comparison showed a zero direct sample for station pixels whose projected UVs addressed atlas depths around 0.75.
++- After the fix, in the same-session capture, 90.9% of 4,582 sampled station-region pixels were within 0.02 of the depth-atlas readback. The mean absolute depth error was 0.016; remaining differences are concentrated at changing/edge pixels in the consecutive captures.
++- In normal rendering, the paused ON/OFF pair changed 350 station-region pixels, compared with 118 pixels between repeated ON captures. The crossbar ROI changed 72 pixels ON/OFF versus 12 pixels between repeated ON captures. This supports an actual shadow contribution beyond the capture-to-capture variation.
++- The final ON frame returned to the initial ON appearance within the small repeated-frame variation.
++
++Capture scripts, screenshots, atlas binaries/metadata, active-manifest verifications, and hash records are kept under `Data/NAP/QA/renderer-alpha-shadow-20261023/`, with stems `li01-shadow-same-session-diagnostic-2554` and `li01-shadow-direct-same-session-2554`.
++
++## Build and tests
++
++`./build.sh Test` passed: 1,085 passed, 0 failed, with editor scripts compiled. `./build.sh BuildEngine` succeeded and validated all publish outputs.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 536 Client patches and two native patches. Each
++The active series contains 537 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -471,3 +471,4 @@
+ | 2548 | Reserve a shader light slot for the active directional shadow light |
+ | 2549 | Capture paused shadow ON/OFF/ON frames in one runtime session |
+ | 2550 | Keep pixel lighting independent of shadow-map availability |
++| 2551 | Diagnose shadow receiver samples and fix OpenGL shadow texture binding |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -537,3 +537,4 @@
+ client 2548-reserve-shadow-light-in-material-selection.patch
+ client 2549-capture-paused-shadow-ab-in-one-session.patch
+ client 2550-keep-pixel-lighting-independent-of-shadow-map.patch
++client 2551-shadow-receiver-diagnostics-and-gl-texture-binding.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLRenderContext.cs
+@@ -286,7 +286,7 @@
+     public void SetTextureSlot(int slot, Texture? texture)
+     {
+         textures[slot] = texture?.Backing as GLTexture;
+-        lastTextureApply = slot;
++        lastTextureApply = Math.Max(lastTextureApply, slot);
+     }
+ 
+     public void SetSamplerState(int slot, SamplerState state)
+diff --git a/src/LibreLancer/FreelancerGame.cs b/src/LibreLancer/FreelancerGame.cs
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -25,6 +25,8 @@
+     {
+ 		private static readonly string? shadowAbCapturePrefix =
+ 			Environment.GetEnvironmentVariable("LANCER_CAPTURE_SHADOW_AB_PREFIX");
++		private static readonly bool shadowAbDebugSequence =
++			Environment.GetEnvironmentVariable("LANCER_SHADOW_AB_DEBUG_SEQUENCE") == "1";
+ 		public GameDataManager GameData = null!;
+         public DebugView Debug = null!;
+         public UiContext Ui = null!;
+@@ -247,6 +249,14 @@
+ 				Config.Settings.RenderShadows = false;
+ 			else if (shadowAbReady && shadowAbCaptureStage == 4)
+ 				Config.Settings.RenderShadows = shadowAbOriginalShadows;
++			if (shadowAbReady && shadowAbDebugSequence)
++			{
++				var visualizeCoordinates = shadowAbCaptureStage is 0 or 4;
++				RenderMaterial.VisualizeShadowCoordinates = visualizeCoordinates;
++				RenderMaterial.VisualizeShadowComparison = shadowAbCaptureStage == 1;
++				RenderMaterial.VisualizeShadowReceiverDepth = false;
++				RenderMaterial.VisualizeShadowVisibility = false;
++			}
+ 			if (drawnState != null)
+ 				drawnState.Draw (elapsed);
+             Typewriter.Render();
+diff --git a/src/LibreLancer/Render/Materials/BasicMaterial.cs b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+--- a/src/LibreLancer/Render/Materials/BasicMaterial.cs
++++ b/src/LibreLancer/Render/Materials/BasicMaterial.cs
+@@ -376,7 +376,8 @@
+             {
+                 previousShadowTexture = rstate.Textures[6];
+                 previousShadowSampler = rstate.Samplers[6];
+-                SetShadowParameters(shader, rstate, VisualizeShadowReceiverDepth ? 3f :
++                SetShadowParameters(shader, rstate, VisualizeShadowComparison ? 4f :
++                    VisualizeShadowReceiverDepth ? 3f :
+                     VisualizeShadowCoordinates ? 2f :
+                     VisualizeShadowVisibility ? 1f : 0f);
+                 shadowTextureBound = true;
+@@ -578,6 +579,9 @@
+             var shadowLightPacked = IsShadowLightInPackedSelection(ref lighting);
+             FLLog.Info("Graphics", $"Shadow receiver variant: family={shaderFamily}; material={Type}; " +
+                                     $"diffuse={DtSampler}; vertex={vertexType.GetType().Name}; " +
++                                    $"vertexLighting={VertexLighting}; " +
++                                    $"shadowVisibilityDebug={VisualizeShadowVisibility}; " +
++                                    $"shadowComparisonDebug={VisualizeShadowComparison}; " +
+                                     $"shadowLightPacked={shadowLightPacked}; " +
+                                     $"source={RenderMaterial.ShadowLight?.SourceNickname ?? "<unnamed>"}");
+         }
+diff --git a/src/LibreLancer/Render/RenderMaterial.cs b/src/LibreLancer/Render/RenderMaterial.cs
+--- a/src/LibreLancer/Render/RenderMaterial.cs
++++ b/src/LibreLancer/Render/RenderMaterial.cs
+@@ -35,6 +35,8 @@
+             Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_COORDINATES") == "1";
+         public static bool VisualizeShadowReceiverDepth =
+             Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_RECEIVER_DEPTH") == "1";
++        public static bool VisualizeShadowComparison =
++            Environment.GetEnvironmentVariable("LANCER_VISUALIZE_SHADOW_COMPARISON") == "1";
+         public static Texture2D? ParticleSceneDepthTexture;
+         public static float ParticleSoftness;
+         public static Vector2 ParticleSceneDepthViewportOrigin;
+diff --git a/src/LibreLancer/Shaders/PBR.frag.hlsl b/src/LibreLancer/Shaders/PBR.frag.hlsl
+--- a/src/LibreLancer/Shaders/PBR.frag.hlsl
++++ b/src/LibreLancer/Shaders/PBR.frag.hlsl
+@@ -238,6 +238,11 @@
+     }
+     float4 baseTexture = SRGBToLinearOutput(DtTexture.Sample(DtSampler, baseUv));
+ #ifdef SHADOWMAP
++    if (ShadowDebugVisibility > 3.5)
++    {
++        float3 comparison = DirectionalShadowComparison(input.worldPosition);
++        return float4(ToDisplayOutput(float4(comparison, 1.0)).rgb, baseTexture.a);
++    }
+     if (ShadowDebugVisibility > 2.5)
+     {
+         float3 projectedSample = DirectionalShadowReceiverSample(input.worldPosition);
+diff --git a/src/LibreLancer/Shaders/includes/Lighting.hlsl b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+--- a/src/LibreLancer/Shaders/includes/Lighting.hlsl
++++ b/src/LibreLancer/Shaders/includes/Lighting.hlsl
+@@ -137,6 +137,13 @@
+     float receiverDepth = ShadowZeroToOneClipDepth > 0.5 ? ndc.z * 0.5 + 0.5 : ndc.z;
+     return float3(atlasUv, receiverDepth);
+ }
++
++float3 DirectionalShadowComparison(float3 worldPosition)
++{
++    float3 receiver = DirectionalShadowReceiverSample(worldPosition);
++    float depth = ShadowDepthTexture.SampleLevel(ShadowDepthSampler, receiver.xy, 0);
++    return float3(DirectionalShadowVisibility(worldPosition), receiver.z, depth);
++}
+ #endif
+ 
+ 
+@@ -301,6 +308,11 @@
+     if (UseLighting <= 0)
+         return dc * tex;
+ #ifdef SHADOWMAP
++    if (ShadowDebugVisibility > 3.5)
++    {
++        float3 comparison = DirectionalShadowComparison(position);
++        return float4(ToDisplayOutput(float4(comparison, 1.0)).rgb, tex.a);
++    }
+     if (ShadowDebugVisibility > 2.5)
+     {
+         float3 projectedSample = DirectionalShadowReceiverSample(position);

@@ -23,7 +23,7 @@ namespace LibreLancer.Server
     public sealed record TransferSnapshotImportRecord(
         Guid TransferId, Guid AccountId, long CharacterId, string SourceInstanceId,
         string TargetInstanceId, string TargetSystemId, long LeaseVersion, string TicketHash,
-        string? SnapshotHash, bool Imported);
+        string? SnapshotHash, bool Imported, Guid? SessionId = null);
 
     public class DatabaseCharacter
     {
@@ -282,16 +282,16 @@ namespace LibreLancer.Server
 
         }
 
-        public void DeleteCharacter(long characterId)
-        {
+        public Task<bool> DeleteCharacterAsync(long characterId) =>
             Run(async () =>
             {
                 await using var ctx = CreateDbContext();
-                var ch = ctx.Characters.First(x => x.Id == characterId);
+                var ch = await ctx.Characters.FirstOrDefaultAsync(x => x.Id == characterId);
+                if (ch == null) return false;
                 ctx.Characters.Remove(ch);
                 await ctx.SaveChangesAsync();
+                return true;
             });
-        }
 
         public bool NameInUse(string name)
         {
@@ -339,6 +339,30 @@ namespace LibreLancer.Server
             });
         }
 
+        public Task<long> EnsureGatewayCharacterCacheAsync(Guid playerGuid, string characterName,
+            Action<Character> fillCharacter) =>
+            Run(async () =>
+            {
+                await using var ctx = CreateDbContext();
+                var existingId = await ctx.Characters
+                    .Where(character => character.Account.AccountIdentifier == playerGuid &&
+                                        character.Name == characterName)
+                    .Select(character => (long?)character.Id)
+                    .FirstOrDefaultAsync();
+                if (existingId.HasValue) return existingId.Value;
+                var account = await ctx.Accounts.FirstAsync(value => value.AccountIdentifier == playerGuid);
+                var character = new Character
+                {
+                    Account = account,
+                    UpdateDate = DateTime.UtcNow,
+                    CreationDate = DateTime.UtcNow
+                };
+                fillCharacter(character);
+                ctx.Characters.Add(character);
+                await ctx.SaveChangesAsync();
+                return character.Id;
+            });
+
         public Task<TransferSnapshotImportRecord?> GetTransferSnapshotImportAsync(Guid transferId) =>
             Run(async () =>
             {
@@ -349,9 +373,11 @@ namespace LibreLancer.Server
             });
 
         public Task RecordTransferSnapshotImportAsync(
-            Guid transferId, Guid accountId, long characterId, string sourceInstanceId,
+            Guid transferId, Guid accountId, Guid sessionId, long characterId, string sourceInstanceId,
             string targetInstanceId, string targetSystemId, long leaseVersion, string ticketHash)
         {
+            if (sessionId == Guid.Empty)
+                throw new ArgumentException("Transfer import session ID is required.", nameof(sessionId));
             return Run(async () =>
             {
                 await using var ctx = CreateDbContext();
@@ -359,7 +385,7 @@ namespace LibreLancer.Server
                     .FirstOrDefaultAsync(x => x.TransferId == transferId);
                 if (existing != null)
                 {
-                    if (existing.AccountId != accountId || existing.CharacterId != characterId ||
+                    if (existing.AccountId != accountId || existing.SessionId != sessionId || existing.CharacterId != characterId ||
                         existing.LeaseVersion != leaseVersion ||
                         !string.Equals(existing.SourceInstanceId, sourceInstanceId, StringComparison.Ordinal) ||
                         !string.Equals(existing.TargetInstanceId, targetInstanceId, StringComparison.Ordinal) ||
@@ -373,6 +399,7 @@ namespace LibreLancer.Server
                 {
                     TransferId = transferId,
                     AccountId = accountId,
+                    SessionId = sessionId,
                     CharacterId = characterId,
                     SourceInstanceId = sourceInstanceId,
                     TargetInstanceId = targetInstanceId,
@@ -420,10 +447,11 @@ namespace LibreLancer.Server
                     .Include(x => x.VisitEntries)
                     .Include(x => x.VisitHistoryEntries)
                     .AsSplitQuery()
-                    .FirstOrDefaultAsync(x => x.Id == import.CharacterId);
+                    .FirstOrDefaultAsync(x => x.Account.AccountIdentifier == import.AccountId &&
+                        x.Name == save.Player.Name);
                 if (character == null)
                 {
-                    character = new Character { Id = import.CharacterId, Account = account };
+                    character = new Character { Account = account };
                     ctx.Characters.Add(character);
                 }
                 else if (character.Account.AccountIdentifier != import.AccountId ||
@@ -444,7 +472,7 @@ namespace LibreLancer.Server
         private static TransferSnapshotImportRecord ToImportRecord(TransferSnapshotImport record) => new(
             record.TransferId, record.AccountId, record.CharacterId, record.SourceInstanceId,
             record.TargetInstanceId, record.TargetSystemId, record.LeaseVersion, record.TicketHash,
-            record.SnapshotHash, record.Imported);
+            record.SnapshotHash, record.Imported, record.SessionId);
 
         public void Dispose()
         {

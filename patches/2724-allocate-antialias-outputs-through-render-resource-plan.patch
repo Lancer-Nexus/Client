@@ -1,0 +1,280 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -186,7 +186,13 @@
+ keeps Bloom outputs unavailable after injected allocation failure, and produces
+ all three levels at their planned extents for odd source dimensions. Native
+ OpenGL resize and allocation-failure injection for the SSAO intermediate
+-remain open.
++remain open. Patch 2724 migrates the HDR and LDR MSAA resolve targets and the
++SMAA HDR tone-map output into a framebuffer-sized allocation plan. Their
++lifetimes are kept overlapping through an explicit retention node so the two
++BGRA8 targets cannot alias while both are live. The remaining direct
++`AntialiasTarget` scene targets include an owned depth attachment and still
++need a coupled color/depth resource contract; the multisample target itself
++continues to be created by the backend's dedicated multisample API.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 560 Client entries, five Protocol patches and two
++The active series contains 561 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -658,3 +658,4 @@
+ | 2721 | Record remaining direct postprocess target allocations |
+ | 2722 | Allocate the SSAO output through the render-resource plan |
+ | 2723 | Route standalone Bloom execution through planned targets |
++| 2724 | Allocate antialias resolve and tone-map outputs through the plan |
+--- a/patches/series
++++ b/patches/series
+@@ -566,3 +566,4 @@
+ client 2721-record-remaining-direct-postprocess-target-allocations.patch
+ client 2722-allocate-ssao-output-through-render-resource-plan.patch
+ client 2723-route-standalone-bloom-through-planned-targets.patch
++client 2724-allocate-antialias-outputs-through-render-resource-plan.patch
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -44,11 +44,9 @@
+         (long)(smaa?.Texture.EstimatedTextureMemory ?? 0) +
+         (smaaResourceTargets?.EstimatedMemoryBytes ?? 0) +
+         (hdrScene?.EstimatedMemoryBytes ?? 0) +
+-        (hdrResolve?.EstimatedMemoryBytes ?? 0) +
+         (ldrScene?.EstimatedMemoryBytes ?? 0) +
+-        (ldrResolve?.EstimatedMemoryBytes ?? 0) +
++        (antialiasOutputTargets?.EstimatedMemoryBytes ?? 0) +
+         (ssaoDepthTargets?.EstimatedMemoryBytes ?? 0) +
+-        (ldrToneMapped?.EstimatedMemoryBytes ?? 0) +
+         (smaa?.DepthBuffer?.EstimatedMemoryBytes ?? 0);
+     public long EstimatedBloomPassMemoryBytes => postProcess?.BloomMemoryBytes ?? 0;
+     public long EstimatedToneMapOutputMemoryBytes => ldrToneMapped?.EstimatedMemoryBytes ?? 0;
+@@ -63,6 +61,7 @@
+     private RenderTarget2D? ldrScene;
+     private RenderTarget2D? ldrResolve;
+     private SystemRenderResourceTargetSet? ssaoDepthTargets;
++    private SystemRenderResourceTargetSet? antialiasOutputTargets;
+     private PostProcessPipeline? postProcess;
+     private SystemRenderResourceTargetSet? smaaResourceTargets;
+     private DepthBuffer? depthStencil;
+@@ -95,10 +94,6 @@
+                     AntialiasMode.MSAA8x => 8,
+                     _ => 2
+                 }, hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
+-                if (hdrOutput)
+-                    hdrResolve = ownedResources.Own(new RenderTarget2D(renderContext, width, height, null, false, SurfaceFormat.HdrBlendable));
+-                else if (ssao)
+-                    ldrResolve = ownedResources.Own(new RenderTarget2D(renderContext, width, height, null, false, SurfaceFormat.Bgra8));
+                 Target = msaa;
+             }
+             else if (mode == AntialiasMode.None)
+@@ -112,8 +107,6 @@
+             {
+                 smaa = ownedResources.Own(new RenderTarget2D(renderContext, width, height,
+                     hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
+-                if (hdrOutput)
+-                    ldrToneMapped = ownedResources.Own(new RenderTarget2D(renderContext, width, height, null, false, SurfaceFormat.Bgra8));
+                 smaaResourceTargets = ownedResources.Own(
+                     CreateSmaaResourceTargets(renderContext, width, height));
+                 smaaEdges = smaaResourceTargets.GetTarget(SystemRenderResourceId.SmaaEdges);
+@@ -121,6 +114,21 @@
+                 depthStencil = smaaResourceTargets.GetDepthBuffer(SystemRenderResourceId.SmaaDepth);
+                 Target = smaa.Target;
+             }
++            var needsHdrResolve = msaa != null && hdrOutput;
++            var needsLdrResolve = msaa != null && !hdrOutput && ssao;
++            var needsLdrToneMap = mode is >= AntialiasMode.SMAALow and <= AntialiasMode.SMAAUltra && hdrOutput;
++            if (needsHdrResolve || needsLdrResolve || needsLdrToneMap)
++            {
++                antialiasOutputTargets = ownedResources.Own(CreateAntialiasOutputTargets(
++                    renderContext, width, height, needsHdrResolve, needsLdrResolve, needsLdrToneMap));
++                if (needsHdrResolve)
++                    hdrResolve = antialiasOutputTargets.GetTarget(SystemRenderResourceId.AntialiasHdrResolveColor);
++                if (needsLdrResolve)
++                    ldrResolve = antialiasOutputTargets.GetTarget(SystemRenderResourceId.AntialiasLdrResolveColor);
++                if (needsLdrToneMap)
++                    ldrToneMapped = antialiasOutputTargets.GetTarget(
++                        SystemRenderResourceId.AntialiasToneMappedLdrColor);
++            }
+             ValidateAttachmentContracts();
+             var hasSmaa = mode is >= AntialiasMode.SMAALow and <= AntialiasMode.SMAAUltra;
+             if (hdrOutput || hasSmaa || ssao)
+@@ -146,6 +154,41 @@
+             }
+             throw;
+         }
++    }
++
++    internal static SystemRenderResourceTargetSet CreateAntialiasOutputTargets(
++        RenderContext renderContext, int width, int height,
++        bool hdrResolve, bool ldrResolve, bool ldrToneMap)
++    {
++        var graph = new SystemRenderPassGraph();
++        var priority = 0;
++        if (hdrResolve)
++            graph.AddResourceAction("HDR MSAA resolve target", static () => { },
++                SystemRenderResource.None, SystemRenderResource.AntialiasHdrResolveColor,
++                SystemRenderResource.None, SystemRenderResource.None, priority++);
++        if (ldrResolve)
++            graph.AddResourceAction("LDR MSAA resolve target", static () => { },
++                SystemRenderResource.None, SystemRenderResource.AntialiasLdrResolveColor,
++                SystemRenderResource.None, SystemRenderResource.None, priority++);
++        if (ldrToneMap)
++            graph.AddResourceAction("LDR tone-map target", static () => { },
++                SystemRenderResource.None, SystemRenderResource.AntialiasToneMappedLdrColor,
++                SystemRenderResource.None, SystemRenderResource.None, priority++);
++        var retainedOutputs = SystemRenderResource.None;
++        if (hdrResolve)
++            retainedOutputs |= SystemRenderResource.AntialiasHdrResolveColor;
++        if (ldrResolve)
++            retainedOutputs |= SystemRenderResource.AntialiasLdrResolveColor;
++        if (ldrToneMap)
++            retainedOutputs |= SystemRenderResource.AntialiasToneMappedLdrColor;
++        if (retainedOutputs != SystemRenderResource.None)
++            graph.AddResourceAction("Antialias output target retention", static () => { },
++                retainedOutputs, SystemRenderResource.None, SystemRenderResource.None,
++                SystemRenderResource.None, priority);
++        var allocations = SystemRenderResourceAllocationPlan.Create(
++            graph.AnalyzeResourceLifetimes(), includeConditional: true);
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents);
+     }
+ 
+     private static SystemRenderResourceTargetSet CreateSmaaResourceTargets(
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -42,7 +42,10 @@
+     FrameState = 1 << 18,
+     ResolvedSceneColor = 1 << 19,
+     PostProcessColor = 1 << 20,
+-    SsaoOutputColor = 1 << 21
++    SsaoOutputColor = 1 << 21,
++    AntialiasHdrResolveColor = 1 << 22,
++    AntialiasLdrResolveColor = 1 << 23,
++    AntialiasToneMappedLdrColor = 1 << 24
+ }
+ 
+ public enum SystemRenderTargetRole
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -67,11 +67,15 @@
+     private static bool CanBeTransient(SystemRenderResourceDescription description)
+     {
+         if (description.Owner != SystemRenderResourceOwner.Renderer ||
+-            description.Resolve != SystemRenderResourceResolveBehavior.None || description.BackingCount != 1)
++            description.Resolve is not (SystemRenderResourceResolveBehavior.None or
++                SystemRenderResourceResolveBehavior.ColorResolveDestination) ||
++            description.BackingCount != 1)
+             return false;
+ 
+         var colorTarget = description.Aspect == SystemRenderResourceAspect.Color &&
+             (description.Usage & SystemRenderResourceUsage.ColorAttachment) != 0 &&
++            description.Resolve is SystemRenderResourceResolveBehavior.None or
++                SystemRenderResourceResolveBehavior.ColorResolveDestination &&
+             description.Extent is SystemRenderResourceExtentKind.Framebuffer or
+                 SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled;
+         var sampleableDepthTarget = description.Aspect == SystemRenderResourceAspect.Depth &&
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
+@@ -164,7 +164,23 @@
+         Describe(SystemRenderResourceId.SsaoOutputColor, SystemRenderResourceOwner.Renderer,
+             SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
+             SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
+-            SystemRenderAttachmentFormat.SceneCompatibleColor, SystemRenderSampleCount.Single)
++            SystemRenderAttachmentFormat.SceneCompatibleColor, SystemRenderSampleCount.Single),
++        Describe(SystemRenderResourceId.AntialiasHdrResolveColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled |
++            SystemRenderResourceUsage.ResolveDestination,
++            SystemRenderAttachmentFormat.HdrBlendable, SystemRenderSampleCount.Single,
++            SystemRenderResourceResolveBehavior.ColorResolveDestination),
++        Describe(SystemRenderResourceId.AntialiasLdrResolveColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled |
++            SystemRenderResourceUsage.ResolveDestination,
++            SystemRenderAttachmentFormat.Bgra8, SystemRenderSampleCount.Single,
++            SystemRenderResourceResolveBehavior.ColorResolveDestination),
++        Describe(SystemRenderResourceId.AntialiasToneMappedLdrColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
++            SystemRenderAttachmentFormat.Bgra8, SystemRenderSampleCount.Single)
+     ];
+ 
+     static SystemRenderResourceMetadata()
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+@@ -26,7 +26,10 @@
+     FrameState,
+     ResolvedSceneColor,
+     PostProcessColor,
+-    SsaoOutputColor
++    SsaoOutputColor,
++    AntialiasHdrResolveColor,
++    AntialiasLdrResolveColor,
++    AntialiasToneMappedLdrColor
+ }
+ 
+ /// <summary>
+@@ -145,6 +148,9 @@
+         SystemRenderResourceId.ResolvedSceneColor => SystemRenderResource.ResolvedSceneColor,
+         SystemRenderResourceId.PostProcessColor => SystemRenderResource.PostProcessColor,
+         SystemRenderResourceId.SsaoOutputColor => SystemRenderResource.SsaoOutputColor,
++        SystemRenderResourceId.AntialiasHdrResolveColor => SystemRenderResource.AntialiasHdrResolveColor,
++        SystemRenderResourceId.AntialiasLdrResolveColor => SystemRenderResource.AntialiasLdrResolveColor,
++        SystemRenderResourceId.AntialiasToneMappedLdrColor => SystemRenderResource.AntialiasToneMappedLdrColor,
+         _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.")
+     };
+ }
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -226,7 +226,10 @@
+             throw new NotSupportedException(
+                 $"Render resource '{description.Id}' is not a color attachment allocation.");
+         if (description.Samples != SystemRenderSampleCount.Single ||
+-            description.Resolve != SystemRenderResourceResolveBehavior.None ||
++            description.Resolve is not (SystemRenderResourceResolveBehavior.None or
++                SystemRenderResourceResolveBehavior.ColorResolveDestination) ||
++            (description.Resolve == SystemRenderResourceResolveBehavior.ColorResolveDestination &&
++                (description.Usage & SystemRenderResourceUsage.ResolveDestination) == 0) ||
+             description.BackingCount != 1)
+             throw new NotSupportedException(
+                 $"Render resource '{description.Id}' requires unsupported sample or resolve behavior.");
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -460,6 +460,33 @@
+         Assert.True(target.SsaoDepthTarget.HasDepth);
+         Assert.Null(target.SsaoDepthTarget.DepthBuffer);
+         Assert.True(target.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void AntialiasResolveAndToneMapTargetsUseResourcePlan()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var targets = AntialiasTarget.CreateAntialiasOutputTargets(
++            context, 1279, 719, hdrResolve: true, ldrResolve: true, ldrToneMap: true);
++        var hdr = targets.GetTarget(SystemRenderResourceId.AntialiasHdrResolveColor);
++        var ldr = targets.GetTarget(SystemRenderResourceId.AntialiasLdrResolveColor);
++        var toneMap = targets.GetTarget(SystemRenderResourceId.AntialiasToneMappedLdrColor);
++
++        Assert.Equal((1279, 719), (hdr.Width, hdr.Height));
++        Assert.Equal((1279, 719), (ldr.Width, ldr.Height));
++        Assert.Equal((1279, 719), (toneMap.Width, toneMap.Height));
++        Assert.Equal(SurfaceFormat.HdrBlendable, hdr.Texture.Format);
++        Assert.Equal(SurfaceFormat.Bgra8, ldr.Texture.Format);
++        Assert.Equal(SurfaceFormat.Bgra8, toneMap.Texture.Format);
++        Assert.NotSame(ldr, toneMap);
++        Assert.Equal(SystemRenderResourceResolveBehavior.ColorResolveDestination,
++            SystemRenderResourceMetadata.Get(SystemRenderResourceId.AntialiasHdrResolveColor).Resolve);
++        Assert.Equal(SystemRenderResourceResolveBehavior.ColorResolveDestination,
++            SystemRenderResourceMetadata.Get(SystemRenderResourceId.AntialiasLdrResolveColor).Resolve);
++        Assert.Null(hdr.DepthBuffer);
++        Assert.Null(ldr.DepthBuffer);
++        Assert.Null(toneMap.DepthBuffer);
++        Assert.True(targets.EstimatedMemoryBytes > 0);
+     }
+ 
+     [Theory]

@@ -1,0 +1,118 @@
+diff --git a/src/LibreLancer.Media/SDL3AudioDevice.cs b/src/LibreLancer.Media/SDL3AudioDevice.cs
+--- a/src/LibreLancer.Media/SDL3AudioDevice.cs
++++ b/src/LibreLancer.Media/SDL3AudioDevice.cs
+@@ -107,7 +107,8 @@
+             SDL3.SDL_UnbindAudioStream(stream);
+     }
+ 
+-    internal float InspectVoiceGainForSmoke(SoundInstance instance) => voices.TryGetValue(instance, out var voice)
++    internal float InspectVoiceGainForSmoke(SoundInstance instance) => instance == null
++        ? SDL3.SDL3Audio_GetAudioDeviceGain(device) : voices.TryGetValue(instance, out var voice)
+         ? SDL3.SDL_GetAudioStreamGain(voice.LeftStream) : float.NaN;
+ 
+     public bool HasSpatialVoice(SoundInstance instance) =>
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -801,10 +801,36 @@
+                             Math.Abs(measured.Result - volume * volume) > 0.0001f)
+                             throw new InvalidOperationException($"SDL3 category gain mismatch: {category}.");
+                         Console.WriteLine($"SDL3 category {category}: live stream gain={measured.Result:F4}.");
+-                    }
++                        foreach (var other in categoryVoices)
++                        {
++                            var actual = manager.InspectSDLVoiceGainForSmoke(other);
++                            var level = manager.GetVolume(other.Category);
++                            if (!actual.Wait(TimeSpan.FromSeconds(2)) || !float.IsFinite(actual.Result) ||
++                                Math.Abs(actual.Result - level * level) > 0.0001f)
++                                throw new InvalidOperationException("SDL3 category isolation failed.");
++                        }
++                        manager.SetVolume(category, 0);
++                        var muted = manager.InspectSDLVoiceGainForSmoke(voice);
++                        if (!muted.Wait(TimeSpan.FromSeconds(2)) || !float.IsFinite(muted.Result) ||
++                            Math.Abs(muted.Result - 0.0001f) > 0.000001f)
++                            throw new InvalidOperationException("SDL3 zero-volume category floor failed.");
++                        manager.SetVolume(category, volume);
++                    }
++                    foreach (var volume in new[] { 0.5f, 0f, 1f })
++                    {
++                        manager.MasterVolume = volume;
++                        var master = manager.InspectSDLVoiceGainForSmoke(null!);
++                        var expected = Math.Max(0.0001f, volume * volume);
++                        if (!master.Wait(TimeSpan.FromSeconds(2)) || !float.IsFinite(master.Result) ||
++                            Math.Abs(master.Result - expected) > 0.000001f)
++                            throw new InvalidOperationException("SDL3 master device gain mismatch.");
++                        Console.WriteLine($"SDL3 master volume={volume:F2}: native device gain={master.Result:F4}.");
++                    }
++                    Console.WriteLine("SDL3 category isolation and zero-volume gain floors passed.");
+                 }
+                 finally
+                 {
++                    manager.MasterVolume = 1;
+                     foreach (var voice in categoryVoices) voice.Stop();
+                     foreach (var category in Enum.GetValues<SoundCategory>()) manager.SetVolume(category, 1);
+                 }
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 754 Client entries, five Protocol patches and two
++The active series contains 755 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -887,3 +887,5 @@
+ | 2916 | Correct stereo 8-bit PCM format selection and cover supported mappings |
+ 
+ | 2917 | Query native live SDL3 category gains on the audio thread |
++
++| 2918 | Validate category isolation, zero-volume floors and master device gain |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -761,3 +761,4 @@
+ client 2915-check-sdl3-voice-priority-at-capacity.patch
+ client 2916-fix-stereo8-pcm-format-selection.patch
+ client 2917-validate-live-sdl3-category-gains.patch
++client 2918-check-sdl3-master-and-category-isolation.patch
+diff --git a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+--- a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
++++ b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+@@ -54,6 +54,10 @@
+     [LibraryImport(nativeLibName, EntryPoint = "SDL_SetAudioStreamFrequencyRatio")]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+     internal static partial SDLBool SDL3Audio_SetAudioStreamFrequencyRatio(IntPtr stream, float ratio);
++
++    [LibraryImport(nativeLibName, EntryPoint = "SDL_GetAudioDeviceGain")]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial float SDL3Audio_GetAudioDeviceGain(uint device);
+ 
+     [LibraryImport(nativeLibName, EntryPoint = "SDL_SetAudioDeviceGain")]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+diff --git a/docs/evidence/renderer/sdl3-master-category-isolation-20261101.log b/docs/evidence/renderer/sdl3-master-category-isolation-20261101.log
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl3-master-category-isolation-20261101.log
+@@ -0,0 +1,20 @@
++[Info: 11:11:07] Audio: SDL3 playback device opened at 48000 Hz, 2 channels
++[Info: 11:11:07] Audio: SDL3 handles SFX and music streams; OpenAL remains available as a fallback
++[Info: 11:11:07] Audio: Opening default device
++SDL3 AudioManager smoke passed: synthetic 440 Hz one-shot completed
++SDL3 AudioManager spatial smoke passed: moving mono 3D one-shot completed
++SDL3 AudioManager stereo spatial smoke passed: stereo 3D one-shot completed
++[Info: 11:11:08] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 moving loop queue: initial=16384, maximum=121784 bytes.
++SDL3 AudioManager spatial loop and device-rebind smoke passed: loop survived device rebind and repeated sample cycles, then stopped cleanly
++SDL3 category Sfx: live stream gain=0.2500.
++SDL3 category Interface: live stream gain=0.0625.
++SDL3 category Voice: live stream gain=0.5625.
++SDL3 category Ambience: live stream gain=1.0000.
++SDL3 master volume=0.50: native device gain=0.2500.
++SDL3 master volume=0.00: native device gain=0.0001.
++SDL3 master volume=1.00: native device gain=1.0000.
++SDL3 category isolation and zero-volume gain floors passed.
++SDL3 priority smoke passed: 125 slots filled, equal priority rejected, higher priority replaced exactly one SDL3 voice.
++[Info: 11:11:10] Audio: SDL3 playback recovered on the system default at 48000 Hz
++SDL3 AudioManager music and device-rebind smoke passed: stream remained queued across device rebind, looped, crossfaded, stopped and reached end-of-stream

@@ -13,6 +13,21 @@ internal class GLMultisampleTarget : GLRenderTarget, IMultisampleTarget
     private uint depthID;
     public int Width { get; private set; }
     public int Height { get; private set; }
+    public MultisampleColorFormat RequestedColorFormat { get; }
+    public int RequestedDepthBits => 24;
+    public long EstimatedMemoryBytes => checked((long)Width * Height * Samples *
+        (RequestedColorFormat == MultisampleColorFormat.Rgba16Float ? 12 : 8) +
+        (resolveTexID != 0 ? (long)Width * Height *
+            (RequestedColorFormat == MultisampleColorFormat.Rgba16Float ? 8 : 4) : 0));
+    public int Samples { get; }
+    public override bool HasColor => true;
+    public override SurfaceFormat? ColorFormat => RequestedColorFormat switch
+    {
+        MultisampleColorFormat.Rgba16Float => SurfaceFormat.HdrBlendable,
+        MultisampleColorFormat.Rgba8 => SurfaceFormat.Bgra8,
+        _ => null
+    };
+    public override bool HasDepth => depthID != 0;
 
     private GLRenderContext context;
 
@@ -21,29 +36,53 @@ internal class GLMultisampleTarget : GLRenderTarget, IMultisampleTarget
 
     public override bool HasStencil => false;
 
-    public GLMultisampleTarget(GLRenderContext context, int width, int height, int samples)
+    public GLMultisampleTarget(GLRenderContext context, int width, int height, int samples, SurfaceFormat colorFormat)
     {
         this.context = context;
         Width = width;
         Height = height;
-        texID = GL.GenTexture();
-        GLBind.BindTexture(0, GL.GL_TEXTURE_2D_MULTISAMPLE, texID);
-        if(GL.GLES)
-            GL.TexStorage2DMultisample(GL.GL_TEXTURE_2D_MULTISAMPLE, samples, GL.GL_RGBA8, width, height, true);
-        else
-            GL.TexImage2DMultisample(GL.GL_TEXTURE_2D_MULTISAMPLE, samples, GL.GL_RGBA, width, height, true);
-        depthID = GL.GenRenderbuffer();
-        GL.BindRenderbuffer(GL.GL_RENDERBUFFER, depthID);
-        GL.RenderbufferStorageMultisample(GL.GL_RENDERBUFFER, samples, GL.GL_DEPTH_COMPONENT24, width, height);
-        GL.BindRenderbuffer(GL.GL_RENDERBUFFER, 0);
-        fbo = GL.GenFramebuffer();
-        GL.BindFramebuffer(GL.GL_FRAMEBUFFER, fbo);
-        GL.FramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D_MULTISAMPLE, texID, 0);
-        GL.FramebufferRenderbuffer(GL.GL_FRAMEBUFFER,
-            GL.GL_DEPTH_ATTACHMENT,
-            GL.GL_RENDERBUFFER, depthID);
-        int status = GL.CheckFramebufferStatus(GL.GL_FRAMEBUFFER);
-        GL.BindFramebuffer(GL.GL_FRAMEBUFFER, 0);
+        Samples = samples;
+        bool hdr = colorFormat is SurfaceFormat.HdrBlendable or SurfaceFormat.HalfVector4;
+        RequestedColorFormat = hdr
+            ? MultisampleColorFormat.Rgba16Float
+            : GL.GLES ? MultisampleColorFormat.Rgba8 : MultisampleColorFormat.RgbaImplementationDefined;
+        try
+        {
+            texID = GL.GenTexture();
+            GLBind.BindTexture(0, GL.GL_TEXTURE_2D_MULTISAMPLE, texID);
+            if(GL.GLES)
+                GL.TexStorage2DMultisample(GL.GL_TEXTURE_2D_MULTISAMPLE, samples,
+                    hdr ? GL.GL_RGBA16F : GL.GL_RGBA8, width, height, true);
+            else
+                GL.TexImage2DMultisample(GL.GL_TEXTURE_2D_MULTISAMPLE, samples,
+                    hdr ? GL.GL_RGBA16F : GL.GL_RGBA, width, height, true);
+            depthID = GL.GenRenderbuffer();
+            GL.BindRenderbuffer(GL.GL_RENDERBUFFER, depthID);
+            GL.RenderbufferStorageMultisample(GL.GL_RENDERBUFFER, samples, GL.GL_DEPTH_COMPONENT24, width, height);
+            GL.BindRenderbuffer(GL.GL_RENDERBUFFER, 0);
+            fbo = GL.GenFramebuffer();
+            GL.BindFramebuffer(GL.GL_FRAMEBUFFER, fbo);
+            GL.FramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D_MULTISAMPLE, texID, 0);
+            GL.FramebufferRenderbuffer(GL.GL_FRAMEBUFFER,
+                GL.GL_DEPTH_ATTACHMENT,
+                GL.GL_RENDERBUFFER, depthID);
+            var status = GL.CheckFramebufferStatus(GL.GL_FRAMEBUFFER);
+            if (status != GL.GL_FRAMEBUFFER_COMPLETE)
+                throw new InvalidOperationException($"OpenGL multisample framebuffer is incomplete (status 0x{status:X4}).");
+        }
+        catch
+        {
+            if (fbo != 0) GL.DeleteFramebuffer(fbo);
+            if (depthID != 0) GL.DeleteRenderbuffer(depthID);
+            if (texID != 0) GL.DeleteTexture(texID);
+            fbo = depthID = texID = 0;
+            throw;
+        }
+        finally
+        {
+            GL.BindRenderbuffer(GL.GL_RENDERBUFFER, 0);
+            GL.BindFramebuffer(GL.GL_FRAMEBUFFER, 0);
+        }
     }
     internal override void BindFramebuffer()
     {
@@ -56,18 +95,36 @@ internal class GLMultisampleTarget : GLRenderTarget, IMultisampleTarget
         if (resolveFboID == 0)
         {
             resolveFboID = GL.GenFramebuffer();
-            GL.BindFramebuffer(GL.GL_FRAMEBUFFER, resolveFboID);
-            resolveTexID = GL.GenTexture();
-            GLBind.Trash();
-            GLBind.BindTextureForModify(0, GL.GL_TEXTURE_2D, resolveTexID);
-            GL.TexImage2D(GL.GL_TEXTURE_2D, 0,
-                GL.GL_RGBA,
-                Width, Height, 0,
-                GL.GL_BGRA, GL.GL_UNSIGNED_BYTE, IntPtr.Zero);
-            GL.FramebufferTexture2D (GL.GL_FRAMEBUFFER,
-                GL.GL_COLOR_ATTACHMENT0,
-                GL.GL_TEXTURE_2D, resolveTexID, 0);
-            GL.BindFramebuffer(GL.GL_FRAMEBUFFER, 0);
+            try
+            {
+                GL.BindFramebuffer(GL.GL_FRAMEBUFFER, resolveFboID);
+                resolveTexID = GL.GenTexture();
+                GLBind.Trash();
+                GLBind.BindTextureForModify(0, GL.GL_TEXTURE_2D, resolveTexID);
+                bool hdr = RequestedColorFormat == MultisampleColorFormat.Rgba16Float;
+                GL.TexImage2D(GL.GL_TEXTURE_2D, 0,
+                    hdr ? GL.GL_RGBA16F : GL.GL_RGBA,
+                    Width, Height, 0,
+                    hdr ? GL.GL_RGBA : GL.GL_BGRA,
+                    hdr ? GL.GL_HALF_FLOAT : GL.GL_UNSIGNED_BYTE, IntPtr.Zero);
+                GL.FramebufferTexture2D (GL.GL_FRAMEBUFFER,
+                    GL.GL_COLOR_ATTACHMENT0,
+                    GL.GL_TEXTURE_2D, resolveTexID, 0);
+                var status = GL.CheckFramebufferStatus(GL.GL_FRAMEBUFFER);
+                if (status != GL.GL_FRAMEBUFFER_COMPLETE)
+                    throw new InvalidOperationException($"OpenGL multisample resolve framebuffer is incomplete (status 0x{status:X4}).");
+            }
+            catch
+            {
+                if (resolveFboID != 0) GL.DeleteFramebuffer(resolveFboID);
+                if (resolveTexID != 0) GL.DeleteTexture(resolveTexID);
+                resolveFboID = resolveTexID = 0;
+                throw;
+            }
+            finally
+            {
+                GL.BindFramebuffer(GL.GL_FRAMEBUFFER, 0);
+            }
         }
     }
 

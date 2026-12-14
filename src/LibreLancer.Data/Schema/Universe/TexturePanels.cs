@@ -44,7 +44,18 @@ public class TexturePanels
         Files = [];
         TextureShapes = [];
 
-        foreach (var s in parsed)
+        var sections = parsed.ToList();
+        // Dateien ohne Shape-/Texture-Sektionen (z.B. versehentlich als Panel-Quelle
+        // referenzierte Effekt-INIs) sind keine Texture-Panel-Dateien: still überspringen,
+        // statt pro Fremdsektion einen Fehler zu protokollieren.
+        if (!sections.Any(s =>
+                string.Equals(s.Name, "shape", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(s.Name, "texture", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        foreach (var s in sections)
         {
             switch (s.Name.ToLowerInvariant())
             {

@@ -23,9 +23,13 @@ public class CndProjectileHitShipToLabel : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Label", undoBuffer, () => ref Data.Source);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
-        Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count, 1, 100, default, new(1, 10000));
+        if (Controls.BeginEditorTable("OnProjectilHitShipToLabelFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Label", undoBuffer, () => ref Data.Source, lookups.Labels);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsAndSolars);
+            Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count, 1, 100, default, new(1, 10000));
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

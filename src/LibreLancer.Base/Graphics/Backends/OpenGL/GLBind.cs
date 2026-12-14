@@ -18,6 +18,16 @@ internal static class GLBind
         programBound = prg;
     }
 
+    public static void DeleteProgram(uint program)
+    {
+        // Native renderers can change GL state independently of this cache.
+        const int CurrentProgram = 0x8B8D;
+        GL.GetIntegerv(CurrentProgram, out var current);
+        programBound = (uint)current;
+        if (programBound == program) UseProgram(0);
+        GL.DeleteProgram(program);
+    }
+
     public static void Trash()
     {
         programBound = 0;
@@ -26,8 +36,15 @@ internal static class GLBind
         active_unit = -1;
     }
 
-    private static int[] textures = [-1, -1, -1, -1, -1, -1, -1, -1];
+    private static int[] textures = CreateTextureSlots();
     private static int active_unit = -1;
+
+    private static int[] CreateTextureSlots()
+    {
+        var slots = new int[LibreLancer.Graphics.TextureSlots.Capacity];
+        for (int i = 0; i < slots.Length; i++) slots[i] = -1;
+        return slots;
+    }
 
 
     public static void BindTexture(int unit, int target, uint texture)

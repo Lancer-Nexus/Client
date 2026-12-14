@@ -169,7 +169,7 @@ public class ImportModelTab : EditorTab
                 {
                     return EditResult<bool>.TryCatch(() =>
                         {
-                            using (var surOut = File.Create(Path.Combine(outputPath, output.Name + ".sur")))
+                            using (var surOut = SDLIOStream.OpenWrite(Path.Combine(outputPath, output.Name + ".sur")))
                                 x.Data.Item2.Save(surOut);
                             return true;
                         })

@@ -24,43 +24,39 @@ public sealed partial class MissionScriptEditorTab
             ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoMove |
             ImGuiWindowFlags.NoCollapse);
 
-        if (SidebarHeader("Ship Manager"))
+        if (SidebarHeader($"{Icons.Ship} Ship Manager"))
         {
             ImGui.PushID(1);
             RenderMissionShipManager();
             ImGui.PopID();
+            ImGui.NewLine();
         }
 
-        ImGui.NewLine();
-
-        if (SidebarHeader("Solar Manager"))
+        if (SidebarHeader($"{Icons.Solar} Solar Manager"))
         {
             ImGui.PushID(2);
             RenderMissionSolarManager();
             ImGui.PopID();
+            ImGui.NewLine();
         }
 
-        ImGui.NewLine();
-
-        if (SidebarHeader("Loot Manager"))
+        if (SidebarHeader($"{Icons.Gift} Loot Manager"))
         {
             ImGui.PushID(3);
             RenderLootManager();
             ImGui.PopID();
+            ImGui.NewLine();
         }
 
-        ImGui.NewLine();
-
-        if (SidebarHeader("Dialog Manager"))
+        if (SidebarHeader($"{Icons.Dialog} Dialog Manager"))
         {
             ImGui.PushID(4);
             RenderDialogManager();
             ImGui.PopID();
+            ImGui.NewLine();
         }
 
-        ImGui.NewLine();
-
-        if (SidebarHeader("Object Directive List"))
+        if (SidebarHeader($"{Icons.ObjectiveList} Object Directive List"))
         {
             ImGui.PushID(5);
             RenderObjectiveListManager();
@@ -68,6 +64,7 @@ public sealed partial class MissionScriptEditorTab
         }
 
         ImGui.EndChild();
+
     }
 
     private ScriptDialog selectedDialog;

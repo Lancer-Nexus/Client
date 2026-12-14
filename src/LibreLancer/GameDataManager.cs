@@ -8,7 +8,6 @@ using LibreLancer.Data.GameData;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Data.IO;
 using LibreLancer.Graphics;
-using LibreLancer.Items;
 using LibreLancer.Physics;
 using LibreLancer.Resources;
 using LibreLancer.Utf.Anm;
@@ -36,16 +35,41 @@ public class GameDataManager
     {
         Items.LoadData(() =>
         {
+            Resources.SurfaceMaps = Items.Ini.SurfaceMaps;
             if (glResource != null && ui != null)
             {
+                var preloadFiles = Items.Ini.EffectShapes.Files.AsEnumerable();
+                if (Items.Ini.Stars != null)
+                {
+                    // stararch.ini [Texture] sections declare the sun texture library
+                    // (fx\sun.txm: stripe_narrow, sunglow, lensglow1 ...). It is never
+                    // referenced by a .mat, so without an explicit preload the sun
+                    // glow/spines bind an untextured white quad and render as hard
+                    // rectangles.
+                    preloadFiles = preloadFiles.Concat(
+                        Items.Ini.Stars.TextureFiles.SelectMany(texture => texture.Files));
+                }
+
                 glResource.AddPreload(
-                    Items.Ini.EffectShapes.Files.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
+                    preloadFiles.Select(txmfile => Items.DataPath(txmfile)).Where(x => x != null)
                         .OfType<string>()
                 );
 
                 foreach (var shape in Items.Ini.EffectShapes.Shapes)
                 {
                     glResource.AddShape(shape.Key, shape.Value);
+                }
+
+                if (Items.Ini.Stars != null)
+                {
+                    foreach (var shape in Items.Ini.Stars.TextureFiles.SelectMany(x => x.Shapes))
+                    {
+                        if (!glResource.TryGetShape(shape, out _))
+                        {
+                            glResource.AddShape(shape,
+                                new TextureShape(shape, shape, new RectangleF(0, 0, 1, 1)));
+                        }
+                    }
                 }
 
                 ui.QueueUIThread(() => glResource.Preload());
@@ -150,7 +174,7 @@ public class GameDataManager
 
         var mdl = rm.CreateRigidModel(res is GameResourceManager, res);
         var surpath = Path.ChangeExtension(mdl.Path, ".sur");
-        if (!File.Exists(surpath))
+        if (!Items.VFS.FileExists(surpath))
         {
             return;
         }
@@ -250,6 +274,15 @@ public class GameDataManager
         return audio;
     }
 
+    // Only the file name is renamed; directories keep their spelling.
+    private static string ReplaceFileNameSpaces(string path)
+    {
+        var separator = path.LastIndexOfAny(new[] { '\\', '/' });
+        return separator < 0
+            ? path.Replace(' ', '_')
+            : path[..(separator + 1)] + path[(separator + 1)..].Replace(' ', '_');
+    }
+
     public Stream? GetAudioStream(string id)
     {
         var audio = Items.Ini.Audio.Entries.FirstOrDefault((arg) =>
@@ -257,9 +290,35 @@ public class GameDataManager
 
         if (audio != null)
         {
-            return Items.VFS.FileExists(Items.DataPath(audio.File))
-                ? Items.VFS.Open(Items.DataPath(audio.File)!)
-                : null;
+            var path = Items.DataPathRaw(audio.File);
+            if (Items.VFS.FileExists(path))
+            {
+                return Items.VFS.Open(path);
+            }
+            // Discovery ships most retail .wav assets converted to .ogg, and renames the
+            // spaced retail names to underscores (audio\sounds\fx\med explo 1.wav is
+            // med_explo_1.ogg). Try the extension and the file name separately.
+            var candidates = new List<string>();
+            if (path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(path[..^4] + ".ogg");
+            if (path.Contains(' '))
+            {
+                var underscored = ReplaceFileNameSpaces(path);
+                candidates.Add(underscored);
+                if (underscored.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+                    candidates.Add(underscored[..^4] + ".ogg");
+            }
+            foreach (var candidate in candidates)
+            {
+                if (Items.VFS.FileExists(candidate))
+                {
+                    FLLog.Debug("GameData", $"Audio file {path} resolved to {candidate}");
+                    return Items.VFS.Open(candidate);
+                }
+            }
+
+            FLLog.Error("GameData", $"Audio file {path} not found");
+            return null;
         }
 
         FLLog.Warning("Audio", $"Audio entry '{id}' not found");
@@ -404,7 +463,7 @@ public class GameDataManager
     public string? GetCostumeForNPC(string npc)
     {
         return Items.Ini.SpecificNPCs.Npcs
-            .FirstOrDefault(x => x.Nickname.Equals(npc, StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault(x => string.Equals(x?.Nickname, npc, StringComparison.OrdinalIgnoreCase))
             ?.BaseAppr;
     }
 }

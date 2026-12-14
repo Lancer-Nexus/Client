@@ -120,6 +120,12 @@ public static class Platform
 
     public static string GetBasePath()
     {
+        if (SDL3.Supported)
+        {
+            var sdlPath = SDL3.SDL_GetBasePath();
+            if (!string.IsNullOrWhiteSpace(sdlPath))
+                return Path.TrimEndingDirectorySeparator(sdlPath);
+        }
         using var processModule = Process.GetCurrentProcess().MainModule;
         var basePath = Path.GetDirectoryName(processModule?.FileName) ?? AppDomain.CurrentDomain.BaseDirectory;
         return basePath;
@@ -145,16 +151,23 @@ public static class Platform
     public static string GetLocalConfigFolder() =>
         IsPortable() ? GetBasePath() : RunningPlatform.GetLocalConfigFolder();
 
+    public static string GetPicturesFolder()
+    {
+        if (SDL3.Supported)
+        {
+            var path = SDL3.SDL_GetUserFolder(SDL3.SDL_Folder.SDL_FOLDER_PICTURES);
+            if (!string.IsNullOrWhiteSpace(path))
+                return path;
+        }
+        return Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+    }
+
     public static bool IsDirCaseSensitive (string directory)
     {
         return RunningPlatform.IsDirCaseSensitive (directory);
     }
 
-    public static void RegisterDllMap(Assembly assembly)
-    {
-        if(RunningOS is OS.Linux or OS.Mac)
-            DllMap.Register(assembly);
-    }
+    public static void RegisterDllMap(Assembly assembly) => DllMap.Register(assembly);
     public static byte[]? GetMonospaceBytes()
     {
         return RunningPlatform.GetMonospaceBytes();

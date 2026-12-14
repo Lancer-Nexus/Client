@@ -8,6 +8,7 @@ public class ServerConfig
     public string ServerDescription = "";
     public string FreelancerPath = "";
     public string? LoginUrl;
+    public string? EventsUrl;
     public string DatabasePath = "";
     public int Port = LNetConst.DEFAULT_PORT;
     public string? BindAddress;
@@ -25,6 +26,7 @@ public class ServerConfig
     public string? NpcTransferStagingDirectory;
     public string? SystemId;
     public string[] SystemIds = [];
+    public bool DynamicMarketV1Enabled;
     public string? InstanceEndpoint;
     public bool FlHookCompatEnabled;
     public bool FlHookCompatClusterEventsEnabled;
@@ -48,6 +50,7 @@ public class ServerConfig
         ServerDescription = other.ServerDescription;
         FreelancerPath= other.FreelancerPath;
         LoginUrl = other.LoginUrl;
+        EventsUrl = other.EventsUrl;
         DatabasePath = other.DatabasePath;
         Port = other.Port;
         BindAddress = other.BindAddress;
@@ -64,6 +67,7 @@ public class ServerConfig
         NpcTransferStagingDirectory = other.NpcTransferStagingDirectory;
         SystemId = other.SystemId;
         SystemIds = (string[])other.SystemIds.Clone();
+        DynamicMarketV1Enabled = other.DynamicMarketV1Enabled;
         InstanceEndpoint = other.InstanceEndpoint;
         FlHookCompatEnabled = other.FlHookCompatEnabled;
         FlHookCompatClusterEventsEnabled = other.FlHookCompatClusterEventsEnabled;

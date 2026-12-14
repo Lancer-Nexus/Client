@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,8 +24,12 @@ public sealed class ActDisableFriendlyFire : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        // TODO: Comboify some how?
-        Controls.InputStringList("Objects & Labels", undoBuffer, Data.ObjectsAndLabels);
+        if (Controls.BeginEditorTable("NodeActDisplayFriendlyFireFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringComboList("Objects & Labels", undoBuffer, Data.ObjectsAndLabels,
+                lookups.ShipsSolarsAndLabels);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

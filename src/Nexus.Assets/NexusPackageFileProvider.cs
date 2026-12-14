@@ -13,6 +13,7 @@ public sealed class NexusPackageFileProvider : IOverlayFileProvider
     private sealed record ActiveSnapshot
     {
         public int SchemaVersion { get; init; }
+        public string? ManifestId { get; init; }
         public ActivePackage[]? Packages { get; init; }
     }
     private sealed record ActivePackage
@@ -90,7 +91,8 @@ public sealed class NexusPackageFileProvider : IOverlayFileProvider
     }
 
     /// <summary>Loads a local activated snapshot from &lt;applicationDirectory&gt;/packages/active.json.</summary>
-    public static NexusPackageFileProvider? LoadActive(string applicationDirectory)
+    public static NexusPackageFileProvider? LoadActive(string applicationDirectory,
+        Func<string, Stream>? openRead = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(applicationDirectory);
         var root = Path.GetFullPath(Path.Combine(applicationDirectory, "packages"));
@@ -102,7 +104,9 @@ public sealed class NexusPackageFileProvider : IOverlayFileProvider
             throw new InvalidDataException("Active NAP snapshot metadata has an invalid size.");
 
         ActiveSnapshot snapshot;
-        using (var input = new FileStream(activePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var input = openRead is null
+                   ? new FileStream(activePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                   : openRead(activePath))
             snapshot = JsonSerializer.Deserialize<ActiveSnapshot>(input,
                 new JsonSerializerOptions(JsonSerializerDefaults.Web))
                 ?? throw new InvalidDataException("Active NAP snapshot metadata is empty.");
@@ -136,16 +140,22 @@ public sealed class NexusPackageFileProvider : IOverlayFileProvider
                 throw new InvalidDataException($"Active NAP package size does not match: {item.Id}");
             if (item.Sha256 is null || item.Sha256.Length != 64 || !IsHex(item.Sha256))
                 throw new InvalidDataException($"Active NAP package hash is invalid: {item.Id}");
-            using var packageStream = new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var packageStream = openRead is null
+                ? new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                : openRead(packagePath);
             byte[] actualHash = SHA256.HashData(packageStream);
             if (!CryptographicOperations.FixedTimeEquals(actualHash, Convert.FromHexString(item.Sha256)))
                 throw new InvalidDataException($"Active NAP package hash mismatch: {item.Id}");
 
             // Parse the exact file handle whose bytes were hashed; an atomic path replacement
             // between verification and parsing must not select a different archive.
-            var archive = NapArchive.Open(packageStream, packagePath);
+            var archive = NapArchive.Open(packageStream, packagePath, openRead: openRead);
             if (item.Version.HasValue && item.Version.Value != archive.ContentVersion)
-                throw new InvalidDataException($"Active NAP package version does not match: {item.Id}");
+                throw new InvalidDataException(
+                    $"Active NAP package version does not match: {item.Id} " +
+                    $"(manifest '{snapshot.ManifestId ?? "(unspecified)"}', " +
+                    $"expected {item.Version.Value}, archive {archive.ContentVersion}, " +
+                    $"snapshot '{activePath}', package '{packagePath}').");
             mounts.Add(new NexusPackageMount(item.Id!, archive, item.Priority, item.MountOrder,
                 new HashSet<string>(item.Overrides ?? [], StringComparer.Ordinal)));
         }
@@ -283,6 +293,9 @@ public sealed class NexusPackageFileProvider : IOverlayFileProvider
             }
             value = normalized.ToString();
         }
+        // Freelancer's VFS commonly requests paths rooted at "/". NAP paths are
+        // relative to the DATA root, so normalize that virtual root away.
+        value = value.TrimStart('/');
         foreach (var prefix in new[] { "EXE/../DATA/", "../DATA/", "DATA/" })
             if (value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 return value[prefix.Length..];

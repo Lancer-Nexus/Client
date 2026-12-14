@@ -1,6 +1,7 @@
-Texture2D<float4> ColorTex : register(t0, TEXTURE_SPACE);
-Texture2D<float4> BlendTex : register(t1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> ColorTex : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> BlendTex : register(t1, TEXTURE_SPACE);
 
+#define SMAA_NEIGHBORHOOD_BINDINGS
 #define SMAA_INCLUDE_VS 0
 #define SMAA_INCLUDE_PS 1
 #include "SMAAIntegration.hlsl"

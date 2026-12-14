@@ -24,18 +24,22 @@ public class CndShipDistanceVectorLabel : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Any", undoBuffer, () => ref Data.Any);
+        if (Controls.BeginEditorTable("OnShipDistanceVectorLabelFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Any", undoBuffer, () => ref Data.Any);
 
-        Controls.CheckboxUndo("Inside", undoBuffer, () => ref Data.Inside);
-        Controls.HelpMarker(
-            "Whether the source ship should be within (true) the specified distance, or if the condition is " +
-            "triggered when the source ship is at least the specified distance away from the destination object.",
-            true);
+            Controls.CheckboxUndo("Inside", undoBuffer, () => ref Data.Inside);
+            nodePopups.HelpMarker(
+                "Whether the source ship should be within (true) the specified distance, or if the condition is " +
+                "triggered when the source ship is at least the specified distance away from the destination object.",
+                true);
 
-        // TODO: Transform label into combo selection
-        Controls.InputTextIdUndo("Label", undoBuffer, () => ref Data.Label);
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position, "%.0f");
-        Controls.InputFloatUndo("Radius", undoBuffer, () => ref Data.Distance);
+            nodePopups.StringCombo("Label", undoBuffer, () => ref Data.Label, lookups.Labels);
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position, "%.0f");
+            Controls.InputFloatUndo("Radius", undoBuffer, () => ref Data.Distance);
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

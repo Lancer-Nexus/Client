@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using LibreLancer.Data.IO;
+using LibreLancer;
 
 namespace LibreLancer.Data.Ini;
 
@@ -34,7 +35,7 @@ public static class IniFile
         //Don't wait on I/O for yield return
         if (vfs == null)
         {
-            using Stream file = File.OpenRead(path);
+            using Stream file = SDLIOStream.OpenRead(path);
 
             file.CopyTo(stream);
         }

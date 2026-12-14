@@ -1,0 +1,1042 @@
+--- a/src/LibreLancer/Fx/ParticleEffectPool.cs
++++ b/src/LibreLancer/Fx/ParticleEffectPool.cs
+@@ -43,6 +43,7 @@
+             public Color4 Color;
+         }
+ 
++        internal const float MinimumVisibleAlpha = 0.0001f;
+         public const int MaxParticles = 30_000;
+ 
+         private VertexBuffer vbo;
+@@ -94,9 +95,9 @@
+             bool flipV,
+             bool motionBlurEnabled = false)
+         {
+-            if (color.A <= 0.0001f) //won't render
+-                return;
+-            if (nextParticle == MaxParticles)
++            if (color.A <= MinimumVisibleAlpha) //won't render
++                return;
++            if (!TryReserveParticle(ref nextParticle, MaxParticles, out var particleIndex))
+                 return;
+             var frameNo = (int) Math.Floor((texture.FrameCount - 1) * frame);
+             var texCoords = texture.GetCoordinates(frameNo);
+@@ -104,7 +105,7 @@
+             float bottom = flipV ? texCoords.Y : texCoords.Y + texCoords.W;
+             float left = flipU ? texCoords.X + texCoords.Z : texCoords.X;
+             float right = flipU ? texCoords.X : texCoords.X + texCoords.Z;
+-            sbo.Data<ParticleData>(nextParticle++) = new()
++            sbo.Data<ParticleData>(particleIndex) = new()
+             {
+                 Position = pos,
+                 Color = (VertexDiffuse)color,
+@@ -116,6 +117,18 @@
+             };
+         }
+ 
++        internal static bool TryReserveParticle(ref int nextParticle, int capacity, out int index)
++        {
++            if (nextParticle < 0 || nextParticle >= capacity)
++            {
++                index = -1;
++                return false;
++            }
++
++            index = nextParticle++;
++            return true;
++        }
++
+         ref BeamData Beam(int index) => ref Unsafe.As<ParticleData, BeamData>(ref sbo.Data<ParticleData>(index));
+ 
+         public void AddBeamPoint(
+@@ -126,7 +139,9 @@
+             Color4 color
+         )
+         {
+-            Beam(nextParticle++) = new()
++            if (!TryReserveParticle(ref nextParticle, MaxParticles, out var particleIndex))
++                return;
++            Beam(particleIndex) = new()
+             {
+                 Position = position,
+                 Normal = forward,
+@@ -141,21 +156,20 @@
+             int start = lastDrawCommand;
+             int count = nextParticle - lastDrawCommand;
+ 
++            if (count < 2)
++            {
++                if (nextParticle != MaxParticles)
++                    nextParticle = sbo.GetAlignedIndex(nextParticle);
++                lastDrawCommand = nextParticle;
++                return;
++            }
++
+             if (count > 256)
+             {
+                 throw new InvalidOperationException("256-limit for FLBeamAppearance exceeded (should never happen)");
+             }
+ 
+             var triCount = (count - 1) * 2;
+-            if (triCount == 0)
+-            {
+-                if (nextParticle != MaxParticles)
+-                {
+-                    nextParticle = sbo.GetAlignedIndex(nextParticle);
+-                }
+-                lastDrawCommand = nextParticle;
+-                return;
+-            }
+             // Section one
+             cmd.AddCommand(
+                 beamMaterial, null,
+--- a/src/LibreLancer/Fx/Appearances/FxBasicAppearance.cs
++++ b/src/LibreLancer/Fx/Appearances/FxBasicAppearance.cs
+@@ -106,20 +106,28 @@
+         {
+             var count = instance.Buffer.GetCount(nodeIdx);
+             TextureHandler.Update(Texture, instance.Resources!);
+-            var nodeTr = instance.NodeWorldTransforms[node.NodeIdx];
++            var nodeTr = instance.NodeTransforms[node.NodeIdx];
+ 
+             for (var i = 0; i < count; i++)
+             {
+                 ref var particle = ref instance.Buffer[nodeIdx, i];
+                 var time = particle.TimeAlive / particle.LifeSpan;
++                var a = Alpha.GetValue(sparam, time);
++                // AddParticle discards these particles before writing GPU data. Skip
++                // position, visibility, velocity, color and texture-frame work too.
++                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
++                    continue;
+                 var p = Vector3.Transform(Vector3.Transform(particle.Position, particle.Orientation), nodeTr);
++                if (!PassesVisibilityFields(node, instance, p, sparam))
++                    continue;
+                 var v = Vector3.TransformNormal(particle.Velocity, nodeTr);
+                 var c = Color.GetValue(sparam, time);
+-                var a = Alpha.GetValue(sparam, time);
++                var size = Size?.GetValue(sparam, time) ?? 1.0f;
++                var aspect = HToVAspect?.GetValue(sparam, time) ?? 1.0f;
+                 instance.Pool?.AddParticle(
+                     TextureHandler,
+                     p,
+-                    new Vector2(Size?.GetValue(sparam, time) ?? 1.0f) * 2,
++                    GetAspectAdjustedSize(size, aspect),
+                     new Color4(c, a),
+                     GetFrame((float) instance.GlobalTime, sparam, ref particle),
+                     v, //For motion blur pass not normalized velocity as normal (needed)
+@@ -133,6 +141,32 @@
+         }
+ 
+         public readonly ParticleTexture TextureHandler = new();
++
++        internal static float GetViewingAngleFade(Vector3 particleDirection, Vector3 viewDirection)
++        {
++            if (particleDirection.LengthSquared() <= float.Epsilon ||
++                viewDirection.LengthSquared() <= float.Epsilon)
++                return 1f;
++
++            var sinAngle = Vector3.Cross(Vector3.Normalize(particleDirection),
++                Vector3.Normalize(viewDirection)).Length();
++            return Math.Clamp(sinAngle, 0f, 1f);
++        }
++
++        internal static Vector2 GetAspectAdjustedSize(float size, float horizontalToVerticalAspect) =>
++            new Vector2(size * horizontalToVerticalAspect, size) * 2;
++
++        protected static bool PassesVisibilityFields(AppearanceReference node, ParticleEffectInstance instance,
++            Vector3 worldPosition, float sparam)
++        {
++            foreach (var field in node.Linked)
++            {
++                if (field.Field is FLDustField dustField &&
++                    !dustField.IsPositionVisible(instance, field, worldPosition, sparam))
++                    return false;
++            }
++            return true;
++        }
+ 
+         protected float GetFrame(float globaltime, float sparam, ref Particle particle)
+         {
+--- a/src/LibreLancer/Fx/Appearances/FxOrientedAppearance.cs
++++ b/src/LibreLancer/Fx/Appearances/FxOrientedAppearance.cs
+@@ -3,6 +3,8 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System;
++using System.Numerics;
++using LibreLancer.Render.Materials;
+ using LibreLancer.Utf.Ale;
+ 
+ namespace LibreLancer.Fx
+@@ -18,11 +20,53 @@
+             Width = ale.GetFloatAnimation(AleProperty.OrientedApp_Width);
+ 		}
+ 
+-        public FxOrientedAppearance(string name) : base(name)
++		public FxOrientedAppearance(string name) : base(name)
+         {
+             Size = null!;
+             Width = new(1);
+             Height = new(1);
++        }
++
++        internal static Vector2 GetOrientedSize(float width, float height) => new Vector2(width, height) * 2;
++
++        public override void Draw(ParticleEffectInstance instance, AppearanceReference node, int nodeIdx,
++            Matrix4x4 transform, float sparam)
++        {
++            var count = instance.Buffer.GetCount(nodeIdx);
++            TextureHandler.Update(Texture, instance.Resources!);
++            var nodeTr = instance.NodeTransforms[node.NodeIdx];
++
++            for (var i = 0; i < count; i++)
++            {
++                ref var particle = ref instance.Buffer[nodeIdx, i];
++                var time = particle.TimeAlive / particle.LifeSpan;
++                var alpha = Alpha.GetValue(sparam, time);
++                if (alpha <= ParticleEffectPool.MinimumVisibleAlpha)
++                    continue;
++                var position = Vector3.Transform(Vector3.Transform(particle.Position, particle.Orientation), nodeTr);
++                if (!PassesVisibilityFields(node, instance, position, sparam))
++                    continue;
++                var velocity = Vector3.TransformNormal(particle.Velocity, nodeTr);
++                var color = Color.GetValue(sparam, time);
++                var width = Width?.GetValue(sparam, time) ?? 1f;
++                var height = Height?.GetValue(sparam, time) ?? 1f;
++
++                instance.Pool?.AddParticle(
++                    TextureHandler,
++                    position,
++                    GetOrientedSize(width, height),
++                    new Color4(color, alpha),
++                    GetFrame((float)instance.GlobalTime, sparam, ref particle),
++                    velocity,
++                    Rotate == null ? 0f : MathHelper.DegreesToRadians(Rotate.GetValue(sparam, time)),
++                    FlipHorizontal,
++                    FlipVertical,
++                    MotionBlur
++                );
++            }
++
++            instance.Pool?.DrawBuffer(ParticleDrawKind.Basic, this, instance.Resources!, transform,
++                (instance.DrawIndex << 11) + nodeIdx);
+         }
+ 
+         public override AlchemyNode SerializeNode()
+@@ -35,4 +79,3 @@
+         }
+ 	}
+ }
+-
+--- a/src/LibreLancer/Fx/Appearances/FxRectAppearance.cs
++++ b/src/LibreLancer/Fx/Appearances/FxRectAppearance.cs
+@@ -57,6 +57,15 @@
+             Scale = new(1);
+         }
+ 
++        internal static Vector3 GetNormal(Vector3 velocity, Vector3 fallbackNormal)
++        {
++            if (velocity.LengthSquared() > float.Epsilon)
++                return Vector3.Normalize(velocity);
++            if (fallbackNormal.LengthSquared() > float.Epsilon)
++                return Vector3.Normalize(fallbackNormal);
++            return Vector3.UnitY;
++        }
++
+         private Vector3 Project(Billboards billboards, Vector3 pt)
+ 		{
+ 			var mvp = billboards.Camera.ViewProjection;
+@@ -66,16 +75,19 @@
+         public override void Draw(ParticleEffectInstance instance, AppearanceReference node, int nodeIdx,
+             Matrix4x4 transform, float sparam)
+         {
+-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
++            var node_tr = instance.NodeTransforms[node.NodeIdx];
+             var count = instance.Buffer.GetCount(nodeIdx);
+             TextureHandler.Update(Texture, instance.Resources!);
+ 
+             for (int i = 0; i < count; i++)
+             {
+                 ref var particle = ref instance.Buffer[nodeIdx, i];
+-                particle.Normal = particle.Velocity.Normalized();
++                particle.Normal = GetNormal(particle.Velocity, particle.Normal);
+ 
+                 var time = particle.TimeAlive / particle.LifeSpan;
++                var a = Alpha!.GetValue(sparam, time);
++                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
++                    continue;
+                 var src_pos = particle.Position;
+                 var l = Length!.GetValue(sparam, time);
+                 var w = Width!.GetValue(sparam, time);
+@@ -88,9 +100,14 @@
+                 }
+ 
+                 var p = Vector3.Transform(src_pos, node_tr);
++                if (!PassesVisibilityFields(node, instance, p, sparam))
++                    continue;
+                 var c = Color!.GetValue(sparam, time);
+-                var a = Alpha!.GetValue(sparam, time);
+                 var n = Vector3.TransformNormal(particle.Normal, node_tr);
++                if (ViewingAngleFade)
++                {
++                    a *= GetViewingAngleFade(n, instance.Pool.Camera.Position - p);
++                }
+ 
+                 instance.Pool.AddParticle(
+                     TextureHandler,
+@@ -119,4 +136,3 @@
+         }
+ 	}
+ }
+-
+--- a/src/LibreLancer/Fx/Appearances/FxPerpAppearance.cs
++++ b/src/LibreLancer/Fx/Appearances/FxPerpAppearance.cs
+@@ -10,34 +10,65 @@
+ {
+ 	public class FxPerpAppearance : FxBasicAppearance
+ 	{
+-		public FxPerpAppearance(AlchemyNode ale) : base(ale) { }
++		public bool ViewingAngleFade;
++
++		public FxPerpAppearance(AlchemyNode ale) : base(ale)
++		{
++			ViewingAngleFade = ale.GetBoolean(AleProperty.RectApp_ViewingAngleFade);
++		}
+ 
+         public FxPerpAppearance(string name) : base(name)
+         {
+         }
++
++        internal static Vector3 GetDirection(Vector3 direction, Vector3 fallbackDirection)
++        {
++            var lengthSquared = direction.LengthSquared();
++            if (float.IsFinite(lengthSquared) && lengthSquared > float.Epsilon)
++                return direction / MathF.Sqrt(lengthSquared);
++
++            lengthSquared = fallbackDirection.LengthSquared();
++            if (float.IsFinite(lengthSquared) && lengthSquared > float.Epsilon)
++                return fallbackDirection / MathF.Sqrt(lengthSquared);
++
++            return Vector3.UnitY;
++        }
++
++        internal static Vector3 TransformPosition(Vector3 position, Quaternion orientation, Matrix4x4 nodeTransform) =>
++            Vector3.Transform(Vector3.Transform(position, orientation), nodeTransform);
++
++        internal static Vector3 TransformDirection(Vector3 direction, Quaternion orientation,
++            Matrix4x4 nodeTransform) =>
++            Vector3.TransformNormal(Vector3.Transform(direction, orientation), nodeTransform);
+ 
+         public override void Draw(ParticleEffectInstance instance, AppearanceReference node, int nodeIdx,
+             Matrix4x4 transform, float sparam)
+         {
+             var count = instance.Buffer.GetCount(nodeIdx);
+             TextureHandler.Update(Texture, instance.Resources);
+-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
++            var node_tr = instance.NodeTransforms[node.NodeIdx];
+             for (int i = 0; i < count; i++)
+             {
+                 ref var particle = ref instance.Buffer[nodeIdx, i];
+                 var time = particle.TimeAlive / particle.LifeSpan;
+-
+-                var c = Color.GetValue(sparam, time);
+-                var a = Alpha.GetValue(sparam, time);
+                 var q = particle.Orientation * Transform.GetDeltaRotation(sparam,
+                     (float)instance.LastTime, (float)instance.GlobalTime);
+                 particle.Orientation = q;
+-                var p = Vector3.Transform(particle.Position, node_tr);
+-                var p2 = Vector3.Transform(particle.Position + particle.Velocity, node_tr);
+-                var n = (p - p2).Normalized();
++                var a = Alpha.GetValue(sparam, time);
++                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
++                    continue;
++                var p = TransformPosition(particle.Position, q, node_tr);
++                if (!PassesVisibilityFields(node, instance, p, sparam))
++                    continue;
++                var p2 = p + TransformDirection(particle.Velocity, q, node_tr);
++                var fallbackDirection = TransformDirection(particle.Normal, q, node_tr);
++                var n = GetDirection(p - p2, fallbackDirection);
++                if (ViewingAngleFade)
++                    a *= GetViewingAngleFade(n, instance.Pool.Camera.Position - p);
++                var c = Color.GetValue(sparam, time);
+                 instance.Pool.AddParticle(
+                     TextureHandler,
+-                    Vector3.Transform(particle.Position, node_tr),
++                    p,
+                     new Vector2(Size.GetValue(sparam, time)),
+                     new Color4(c, a),
+                     GetFrame((float)instance.GlobalTime, sparam, ref particle),
+@@ -61,4 +92,3 @@
+         }
+ 	}
+ }
+-
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1,6 +1,6 @@
+ # Renderer-Pipeline: Ist-Stand und Abschlussplan
+ 
+-Stand: 2026-10-19. Dieser Überblick beschreibt den aktuellen Client-Overlay-Stand.
++Stand: 2026-10-20. Dieser Überblick beschreibt den aktuellen Client-Overlay-Stand.
+ Quellcode und Laufzeitnachweise bleiben maßgeblich; ein vorhandener Schalter
+ allein gilt nicht als Qualitäts- oder Plattformabnahme.
+ 
+@@ -9,22 +9,34 @@
+ | Bereich | Stand | Nachweis / Grenze |
+ |---|---|---|
+ | Freelancer-Forward-Renderer | Vorhandener OpenGL-Renderpfad mit Depth-Prepass, opaken Objekten, Sternen/Nebeln, Transparenz und AA-Auflösung. | `SystemRenderer.Draw()` und `docs/evidence/renderer/forward-pass-order-audit-20261015.md`. Der Render-Graph beschreibt Verträge; er ersetzt noch nicht alle direkten Backend-Aufrufe. |
+-| Normalmaps | MAT-Normalmaps und optionale Surface-Zuordnungen für Meshes und DFM; UV-Auswahl, Tangentenaufbau, Cache und Laufzeitoptionen sind vorhanden. | Viewer-A/B für Schiffe, Basen und DFM liegen unter `docs/evidence/renderer/`. Spielbildqualität und Kosten über weitere Szenen bleiben offen. |
++| Normalmaps | MAT-Normalmaps und optionale Surface-Zuordnungen für Meshes und DFM; UV-Auswahl, Tangentenaufbau, Cache und Laufzeitoptionen sind vorhanden. DFM-DetailMap-Materialien wählen für skinned Vertices eine eigene Shader-Variante, binden den Bone-Matrix-Puffer und transformieren generierte Tangenten. | Viewer-A/B für Schiffe, Basen und DFM liegen unter `docs/evidence/renderer/`. Der neue DFM-DetailMap-Pfad ist gebaut, aber visuelle Laufzeitabnahme und Kosten über weitere Szenen bleiben offen. |
+ | Metallic/Roughness | Ergänzende Karten sind in Materialauflösung und PBR-Shader eingebunden; DFM besitzt einen skinned PBR-Pfad. PBR berücksichtigt nun auch lineare Vertex-Tints und `Oc`-Materialopazität. | Kartenwirkung ist asset- und materialabhängig. Tinted/transparent PBR-Materialien, vollständige Asset-Abdeckung und systematische Spielabnahme fehlen noch. |
+ | Cubemaps / Reflexion | PBR bindet GGX-vorgefilterte Specular-Cubes und cosine-konvolvierte diffuse Irradiance. DDS-Cubemaps unterstützen zusätzlich lineare DX10-RGBA16F-Daten für HDR-Werte über 1. Die drei erzeugten Umwelt-Cubes und Metadaten liegen in `Data/NAP/Surface/` und `Data/SDK/fx/SurfaceMaps.ini`. | Ein NAP-only-LancerEdit-A/B lädt `envcube_sun` als `TextureCube`; im LI-Elite-Modellcrop ändern sich 13.492/99.000 Pixel, der Hintergrund bleibt pixelidentisch. Der Effekt ist subtil. Retail-Orientierung, Materialkalibrierung und Ingame-/Hardwareabnahme bleiben offen. Siehe [HDR-Cubemap-Laufzeittest](evidence/renderer/hdr-cubemap-live-ab-20261018/README.md). |
+ | Legacy-Environment-Maps | Bestehende Freelancer-Cubemap-Reflexionen lassen sich unabhängig vom PBR-IBL per Einstellung oder `--render-legacy-environment-maps=on|off` umschalten. Der Standard bleibt `on`, damit ältere Materialien ihr bisheriges Verhalten behalten. | Beide Startwerte laden bis ins Intro. Der gleiche Kamera-A/B-Bildvergleich fehlt noch; externe Bildschirmaufnahmen waren in der letzten Sitzung schwarz. |
+ | HDR und Tonemapping | Linearisiertes Scene-Target, ACES-Tonemapping, linearisierte PBR-Albedo-/Licht-/Emissionswerte und exakte sRGB-Ausgabe im PBR-LDR-Pfad. System- und Nebel-Clearfarben werden ebenfalls vor dem HDR-Clear linearisiert; LDR bleibt unverändert. Ein Source-Audit hat alle 19 Ingame-Fragmentshader und den Postprocess-Ausgang geprüft; 2 Farbraum- und 21 Ambientlicht-Regressionstests bestehen. | Retail-Farbannahmen, visuelle Gleichheit zwischen Legacy/PBR, transparente Effekte, Fog und zusammengesetzte Ingame-Szenen brauchen weiterhin feste Bildvergleiche, Original-Client-Referenz und Hardware-GPU-Abnahme. HDR/LDR-Vergleiche: `docs/evidence/renderer/postprocess-four-mode-ab-20261017/` und der same-session-Hi02-Lauf `docs/evidence/renderer/hdr-ldr-hi02-live-ab-20261018/`; letzterer zeigt in dieser Legacy-Szene nur geringe Pixelabweichung und ersetzt keine Material-/Emissions-Referenz. Shaderaudit: `docs/evidence/renderer/hdr-shader-color-contract-audit-20261018.md`; Clear-Farbvertrag: `docs/evidence/renderer/hdr-clear-color-contract-20261018.md`. |
+ | Bloom | HDR-Extraktion mittelt jetzt ein vollständiges 4×4-Quellfenster in Viertelauflösung; aufrundende Zielmaße behalten Randpixel bei ungeraden Fenstergrößen. Basis-, mittlere und breite Blur-Stufen sowie Schwelle, Radius, Auflösung und Kernel sind konfigurierbar. | Die Extraktion beseitigt das bisherige Unterabtasten der zentralen vier Texel. Der Code führt alle drei Stufen aus. NAP-only M01A-Läufe am 19.10. vergleichen Bloom ein/aus und schalten in einem dritten Lauf zusätzlich Partikeleffekte aus. Der große Ring verschwindet mit den Explosionspartikeln; NAP-Fuse- und ALE-Daten verknüpfen ihn mit dem `planetflare`-Flashbang der Freeport-7-Explosion und grenzen ihn von Bloom ab. Die bewegten Frames sind nicht pixelgenau, die einzelne Flashbang-Instanz bleibt offen. Siehe [`NAP M01A Bloom-/Partikelmatrix`](evidence/renderer/nap-full-runtime-20261019/README.md). GPU-Kosten bleiben offen. |
++| Partikelpfad | `ParticleBuffer.RemoveAt` verschiebt beim Entfernen die kürzere Seite des Ringpuffers und bewahrt dabei die Reihenfolge. Basic-, orientierte, rechteckige und Perp-Partikel überspringen jetzt CPU-Arbeit für Alpha-Werte bis `ParticleEffectPool.MinimumVisibleAlpha`; bei Perp-Partikeln wird zuerst die akkumulierte Orientierung aktualisiert. | `AddParticle` verwirft dieselben Alpha-Werte, daher ändern sich weder sichtbare Geometrie noch Blend-Reihenfolge. Wie häufig der Fall auftritt und welchen Framezeitgewinn er bringt, ist noch nicht gemessen. Beam-Punkte bleiben unverändert, da ihr Entfernen die Beam-Topologie verändern könnte. |
++| Projektil-Effekt-Culling | `ProjectileRenderer` prüft den Partikeleffekt nach der Simulation gegen die aktuelle Kamerafrustum und lässt Simulation, Beams und Effektlichter weiterlaufen. Für Effekte ohne statischen Radius berechnet `ParticleEffectInstance` einen konservativen Radius aus den aktuell lebenden Billboards, Rechtecken, Beam-Punkten und verschachtelten Partikeleffekten. Quadratische Distanzschranken überspringen Partikel, die den bisherigen Maximalradius sicher nicht erweitern; Motion-Blur-Partikel verwenden dafür eine konservative Cauchy-Schwarz-Schranke. Profil-CSV-Zähler unterscheiden geprüfte Effekte, verfügbare Bounds und verworfene Draws. | Ein NAP-only-Hi02-Capture belegt 5.954 verfügbare Bounds und 977 übersprungene Effektinstanzen in 300 Frames; ohne dynamische Bounds waren es null. Drawcall- und GPU-Zeit-p50 sanken im zweiten Lauf, aber bewegte Szene und Projektilverlauf waren nicht fixiert und FPS-p50 änderte sich nicht. Daraus folgt kein Performancegewinn. Die CPU-Arithmetik wurde reduziert, der Laufzeitgewinn ist noch nicht kontrolliert gemessen. Unbekannte Appearance-Typen, ungültige Werte und mehr als 16 Verschachtelungsebenen deaktivieren das Culling sicher. Eine visuelle Prüfung mit fester Kamera und eine kontrollierte Vorher-/Nachher-Leistungsmessung bleiben offen. Siehe [Projectile-effect culling live profile](evidence/renderer/projectile-effect-culling-live-20261020/README.md). |
++| Transparente Draw-Commands | Transparent-Commands und Sortierindizes wachsen bei Bedarf geometrisch über die bisherige 16.384-Grenze hinaus; beide Arrays behalten dieselbe Kapazität. Der Sortiervergleich wird pro CommandBuffer wiederverwendet und nach einer Puffervergrößerung auf das neue Array umgestellt. Leere Queues werden ohne Sortieraufruf übersprungen. | Unit-Tests prüfen geometrisches Wachstum und fügen 16.385 Commands ein; derselbe Test sortiert die leere und anschließend vergrößerte Queue. Dichte Ingame-Szenen müssen die höhere Kapazität, ihren Speicherbedarf und die FPS-Wirkung der geringeren Allokationen noch prüfen. |
++| Objektlicht-Bindung | `RenderHelpers.ApplyLights` übergibt die nach Priorität ausgewählten Quellindizes kompakt. `RenderMaterial.SetLights` verarbeitet so direkt höchstens acht Lichtindizes pro Materialdraw statt bis zu 128 Frame-Einträge erneut zu durchsuchen; manuell gebaute Lighting-Werte behalten den Bitset-Fallback. | Auswahl-/Bitset-Übereinstimmung ist im `TransientLightTests`-Pfad geprüft. Der CPU- und FPS-Gewinn muss mit derselben festen Szene vor/nach der Änderung gemessen werden. |
++| LOD-/Modell-Culling | Die größte Archetyp- oder Mesh-LOD-Distanz wird ohne LINQ-Iteratoren ermittelt und pro Renderer gecacht, bis sich Modell oder Override-Array ändern. Leere Modelldistanzen blenden das Modell nicht mehr fälschlich aus; Mesh-eigene LOD-Distanzen aktivieren den frühen Distanz-Cull auch ohne Archetypwerte. | Vermeidet wiederholte Scans aller Modellteile im frühen Draw-Cull und erhält gültige Mesh-LODs. Der tatsächliche CPU-/FPS-Gewinn muss in festen Schiff-, Stations- und Asteroiden-Szenen gemessen werden. |
++| Asteroidenfeld-Culling | Asteroidenwürfel und Billboards vergleichen ihre quadrierten Distanzen gegen die jeweiligen Reichweiten; die innere Kandidatenprüfung vermeidet damit wiederholte Quadratwurzeln. | Der Cull-Grenzwert bleibt mathematisch äquivalent für endliche, nichtnegative Reichweiten. Der CPU-Gewinn und Sichtbarkeit an Grenzfällen müssen in dichten NAP-Asteroidenfeldern gemessen werden. |
++| Asteroidenfeld-Puffer | Kandidatenpuffer für dynamische Billboards und Asteroidenwürfel wachsen vor dem Einfügen, wenn ein dichtes Feld die bisherige Standardkapazität überschreitet. | Verhindert Indexfehler bei größeren Feldern; Billboard-Endausgabe bleibt weiterhin auf die konfigurierte Zahl begrenzt und nach Distanz sortiert. Speicherkosten bei Extremfeldern müssen noch gemessen werden. |
++| Asteroidenfeld-Culling | Ausschlusszonen werden ohne LINQ-Iterator geprüft; die Cube-Oberflächenentfernung wird einmal je Cube berechnet. Vor der Wiederverwendung gemeinsamer Cull-Puffer wartet `Update` auf Aufgaben eines vorherigen Fixed-Updates. | Entfernt pro Kandidat Iterator-Allokationen und wiederholte Quadratwurzeln; verhindert parallele Schreibzugriffe, wenn mehrere Fixed-Updates vor `Draw` laufen. FPS-Wirkung und Grenzsichtbarkeit brauchen weiterhin ein festes Asteroidenfeld-Profil. |
++| Temporäre Effekte | `SystemRenderer.SpawnTempFx` reiht keine fehlenden ParticleEffects ein; `ParticleEffectRenderer(null)` gilt sofort als beendet und bleibt auch nach `Restart()` beendet. Der Partikel-Cull verwendet die vorhandene vorberechnete Distanzkonstante statt `Math.Pow` pro Effekt und Frame. Kurzlebige Effektlichter akkumulieren nur endliche Framezeiten und sättigen ihr Animationsalter, bevor es nicht-endlich werden kann. Über `SpawnTempFx` erzeugte Partikeleffekte simulieren außerhalb der Distanzgrenze weiter und können regulär auslaufen; dauerhafte Effekte bleiben gecullt. Verschachtelte Partikel-Lebenseffekte verwenden wiederverwendete IDsammlungen und entfernen beendete Kind-Effekte ohne HashSet- und LINQ-Array-Allokationen pro Update. | Regressionstests decken Null-Effekt-Lebenszyklus, Kind-Effekt-Ende und die Wiederverwendung der IDsammlung ab. Fehlende oder nicht auflösbare ALE-Effekte bleiben als mögliche Ursache unsichtbarer Einzel-Explosionen gesondert zu diagnostizieren. |
+ | Antialiasing | SMAA-Pässe und MSAA-Auflösung; HDR/LDR-Kombinationen sowie Resize und Minimize/Restore wurden auf OpenGL/Mesa geprüft. | Andere Backends/Treiber, wiederholte Lifecycle-Zyklen und Fehler-Injektion stehen aus. |
+-| Nomad-Gradient | Der HLSL-Shader begrenzt den View-/Normal-Dot-Product nun wie der frühere LibreLancer-Shader auf `[0, 1]`, anstatt den gesamten signierten Bereich auf `[0, 1]` umzurechnen. | Produktionsshader-Build und gezielter Nomad-Schiff-A/B mit Retail-NAP-Daten stehen aus. Quellvergleich: `docs/evidence/renderer/nomad-gradient-legacy-parity-20261018.md`. |
++| GPU-Subpass-Abbruch | Postprocess-, Bloom-, SMAA-, SSAO- und MSAA-Subpasses melden `Begin`, `End` oder `Abort`. Nur ein erfolgreich beendeter Subpass veröffentlicht seine geschriebenen Ressourcen für nachfolgende Pässe. | Zwei Regressionstests prüfen, dass abgebrochene Ausgaben nicht verfügbar werden und erfolgreiche Ausgaben weitergereicht werden. Fehler-Injektion im nativen Backend bleibt offen. Siehe Patch `2407-render-subpass-abort-contract.patch`. |
++| Nomad-Gradient | Der HLSL-Shader begrenzt den View-/Normal-Dot-Product wie der frühere LibreLancer-Shader auf `[0, 1]` und bindet MAT-`BtSampler` als Legacy-Facing-Gradient; `NtSampler` bleibt Rückfall, falls BT fehlt. | Auswahlfälle sind regressionsgeprüft und der Shader wird im Release-Build kompiliert. Gezielter Nomad-Schiff-A/B mit Retail-NAP-Daten und Hardware-GPU steht aus. Quellvergleich: `docs/evidence/renderer/nomad-gradient-legacy-parity-20261018.md`. |
+ | GPU-Readback | Asynchrones OpenGL-Textur-Readback verwendet PBO und Fence. Synchron liest Desktop-GL die angeforderte Mip-Ebene mit `glGetTexImage` und kopiert die Region in den Zielbereich; GLES verwendet ein temporäres FBO und `ReadPixels`. Pack-Alignment und PBO-Bindung werden wiederhergestellt. | Ein Release-Runtime-Probe mit Mip 1, Teilrechteck und Zieloffset besteht auf Mesa/OpenGL mit Intel HD 4600. Komprimierte Formate werden ausdrücklich abgelehnt. GLES-Lauf, Fehler-Injektion und Editor-Export bleiben offen. Siehe `docs/evidence/renderer/gl-texture-readback-smoke-20261018.md` und `docs/evidence/renderer/gl-texture-async-readback-lifecycle-20261018/`. |
+ | Postprocess-Lifecycle | Postprocess-Pässe werden in umgekehrter Ausführungsreihenfolge entsorgt; bei einem Fehler läuft die Freigabe aller übrigen Pässe weiter. Der Plan ist idempotent entsorgbar und meldet Fehler gebündelt. | Regressionstests decken Reihenfolge, Fehlerfortsetzung und wiederholtes Dispose ab. Fehler im eigentlichen Backend-Ressourcenfreigabepfad und Kontextverlust sind weiter offen. |
+ | Systemrenderer-Lifecycle | `SystemRenderer.Dispose()` versucht die Freigabe aller Frame-/Effekt-/Target-Ressourcen und GPU-Timerabfragen auch dann, wenn einzelne Freigaben fehlschlagen; Fehler werden gebündelt. Wiederholtes Dispose ist wirkungslos. | Fehlerfortsetzung der allgemeinen Bereinigungsroutine ist unit-getestet. Native GL-Fehlerinjektion und Kontextverlust bleiben offen. Siehe `docs/evidence/renderer/system-renderer-cleanup-20261018/`. |
+ | RenderContext-Lifecycle | SDL2/SDL3 geben den RenderContext vor dem nativen Kontextabbau frei. Nach Abschluss der GPU-Fences werden Shader, SMAA-Texturen, Fullscreen- und Renderer2D-Puffer, Font-Texturen sowie der unmanaged 2D-Pool auch bei Einzel-Fehlern bereinigt. | Headless-Regression prüft Fence-Drain, Wiederholbarkeit und bekannte Kontext-Ressourcen. GL-native Fehlerpfade und Kontextverlust bleiben offen. Siehe `docs/evidence/renderer/render-context-shutdown-20261018/`. |
+ | Shader-Cache über Context-Wechsel | Built-in-Shaderbündel werden je `RenderContext` neu bezogen; `AsteroidBandMaterial` hält keinen globalen Shaderverweis mehr. | Headless-Regression prüft den Wechsel nach dem Schließen des ersten Shader-Scopes. Native GL-Kontextverlust- und Gerätewechselabnahme bleiben offen. Siehe `docs/evidence/renderer/render-context-shader-cache-20261018.md`. |
+-| Shader-Kompilierung | Alle 25 Shader-Bundles und die definierten Feature-Permutationen kompilieren mit dem im Repository enthaltenen DXC. | Belegt den HLSL-/SPIR-V-Compilerpfad, nicht die Pipeline-Erstellung oder das Zeichnen auf realen Treibern. Siehe `docs/evidence/renderer/shader-bundle-dxc-audit-20261018.md`. |
+-| Dynamische Lichter und Schatten | Persistente und kurzlebige Lichter werden priorisiert; `lgt_effect`-Lichter von fliegenden Projektilen folgen nun dem Projektilalter und seiner Position. Ein ausgewähltes Richtungslicht läuft durch Shadow-Map-Pass und 3×3-PCF. Alpha-Test-Texturen werden auch in PBR-Depth-/Shadow-Pässen anhand eines Material-Uniforms ausgeschnitten; blendtransparente Materialien werfen keine Schatten. Lichtprojektion ist im Licht-XY-Raum verankert und texelgesnappt; Mesh-Cullingradien berücksichtigen `RenderScale`. | Unit-Tests decken Lichtkurvenzeit, Position, Gruppe und ungültige Radien für Projektil-Lichter ab. Hi02 belegt Pass, Lichtauswahl und Live-Schaltung auf einer OpenGL-GPU. Kamera-Fit-/Stabilitäts- und RenderScale-Radiustests bestehen. Ein NAP-only-Hi02-A/B auf Intel HD 4600 bestätigt den aktiven Pass bei Bias 0 und 0,02; der Hull-Unterschied ist subtil und kalibriert keinen empfohlenen Wert. Eine Ingame-Abnahme von Waffenfeuer-/Projektillichtern, Offscreen-Castern, weiteren Materialien/Szenen und GPU-Kosten bleibt offen. Siehe `docs/evidence/renderer/shadow-map-hi02-live-toggle-20261017/`, `docs/evidence/renderer/shadow-camera-stability-20261018.md` und `docs/evidence/renderer/scaled-model-culling-20261018.md`. |
+-| Diagnose | CPU-Framezeitprofile, asynchrone OpenGL-GPU-Passzeiten, Bloom-/Shadow-Passzeiten, Ziel-/Speicherschätzungen und CSV-Ausgabe. Environment-Cubemaps mit mehreren Catalog-Aliasen werden im geschätzten GPU-Texturspeicher nur einmal gezählt und bei Bereinigung auch nur einmal freigegeben. | Langzeitprofile und plattformübergreifende Vergleichsbaselines fehlen. Einzelne asynchrone Samples sind keine FPS-Baseline. |
++| Shader-Kompilierung | Alle 26 Shader-Bundles und die definierten Feature-Permutationen kompilieren mit dem im Repository enthaltenen DXC; der Release-Build vom 19.10. bindet zusätzlich den skinned DFM-DetailMap-Shader ein. Der SDL_GPU/Vulkan-Pipeline-Audit erstellte alle 3.495 Produktionspipelines. | Shader- und Pipeline-Erstellung sind belegt, nicht das Zeichnen realer Assets auf unterstützten Treibern. Der Haswell-Vulkan-Treiber meldet unvollständige Unterstützung. Siehe [Pipeline-Audit 2026-10-19](evidence/renderer/sdl-gpu-production-pipeline-audit-20261019.md). |
++| Dynamische Lichter und Schatten | Persistente und kurzlebige Lichter werden priorisiert; `lgt_effect`-Lichter von fliegenden Projektilen folgen nun dem Projektilalter und seiner Position. Ein ausgewähltes Richtungslicht läuft durch Shadow-Map-Pass und 3×3-PCF. Alpha-Test-Texturen werden auch in PBR-Depth-/Shadow-Pässen anhand eines Material-Uniforms ausgeschnitten; blendtransparente Materialien werfen keine Schatten. Lichtprojektion ist im Licht-XY-Raum verankert und texelgesnappt; Mesh-Cullingradien berücksichtigen `RenderScale`. Der Shadow-Frustum-Fit hält seine acht Ecken in einem Stack-Puffer statt pro Frame ein Array zu allozieren. Die Frame-Lichtaufnahme verwirft jetzt zusätzlich nicht-endliche Positionen, Richtungen, Farben, Attenuation- und Projektionsparameter, bevor Priorisierung oder Shaderbindung sie verwenden. | Unit-Tests decken Lichtkurvenzeit, Position, Gruppe und ungültige Radien für Projektil-Lichter ab. Hi02 belegt Pass, Lichtauswahl und Live-Schaltung auf einer OpenGL-GPU. Kamera-Fit-/Stabilitäts- und RenderScale-Radiustests bestehen. Ein NAP-only-Hi02-A/B auf Intel HD 4600 bestätigt den aktiven Pass bei Bias 0 und 0,02; der Hull-Unterschied ist subtil und kalibriert keinen empfohlenen Wert. Eine Ingame-Abnahme von Waffenfeuer-/Projektillichtern, Offscreen-Castern, weiteren Materialien/Szenen und GPU-Kosten bleibt offen. Siehe `docs/evidence/renderer/shadow-map-hi02-live-toggle-20261017/`, `docs/evidence/renderer/shadow-camera-stability-20261018.md` und `docs/evidence/renderer/scaled-model-culling-20261018.md`. |
++| Diagnose | CPU-Framezeitprofile trennen nun Simulation-Update von Draw plus GPU-Submit; asynchrone OpenGL-GPU-Passzeiten, Bloom-/Shadow-Passzeiten, Ziel-/Speicherschätzungen und CSV-Ausgabe sind ebenfalls enthalten. Environment-Cubemaps mit mehreren Catalog-Aliasen werden im geschätzten GPU-Texturspeicher nur einmal gezählt und bei Bereinigung auch nur einmal freigegeben. Fehlende nullable GPU-Timer-Handles werden beim Polling übersprungen; das Abschalten des Profilings nutzt denselben fehlerfortsetzenden Freigabepfad wie der Systemrenderer-Lifecycle. | Fokustests prüfen fehlende und erfolgreiche Timer-Samples sowie Cleanup-Fehlerfortsetzung. Langzeitprofile und plattformübergreifende Vergleichsbaselines fehlen. Einzelne asynchrone Samples sind keine FPS-Baseline. |
++
++Der Null-Lichtpfad ist mit `RenderLightingTests.SetLightsAcceptsAmbientOnlyLightingWithoutSourceOwner` direkt abgesichert: Ambient-Beleuchtung ohne `SourceLighting`-Besitzer muss gültig bleiben. Der NAP-only-Intro-Smoke in [Intro-Licht-Smoke](evidence/renderer/dynamic-lighting-intro-smoke-20261018/README.md) erreichte FP7 mit dynamischer Beleuchtung an und aus ohne Renderer-Ausnahme. Die visuellen Unterschiede zeigen, dass deaktivierte dynamische Beleuchtung das Intro deutlich abdunkelt; abschließende Kalibrierung und Hardware-Performance sind offen.
+ 
+ ## Neueste Ingame-Beobachtung
+ 
+@@ -45,9 +57,14 @@
+ Seite mit Materialname `none`; der `SphFile`-Pfad erzeugt dafür keine
+ Cubemap-Sphere-Geometrie. Der sichtbare Stern und Lens Glow werden separat über
+ `StarArch.ini` und `SunRenderer` gezeichnet. Ein früherer NAP-only A/B zeigte
+-eine sichtbare Lens-Glow-Schalterwirkung. Der `sun.sph`-Hinweis belegt daher
++eine sichtbare Lens-Glow-Schalterwirkung. Der Fade-Cull berücksichtigt jetzt den konfigurierten Lens-Glow-Radius statt nur den Sonnenscheibenradius. Der `sun.sph`-Hinweis belegt daher
+ keine fehlende sichtbare Sonne oder Lens-Glow-Funktion; Details stehen unter
+ [`Sun sphere asset and renderer path`](evidence/renderer/sun-sph-placeholder-20261018.md).
++Ein deaktivierter Lens-Glow-Draw überspringt weiterhin seinen Vertexbereich, damit
++nachfolgende Sun-Spines ihre eigenen Vertices verwenden. Dieser Indexpfad ist
++quellseitig korrigiert und die vier Quad-Offsets sind durch
++`SunRendererVertexLayoutTests` abgedeckt; ein NAP-Lauf mit einer Sonne, die
++beide Effekte enthält, steht als visuelle Bestätigung noch aus.
+ 
+ Der NAP-only FP7-Intro-Vergleich vom 2026-10-17 zeigt im `Original`-Profil
+ und mit den zusätzlichen Renderfunktionen aus dieselben gesättigt blauen
+@@ -157,6 +174,18 @@
+    eindeutig als sRGB-Eingabe oder lineare Größe behandeln. Beleuchtung und
+    Blending im HDR-Ziel müssen konsistent linear erfolgen; LDR muss unverändert
+    als Rückfallprofil erhalten bleiben.
++   Patch 2433 behebt eine dabei gefundene doppelte sRGB-Linearisierung im HDR-
++   Pfad von `IllumDetailMapMaterial`: `ApplyPixelLighting` konvertierte den
++   Diffuse-Sample bereits; für die Illumination-Mischung wird jetzt eine eigene
++   lineare Kopie benutzt. Der LDR-Pfad bleibt unverändert. Die vollständige
++   Farbvertrag-Abnahme mit Material-, Alpha- und Clear-Fixtures bleibt offen.
++   Patch 2473 stellt die CPU-seitige sRGB-EOTF/OETF als gemeinsame
++   Renderhilfen bereit und prüft Transfer, Breakpoints, Werte über 1.0 sowie
++   unverändertes Alpha. Zusammen mit den vorhandenen Clear-Tests bestehen jetzt
++   alle 10 `RendererColorSpaceTests`. Feste HDR/LDR-Bildvergleiche für reale
++   Materialien und Effekte sowie die Annahme sRGB-kodierter Retail-Farben
++   bleiben offen. Testumfang und Grenzen:
++   [Farbtransfer-Regressionen](evidence/renderer/color-space-transfer-tests-20261020.md).
+ 2. **PBR/IBL visuell abnehmen.** GGX-Prefilterung und diffuse Irradiance sind
+    in Generator, NAP-Assets, Metadaten und Shaderpfad vorhanden. Cubemap-
+    Orientierung, Roughness-Verlauf, Energieerhaltung, Normalstärke und fehlende
+@@ -222,12 +251,24 @@
+    [`Soft-particle M01A A/B`](evidence/renderer/soft-particle-m01a-explosion-ab-20261018/README.md).
+    Sonnen-/Planetenatmosphären, Lens Glow, Jump-Gates,
+    Tradelanes, Laser, Explosionen und Partikel ebenfalls in repräsentativen
+-   Szenen abnehmen.
++   Szenen abnehmen. Die konfigurierte Glow-Ring-Sequenz wird nun auch beim
++   Eintreffen am Zieltor gestartet, sofern `render_jump_gate_effects` aktiv ist;
++   Laufzeitbild und Retail-Zeitabgleich bleiben offen.
+ 5. **Render-Graph backendneutralisieren.** Der Systemrenderer und Postprocessing
+    führen ihre Pässe bereits über den Graph-Scheduler aus und validieren
+    Attachment-Verträge. Die Attachment-Formate in den Contracts tragen nun keine
+    GL-Backendnamen mehr; die konkreten Speicherformate werden weiterhin vom
+-   Backend angefordert. Der aktuelle Systemrenderer enthält keine direkten
++   Backend angefordert. Editor-Overlay, Physik-Debuglinien und AA-Auflösung
++   deklarieren ihre Farb-/Tiefenzugriffe jetzt im Graph; dessen Ressourcen-
++   abhängigkeiten ordnen diese Actions auch ohne Namensverkettung ein. Ein
++   `FrameState`-Token wird vom Frame-Setup erzeugt und von Tiefen-, Schatten-,
++   Opaque-, Sterne- und Transparenzpass gelesen; dadurch folgen diese Pässe dem
++   Setup über einen Ressourcenvertrag. Während Callback-Ausführung weist der
++   Graph Änderungen, erneute Ausführung und Schedule-Kompilierung zurück, damit
++   ein Callback die laufende Frame-Reihenfolge nicht invalidieren kann. Graph-Tests
++   decken sowohl den vollständigen Forward-Pass-Ablauf als auch Lesezugriffe vor
++   dem nächsten Writer ab. Der aktuelle
++   Systemrenderer enthält keine direkten
+    GL-Aufrufe; seine Pass-Callbacks setzen jedoch sofort Zustand und Ressourcen
+    über den konkreten `RenderContext`, dessen Laufzeitfabrik weiterhin das
+    OpenGL-Backend erzeugt. Der Pass-Graph plant und validiert Callbacks, zeichnet
+@@ -241,7 +282,7 @@
+    nur diese Shader-Ressourcengrenze; Spielshader-Bindung und Renderer-Ausführung
+    sind weiterhin offen.
+ 6. **Vulkan/SDL_GPU-Spike und Backend.** Der Produktionsshader-Audit erstellt
+-   und gibt alle Varianten aus 25 Shader-Bundles frei. Für `Basic_FVF` und
++   und gibt alle Varianten aus 26 Shader-Bundles frei. Für `Basic_FVF` und
+    `PBR` erhält er die Produktionsdeklaration von `FVFVertex`, für
+    `Basic_Skinned` und `PBR_Skinned` jene von `DfmTangentVertex`. Der
+    Produktions-PBR-Draw-Smoke nutzt ebenfalls das aus der echten
+@@ -256,31 +297,131 @@
+    synthetische Szenegeometrie. Siehe
+    [NAP SDL_GPU Bretonia Elite A/B](evidence/renderer/br-elite-sdl-gpu-nap-20261019/README.md).
+    Patch 2399 assembliert den CMP-Construct-Baum und wendet den authored
+-   Teiltransform auf den ausgewählten Diagnose-VMesh an. Das bleibt ein Draw und
+-   ist noch kein vollständiger Schiffsnachweis. CMP-Teiltransforms für alle
+-   Komponenten, sämtliche Schiffsmaterialien, BC4/BC5, Cubemaps, Skinning,
+-   Renderziele und Präsentation müssen in realen Szenen zusammen geprüft werden;
+-   Patch 2399 braucht noch einen NAP-Lauf mit einem Teil, dessen Construct einen
+-   sichtbaren Nicht-Identitätstransform hat.
++   Teiltransform auf den ausgewählten Diagnose-VMesh an. Patch 2400 ergänzt eine
++   Parts-Auswahl, Patch 2401 normalisiert Quellformate mit Normalen und UV auf
++   den SDL_GPU Position/Normal/UV0-Stream, Patch 2402 meldet Komponenten- und
++   VMesh-Formate bei Auswahlfehlern und Patch 2403 erlaubt gezielte
++   Surface-off-Zeichnungen ohne Surface-Zuordnung. Der erste Tail-Aufruf nutzte
++   den UTF-Knotennamen `Part_br_tail_lod1`; die CMP-Objektbezeichnung lautet
++   `br_tail_lod1`. Der erfolgreiche NAP-Lauf zeichnete diesen Nicht-Root-Part
++   mit Construct-Position `(0.000, -0.543, 7.960)` und derselben Mesh-/Material-
++   Zuordnung in Surface-off und Surface-on. Beide Läufe erreichten 4/4 Coverage-
++   Probes; Surface-on lud BC5-Normal sowie BC4-Roughness und Metallic. Siehe
++   [CMP-Part-Transform A/B](evidence/renderer/cmp-part-transform-20261019/README.md).
++   Das bleibt ein Draw und ist kein vollständiger Schiffsnachweis. CMP-Transforms
++   und sämtliche Materialien aller Komponenten, BC4/BC5, Cubemaps, Skinning,
++   Renderziele und Präsentation müssen in realen Szenen zusammen geprüft werden.
++   Patch 2426 ergänzt für den SDL_GPU-Diagnosepfad die Diffuse-Textursuche in
++   Komponenten-TXM, CMP-TXM und zuletzt externer MAT/TXM. Der `br_elite`-Lauf
++   mit externer MAT zeichnet den Tail-Teil und lädt seine Surface-Karten; ein
++   Lauf ohne MAT löst diesen Asset-Satz nicht auf, weil seine Materialbibliothek
++   extern liegt. Die eingebettete Suchreihenfolge ist damit noch nicht durch ein
++   eingebettetes Asset zur Laufzeit bestätigt und bleibt Diagnosecode, kein
++   Ersatz für die noch fehlende SDL_GPU-Spielrenderer-Ausführung. Siehe
++   [CMP-Texturauflösung](evidence/renderer/sdl-gpu-cmp-texture-lookup-20261019.md).
+    Erst nach erfolgreichem vollständigem Spike den gesamten
+    Spiel- und Editorpfad portieren; OpenGL bleibt währenddessen die Vergleichs-
+    und Rückfallreferenz. Der Audit auf Mesa/Vulkan Haswell ist wegen der
+    eingeschränkten Treiberunterstützung kein GPU-Kompatibilitätsnachweis.
++   Ein erneuter Pipeline-Audit lief am 19.10. mit `SDL_VIDEODRIVER=offscreen`
++   ohne Desktop-Display durch und erstellte dieselben 3.495 Pipelines. SDL
++   meldete, dass `VK_EXT_headless_surface` fehlt; der Pipeline-Audit braucht
++   keine Swapchain. Das belegt weiterhin weder Szeneausgabe noch Pixelbild.
++   Details und exakter Aufruf stehen im
++   [SDL_GPU-Pipeline-Audit](evidence/renderer/sdl-gpu-production-pipeline-audit-20261019.md).
++   Der SDL_GPU-Skinning-Readback validiert sein Coverage-Dreieck jetzt vor
++   Geräte- und Ressourcenanlage; ein Regressionstest prüft fehlende und
++   unvollständige Dreiecke. Das ist Diagnosepfad-Stabilität, keine DFM-Abnahme.
+    Details:
+    [SDL_GPU FVF/DFM-Pipeline-Audit](evidence/renderer/sdl-gpu-real-fvf-input-pipeline-20261019.md).
++   Patch 2471 kapselt den SDL_GPU-Gerätebesitz und prüft den GPU-Leerlauf vor
++   der Zerstörung. Patch 2472 verwendet denselben Besitzer auch im
++   Produktionspipeline-Audit und garantiert die SDL-Fenster-/Video-Bereinigung
++   bei Fehlern. Ein Release-Build sowie Shader- und Pipeline-Audits unter
++   SDL-Offscreen/Vulkan bestanden am 20.10.; 26 Shader-Bundles kompilierten
++   6.990 Stages, und 3.495 Produktionspipelines wurden erstellt und freigegeben.
++   SDL meldete weiterhin fehlendes `VK_EXT_headless_surface` und
++   unvollständige Haswell-Vulkan-Unterstützung. Der Spielrenderer verwendet
++   weiterhin OpenGL; dies ist kein Nachweis für SDL_GPU-Szenenbild oder
++   Plattformqualität. Details:
++   [SDL_GPU Geräte-Lebenszyklus-Audit](evidence/renderer/sdl-gpu-device-lifecycle-20261020.md).
+ 7. **Stabilität und Performance.** Feste Szenen und Kameras für Intro,
+    Kampf, Nebel, Asteroidenfeld, Basis, Planet und DFM erfassen. CPU/GPU-Zeit,
+    Drawcalls, Uploads, Speicher und Pipeline-Kompilierung mit identischen
+    Optionen vergleichen. Der CLI-Modus `--render-profile-capture=on` exportiert
+    dafür 300 Frames ohne sichtbares Debug-Overlay und führt die am ersten
+-   Profilframe aktiven Renderoptionen als JSON in jeder CSV-Zeile mit. Live-
+-   Änderungen während einer Aufnahme müssen weiterhin getrennt protokolliert
+-   werden. Ein aktueller NAP-only-Release-Lauf mit allen Renderoptionen an
++   Profilframe aktiven Renderoptionen als JSON in jeder CSV-Zeile mit. Der Modus
++   `--render-profile-capture=armed` aktiviert GPU-Timing, beginnt die 300 Frames
++   aber erst nach F9. Für reproduzierbare Einzelspieler-Vergleiche hält F1 die
++   Simulation auch bei aktivem UI-Tastaturfokus an; F9 startet erst danach. Die
++   Chase-Kamera auslaufen lassen und den Pause-Menü-Zustand konstant halten;
++   das Pausemenü bleibt Teil der Aufnahme und muss zwischen A/B-Läufen gleich
++   bleiben. Shaderseitige Animationen hält der Modus nicht an. Das Profil enthält
++   außerdem pro Frame die Anzahl transparenter Render-Commands sowie die bis zum
++   Capture-Punkt ausgeführten VertexBuffer-Drawcalls. Live-Änderungen während
++   einer Aufnahme müssen weiterhin getrennt protokolliert
++   werden. `ProjectileRenderer.PrepareRender` prüft aktive Projektile jetzt
++   direkt in der struct-basierten `Ids.GetAllocated()`-Iteration statt über
++   LINQ-`Where`; damit entfallen Filteriterator und Boxing pro Frame. Der
++   CPU-/FPS-Effekt muss in einer festen Kampfaufnahme gemessen werden.
++   `VertexResourceAllocator.FreeList.TryAllocate` sucht den kleinsten passenden
++   freien Indexbereich jetzt mit einer direkten Schleife; LINQ-Iterator,
++   Zwischentupel und `MinBy`-Suche entfallen beim GPU-Pufferbezug. Die
++   Auswahl bleibt Best-Fit. Der Effekt betrifft Pufferallokationen und muss
++   unter hoher Mesh-/Effektlast gemessen werden. Die
++   Profil-CSV schlüsselt transparente Befehle zusätzlich in
++   Material-, Fade-, Override- und Billboard-Typen auf; diese Zähler zeigen
++   eingereihte Arbeit und ersetzen keine GPU-Draw- oder Pixelkostenmessung.
++   Die CSV führt jetzt außerdem `dropped_simulation_ticks_total` pro
++   Frame; ein Anstieg markiert überlastete Samples. Ein aktueller NAP-only-
++   Release-Lauf mit allen Renderoptionen an
+    bestätigte den CLI-Export und lieferte 300 CPU-/GPU-Samples samt Optionssnapshot
+    (FPS-Median 89,13; 32 verspätete Simulationstakte beim Introübergang). Auch
+    dieser einzelne bewegte M01A-Lauf ist nur ein Diagnoseprofil, keine stabile
+-   Baseline. Siehe
+-   [Release-Profil mit aktiven Renderoptionen](evidence/renderer/profile-capture-release-smoke-20261018/README.md).
++   Baseline. Zwei weitere Hi02-Profile mit vollständigem und identischem
++   Optionssnapshot auf dem Release-Client 19edc4a erfassten jeweils 300 Frames;
++   `--invulnerable=on` verhinderte einen vorzeitigen Spielertod. Die FPS-Mediane
++   lagen bei 62,94 und 55,57, der Transparenzpass im Mittel bei 16,484 und
++   14,486 ms. Die Läufe meldeten 86 und 147 verworfene Simulationstakte; Kamera,
++   NPCs und Effekte bewegten sich weiter. Damit sind sie keine stabile Baseline
++   und weisen keinen einzelnen Cache-/Rendereränderungen einen FPS-Gewinn zu.
++   Der neue [Overload-Zähler-Lauf](evidence/renderer/profile-overload-counter-20261019/README.md)
++   bestätigt die CSV-Spalte und markiert 472 verworfene Takte in 300 Frames.
++   Die Passanalyse des 300-Frame-Hi02-Asteroidenprofils weist median 50,45 ms
++   auf den Opaque- und 22,01 ms auf den Transparent-Pass aus. Die Mesa-Kennung
++   `NVE7` ist die NVIDIA Quadro K1100M unter Nouveau. Die Zahlen lokalisieren weitere
++   Profilierungsarbeit, sind aber keine Hardware-Baseline. Details und Grenzen:
++   [Hi02 GPU-Pass-Analyse](evidence/renderer/asteroid-culling-runtime-20261020/gpu-pass-analysis.md).
++   Patch 2475 ergänzt dazu Drawcall-Zähler für Systemobjekte, Asteroidenfelder,
++   Nebel und transparente Commands. Ein neuer 300-Frame-Lauf meldet p50 36
++   Drawcalls für opake Objekte, 3 für Asteroiden und 747,5 für den transparenten
++   Pass. Diese Werte messen Aufrufmengen, keine gruppenspezifische GPU-Zeit;
++   `NVE7` ist die Quadro K1100M unter Nouveau. Feste Kamera und wiederholte
++   Ziel-GPU-Läufe stehen noch aus. Siehe
++   [Drawcall-Aufschlüsselung](evidence/renderer/pass-drawcall-breakdown-20261020.md).
++   Zwei vollständige Optionsprofile und ein Explorationslauf mit deaktivierten
++   Surface-/PBR-Maps liefen am 19.10.2026 auf Release `19edc4a`, Intel HD 4600,
++   1280×720 und derselben bewegten M01A-Mission. Die Vollprofile lagen im letzten
++   150-Frame-Abschnitt bei 40,04 und 52,80 FPS Median, der Maps-aus-Lauf bei
++   47,56 FPS. Die Streuung und die inkonsistente Rangfolge verhindern eine
++   Zuordnung des Unterschieds zu den Maps; insgesamt gab es 355–467 verworfene
++   Simulationstakte. Die Läufe bestätigen die kombinierte OpenGL-Ausführung,
++   aber keine stabile Baseline oder RTX-5060-Prognose. Rohdaten und Grenzen:
++   [Full-quality NAP profiles](evidence/renderer/full-quality-capture-20261019/README.md).
++   Ein armed Full-Options-Lauf pausierte M01A mit F1, startete nach der
++   Kamera-Beruhigung mit F9 und exportierte 300 Frames aus einem verifizierten
++   NAP-only-Bestand. Mit eingeschalteten Schatten lagen FPS-p50/p95 bei
++   40,59/64,77; GPU-p50: opaque 5,49 ms, transparent 1,21 ms, SSAO 1,08 ms,
++   Schattenkarte 0,20 ms. Der Missions-Trigger blieb nach der Pause stehen,
++   während der kumulative Overload-Zähler weiter von 1606 auf 1866 stieg.
++   Das ist ein Diagnoseprofil, keine stabile Baseline; siehe
++   [pausiertes Full-Options-Profil](evidence/renderer/paused-full-options-nap-profile-20261019/README.md).
++   Vorheriges Profil und beide Wiederholungen samt Logs, CSVs und Manifest:
++   [Hi02-Profile auf Intel HD 4600](evidence/renderer/full-quality-profile-repeats-20261019/README.md).
++   Das ältere 03bfd87-Profil mit 37,04 FPS Median bleibt ein einzelner
++   Diagnosepunkt, kein kontrollierter Vorherwert. Siehe auch
++   [Release-Profil mit aktiven Renderoptionen](evidence/renderer/profile-capture-release-smoke-20261018/README.md)
++   und [früheres Hi02-Profil](evidence/renderer/asteroid-field-intel-profile-20261019/README.md).
+    Resize, Minimize/Restore, Kontextverlust, Shaderfehler
+    und Ressourcenfreigabe wiederholt prüfen.
+ 8. **Release-Abnahme.** Linux und Windows auf dokumentierten GPUs/Treibern
+@@ -553,3 +694,249 @@
+ visuelle Qualität der Effekte. Ein späterer Frame-Capture zeigt Station, Schiffe,
+ Nebel, Sterne und Explosion in der M01A-Intro-Szene; er ist kein Ein/Aus-A/B und
+ belegt keine FPS. NAP-Manifest, Paketverifikation, Bild und Laufzeitgrenzen stehen unter [`Vollständiger NAP-only-Renderer-Lauf`](evidence/renderer/nap-full-runtime-20261019/README.md).
++
++Ein zusätzlicher NAP-only-Lauf mit HDR, Normalmaps und Surface-PBR-Maps aktiv
++und Bloom, SSAO sowie Schatten deaktiviert startete am 19.10. auf Mesa OpenGL
++4.6 / Intel HD 4600 über den nativen Wayland-Treiber und betrat Hi02. Der
++Test-Save steht in `Data/NAP/.runtime-test-stage/illum-detail-hdr-20261019/`.
++Ein Folgeabgleich am 19.10. bestätigte alle Größen, SHA-256-Werte und
++Inhaltsversionen der 14 Archive; `planet-hdr-profile.nap` ist Version 5 und
++passt zum Stage-Manifest. Die aktuelle Release-Ausgabe unter
++`src/lancer/bin/Release/net10.0` enthält dagegen noch ein älteres Manifest mit
++`asteroid-profile` Version 4. `NexusPackageFileProvider.LoadActive` liest das
++Manifest neben dem gestarteten Apphost (`AppContext.BaseDirectory`); der
++`freelancer_path`-Wert und der Logpfad bestimmen diesen Paketordner nicht. Der
++Stacktrace allein nennt den Apphost-Pfad nicht, daher bleibt die konkrete
++Herkunft des ursprünglichen Fehlstarts unbestätigt. Ein kontrollierter Start
++von `application/lancer` mit gesetztem .NET-10-Runtimepfad meldete keinen
++Paketfehler, blieb aber nach `SDL: Using SDL3` vor OpenGL- und Spieldatenstart
++stehen. Er belegt keine Materialdarstellung. Patch 2453 ergänzt Manifest-ID,
++Snapshot- und Paketpfad zur Versionsfehlermeldung; der Test deckt diese Angaben
++ab. Der Xwayland-Displaypfad hing bei einfachen X11-Abfragen; Wayland umging
++zuvor dieses Problem. Der erste geladene Spawn verwendete die in `newplayer.fl` gespeicherte
++Rotation nicht: `NetCharacter` setzte `Quaternion.Identity`, `SaveWriter` ließ
++das Euler-Feld aus. Patch 2435 erhält die Rotation beim Laden und Speichern.
++Der NAP-only-Hi02-Capture zeigt Cella Dor mit HDR, Normalmaps und Surface-PBR;
++die Szene und Laufzeitgrenzen stehen unter
++[`Hi02-Planetenansicht`](evidence/renderer/hi02-save-orientation-20261019/README.md).
++Ein HDR-aus-Wiederholungslauf lud die Spieldaten, erreichte aber vor Timeout
++nicht `UI: Interface loaded`; ein valider HDR-A/B steht deshalb noch aus.
++
++## DetailMap-PBR-Abdeckung (2026-10-19)
++
++`DetailMapMaterial` übergibt MAT-Metallic-/Roughness-Faktoren und -Sampler sowie ergänzende Surface-PBR-Bindungen an den vorhandenen PBR-Materialpfad, wenn Beleuchtung aktiv ist. Die diffuse Detailtextur bleibt als PBR-Detail-Layer gebunden; Kachelrate, UV-Spiegelung und MAT-`Ac` als Faktor der ambienten Lichtbeiträge werden übernommen. Ein MAT-`NmSampler` wählt jetzt ebenfalls diesen PBR-Pfad, damit die Normaltextur bei aktivem Licht tatsächlich gebunden wird; ohne Beleuchtung bleibt der PBR-Pfad aus. Ein Regressionstest deckt diese Auswahlbedingung ab. Ohne aktive MAT-Normal-, Metallic- oder Roughness-Daten verwendet das Material weiterhin den bisherigen DetailMap-Shader. Der Release-Build und das SDL_GPU-Produktionspipeline-Audit waren erfolgreich (3495 Pipelines). Der Offscreen-Vulkan-Draw-Smoke konnte das Fenster wegen der fehlenden Erweiterung `VK_EXT_headless_surface` nicht übernehmen. Eine visuelle Laufzeitabnahme dieser Änderung steht daher noch aus.
++
++`DetailMapPbrRoutingTests` prüft jetzt dieselbe MAT-Normalmap-Auswahlbedingung
++für `DetailMapMaterial`, `Masked2DetailMapMaterial`, `IllumDetailMapMaterial`
++und `DetailMap2Dm1Msk2PassMaterial`: beleuchtet führt der MAT-Sampler in den
++PBR-Pfad, unbeleuchtet bleibt der Legacy-Pfad aktiv. Das bestätigt die
++Routing-Entscheidung, aber nicht den tatsächlichen GPU-Sampler-Draw.
++
++Ein neuer NAP-only-Spielstart mit dem aktualisierten Release-Client, dem geprüften
++14-Paket-Manifest und dem Hi02-Testsave blieb am 19.10.2026 unmittelbar nach
++`SDL: Using SDL3` stehen. Der Log enthält weder OpenGL-Initialisierung noch
++Spiel- oder Capture-Frames; der gestartete Prozess wurde beendet. Dieser Versuch
++lief über `WAYLAND_DISPLAY=wayland-0` und belegt keine Materialdarstellung.
++
++## Masked2DetailMap-PBR-Abdeckung (2026-10-19)
++
++`Masked2DetailMapMaterial` verwendet bei aktiver Surface-Normal-, Metallic-
++oder Roughness-Zuordnung jetzt den PBR-Pfad. Er erhält die Legacy-Auswahl der
++beiden Detailkarten anhand des Diffuse-Alpha, beide Kachelraten, UV-Spiegelung
++und MAT-`Ac`. Der zweite Detail-Sampler nutzt Slot 9; die gemeinsame
++RenderContext-Texturslotkapazität und der SDL_GPU-Diagnosebinder berücksichtigen
++diesen Slot. Ohne PBR-Eingaben bleibt der Legacy-Shader aktiv. Release-Build
++bestanden (0 Fehler, 168 Warnungen); der Produktionspipeline-Audit erstellte
++und gab 3495 Pipelines frei. Visuelle Laufzeit- und Materialabnahme bleibt
++offen, da der aktuelle Displaystart vor OpenGL-Initialisierung hängen bleibt.
++
++## IllumDetailMap-PBR-Abdeckung (2026-10-19)
++
++`IllumDetailMapMaterial` führt MAT-Normal-, Metallic- und Roughness-Maps,
++Faktoren sowie Surface-Bindings an den PBR-Pfad weiter. Die erste Detailkarte
++moduliert weiterhin die diffuse Textur. Die zweite wird wie im Legacy-Shader
++mit der unveränderten Diffuse-Textur kombiniert und ihr Alpha mischt das
++unbeleuchtete Illum-Ergebnis über das PBR-Lichtresultat. UV0, beide Kachelraten,
++UV-Spiegelung und `Ac` bleiben erhalten. Ohne PBR-Daten läuft der Legacy-Shader.
++Das Diffuse-Alpha bleibt hier eine Glow-Mischmaske; die automatische DXT1-
++Schnittmaske und die sonst übliche PBR-Vertexfarbe sind für diesen PBR-Pfad
++deaktiviert, wie im Legacy-Illum-Shader.
++Die gemeinsamen PBR-Featureflags werden als Bitmaske dekodiert, damit diffuse
++IBL bei aktivierten Detail-Features eingeschaltet bleibt. Der Release-Build
++bestätigt die Shader- und C#-Kompilierung; eine visuelle Abnahme der
++Illum-Mischung steht noch aus.
++
++## DetailMap2Dm1Msk2Pass-PBR-Abdeckung (2026-10-19)
++
++`DetailMap2Dm1Msk2PassMaterial` führt jetzt bei MAT- oder Surface-PBR-Daten
++seine Normal-, Metallic- und Roughness-Zuordnungen in den PBR-Pfad. Der
++`Dm1`-Detail-Layer bleibt wie im Legacy-Shader durch `Dt.a < 0.99` maskiert;
++UV0, Kachelrate, UV-Spiegelung und `Ac` bleiben erhalten. Das Diffuse-Alpha
++wird dabei als Materialmaske und nicht als DXT1-Schnittkante behandelt,
++Vertexfarben bleiben wie im Legacy-Shader unberücksichtigt, und die Ausgabe
++bleibt deckend. Ohne PBR-Daten bleibt der Legacy-Shader aktiv. Der Release-Build
++bestand mit 119 vorhandenen Warnungen und 0 Fehlern; die Overlay-Prüfung
++rekonstruierte 1.115 Dateien. Visuelle Laufzeitabnahme ist offen.
++
++## LOD-Fade im PBR-Pfad (2026-10-20)
++
++Asteroidenfelder übergeben LOD-Überblendungen über `RenderCmdType.MaterialFade`.
++Der Legacy-Shader wertet `FadeRange` anhand der View-Distanz aus, der PBR-Shader
++ließ diesen Alpha-Fade bisher aus. `PBRParameters` trägt `FadeRange` jetzt in
++einem 160-Byte-Uniformblock; `PBR.frag.hlsl` verwendet dieselbe View-Distanz-
++Überblendung. Der CommandBuffer setzt den Fade-Zustand nun für jeden Draw neu
++und löscht Fade-Bereichswerte bei normalen Materialbefehlen, damit ein Fade nicht
++auf nachfolgende Draws durchschlägt. Die Shaderpermutationen wurden beim
++gezielten Testbuild kompiliert; Layout-, Fade-Zustands- und Materialrouten-Tests
++bestanden zusammen (22/22). Eine visuelle Abnahme in einem Asteroidenfeld und
++GPU-Kostenmessung stehen noch aus.
++
++## NAP-only Hi02-Lauf unter Xvfb (2026-10-20)
++
++Der frühere Hänger vor OpenGL kam nicht vom NAP-Manifest: GDB zeigte den
++Hauptthread in `gtk_init_check()` bei einer blockierten GDK-Wayland-Roundtrip-
++Abfrage des nativen GTK-Dialogs. Ein temporäres Xvfb `:99` mit Mesa llvmpipe
++und den Umgebungswerten `SDL_VIDEODRIVER=x11`, `GDK_BACKEND=x11`,
++`GTK_USE_PORTAL=0` (Wayland-Variablen entfernt) umging den Desktop-Hänger. Der
++Release-Client `19edc4a-git (20261019)` lud das aktive Manifest
++`illum-detail-hdr-qa-20261019` mit 14 passenden NAP-Archivversionen, erreichte
++`UI: Interface loaded` und spawnt im Hi02-System.
++
++Zwei 640x480-Aufnahmen mit Normalmaps, Surface-PBR und HDR jeweils an/aus
++liegen unter [Hi02 PBR/HDR llvmpipe Laufzeitbelegen](evidence/renderer/hi02-pbr-hdr-llvmpipe-20261020/README.md).
++Sie stammen aus getrennten laufenden Gefechtsframes und sind keine kontrollierte
++Pixel-A/B-Abnahme. Ein 300-Frame-Profil lief unter llvmpipe nach 180 Sekunden
++ins Zeitlimit; es entstand keine CSV. Daraus folgen keine FPS- oder GPU-Kosten-
++Aussagen. Die Release-Laufzeit und Bildausgabe sind damit belegt, während
++Materialkalibrierung und Hardware-Performance weiter offen bleiben.
++
++## Nebel im PBR-Pfad (2026-10-20)
++
++Der PBR-Fragmentshader berechnete zuvor Beleuchtung, IBL und Emission, gab die
++Farbe aber ohne den Fog-Schritt des Legacy-Pfads aus. `PBR.frag.hlsl` wendet
++`ApplyFogLinear` jetzt nach allen linearen Farbbeiträgen und vor HDR-Tonemapping
++bzw. LDR-Ausgabe an. Der lineare PBR-Pfad decodiert die Fog-Farbe in HDR und
++LDR; der Legacy-Pfad behält seine bisherige Farbbehandlung. Beide verwenden
++denselben XYZ-Viewdistanzfaktor; der homogene `w`-Anteil fließt nicht als
++scheinbarer Abstand in Nebel und Material-Fades ein. Alpha und Depth-only-Ausgaben bleiben
++unverändert. PBR-, Legacy-FVF- und Legacy-Skinned-Shaderfamilien kompilieren
++in allen definierten Varianten. Eine feste
++Nebelszene mit Material-A/B sowie Retail- und Hardwarevergleich bleibt für die
++visuelle Kalibrierung offen. Quellenprüfung und Grenzen:
++[`PBR-Nebelfarbpfad`](evidence/renderer/pbr-nebula-fog-20261020.md).
++
++## NAP-Nebelvisualisierung in PBR und Legacy (2026-10-20)
++
++Der Release-Client startete unter SDL3-Offscreen mit Mesa OpenGL 4.3
++(`NVE7`), lud das geprüfte NAP-Manifest `illum-detail-hdr-qa-20261019`,
++initialisierte die UI und betrat Hi02. Zwei 640x480-Readbacks zeigen die
++Planet-/Nebelszene: einmal mit Normalmaps, Surface-PBR-Maps, Environment-Maps,
++diffuse IBL und HDR aktiv, einmal mit PBR-Maps und Environment-Reflexionen
++deaktiviert. Bloom, SSAO, Schatten, Partikeleffekte und dynamische Beleuchtung
++waren in beiden Läufen aus. Der NAP-Only-Start erzeugte in beiden Fällen ein
++Bild ohne Renderer-Ausnahme.
++
++Die Läufe starteten getrennt und renderten nach jeweils 120 geladenen
++Weltraumframes; Kamera, Schüsse und Partikel bewegten sich zwischen den
++Aufnahmen. Das Vergleichsbild belegt daher den sichtbaren Nebelhintergrund und
++die Renderbarkeit beider Materialpfade, aber keinen pixelgenauen Fog-A/B oder
++eine kalibrierte Fog-Interpolation. Eine pausierte, fest ausgerichtete
++Nebelszene sowie Retail- und RTX-Hardwarevergleiche bleiben offen. Manifest,
++Logs, Startparameter und Aufnahmen liegen unter
++[`PBR-Nebel-Laufzeitbeleg`](evidence/renderer/pbr-fog-ab-20261020/README.md).
++
++## NAP-Manifestfehler beim Hi02-Wiederholungslauf (2026-10-20)
++
++Der gemeldete Startabbruch endet in `NexusPackageFileProvider.LoadActive` mit
++`Active NAP package version does not match: asteroid-profile`. Der Provider liest
++`packages/active.json` relativ zum gestarteten Apphost und vergleicht für jedes
++NAP die Manifestversion mit der internen Archivversion. Der Logausschnitt nennt
++keine erwartete und tatsächliche Versionsnummer oder den aufgelösten
++Paketpfad; daraus allein lässt sich der konkrete alte Archivsatz nicht
++rekonstruieren.
++
++Beim aktuellen Wiederholungslauf waren
++`src/lancer/bin/Release/net10.0/packages/active.json` und das Manifest unter
++`Data/NAP/.runtime-test-stage/illum-detail-hdr-20261019/application/packages/`
++bytegleich. Beide führten 14 Pakete und `planet-hdr-profile` Version 5;
++`asteroid-profile` war darin nicht mehr enthalten. Der mit diesem Release-Ordner
++gestartete Client lud Spieldaten und Oberfläche und betrat Hi02. Damit ist der
++aktuelle Paketbestand vom gemeldeten veralteten `asteroid-profile`-Snapshot
++bereinigt. Der ursprüngliche Abbruch ist mit diesem Stand nicht reproduzierbar;
++der erfolgreiche Start belegt nur Paketprüfung und Datenladung, keine
++Renderer-Bildqualität.
++
++## Hi02 Normalmap-Laufpaar (2026-10-20)
++
++Ein Hi02-Laufpaar mit demselben Save und denselben Renderoptionen bis auf
++`--render-normal-maps` liegt unter
++[`Hi02 Normalmap-Laufpaar`](evidence/renderer/hi02-normalmaps-run-ab-20261020/README.md).
++Beide Starts erreichten Hi02. Die Aufnahmen stammen aus getrennten, laufenden
++Frames; Planet, Nebel und Effekte bewegen sich. Sie belegen daher keine
++Normalmap-Wirkung. Der Save verwendet `ge_fighter` (Starflier); eine passende
++Surface-Map-Bindung des Materials wurde in diesem Lauf nicht nachgewiesen.
++Ein visueller Ingame-Abnahmelauf mit nachweislich gemapptem Material und fester
++Kamera bleibt offen.
++
++
++
++## Hi02-Asteroidenlauf nach den Culling-Änderungen (2026-10-20)
++
++Der Release-Apphost mit Patches 2467/2468 lud einen frischen 14er-NAP-Snapshot,
++erreichte Hi02 und exportierte 300 Profilframes. Das `asteroid-profile`-Paket
++war Version 4; Manifestversion, Archivversion, Größe und SHA-256 stimmten.
++Der Snapshot wurde ausschließlich aus Archiven unter `Data/NAP/` aufgebaut;
++der App-Stamm enthielt kein loses `DATA`/`data`. Die Laufzeitbelege stehen
++unter [Hi02 asteroid-profile runtime check](evidence/renderer/asteroid-culling-runtime-20261020/README.md).
++
++## Transparente Drawcalls nach Quelle (2026-10-20)
++
++Das Frame-Profil ordnet transparente Drawcalls jetzt den Szenenobjekten samt
++Beams, Asteroiden, Nebeln, Effekten, Billboards oder sonstigen Quellen zu.
++Material- und Fade-Commands tragen die Gruppe beim Einreihen; Billboards werden
++beim tatsächlichen Flush gezählt. Dadurch zählt das Profil ausgeführte
++VertexBuffer-Drawcalls statt nur die Zahl vorbereiteter Transparenz-Commands.
++Die Gruppen werden pro Frame zurückgesetzt und nur bei aktivierter GPU-
++Zeitmessung aufgezeichnet.
++
++Die Kategorie `other` enthält Commands ohne bekannte Gruppe und die Differenz
++zwischen den Einzelmessungen und der transparenten Gesamtzahl. So bleibt die
++Gruppensumme vollständig, auch wenn ein Renderer Drawcalls außerhalb eines
++einzelnen Material-Commands absetzt. Ein NAP-only Release-Lauf mit 300 Frames
++bestätigte die Gruppensumme in jedem Frame. Bei 640×480 unter Mesa OpenGL 4.3
++(`NVE7`, Quadro K1100M/Nouveau) lagen die transparenten Drawcalls bei
++p50/p95/p99 bei 794/1064/1119.
++Davon entfielen 696/990/1039 auf Szenenobjekte, 22/22/22 auf Asteroiden,
++52/53/53 auf Nebel, 0/0/0 auf Effekte, 9/18/20 auf Billboards und 9/25/27
++auf `other`. Die absoluten Zahlen stammen von der Quadro K1100M unter Nouveau
++und sind keine RTX-Leistungsbasis. Laufzeitlog, Profil-CSV und das geprüfte aktive
++Manifest liegen unter [Transparente Drawcalls nach Quelle](evidence/renderer/transparent-drawcall-sources-20261020/README.md).
++
++## Projektil- und Zusatzrenderer im Transparenzpass (2026-10-20)
++
++Patch 2477 unterteilt den Objektzähler in `ModelRenderer`, Zusatzrenderer und
++gebündelte `BeamsBuffer`-Geometrie. Die Zusatzrenderer werden nach Charakteren,
++Projektileffekten, eigenständigen Partikeleffekt-Renderern, Sonnen,
++Light-Equipment, Traktorstrahlen und Gate-Tunneln gezählt. Alle Typprüfungen
++laufen nur während einer aktiven GPU-Profilaufnahme.
++
++Im geprüften 300-Frame-Hi02-Lauf entfielen bei p50/p95/p99 8/12/26 Drawcalls
++auf Modelle, 597,5/1009/1078 auf Zusatzrenderer und 1/1/1 auf gebündelte Beams.
++Innerhalb der Zusatzrenderer lagen die Projektile samt ihren
++`ParticleEffectInstance.Draw()`-Commands bei 532,5/968/1032 und eigenständige
++Partikeleffekt-Renderer bei 50/128/153. Objekt-Untergruppen sowie die Summe
++aller transparenten Gruppen stimmten in jedem Frame. Das grenzt den größten
++Drawcall-Anteil auf Projektil-Effekt-Commands ein; deren GPU-Zeit und eine
++visuell korrekte Reduktion der Drawcalls sind noch nicht gemessen.
++Profil, Manifest und Laufzeitlog stehen unter
++[Transparente Objekt-Subgruppen](evidence/renderer/transparent-object-subgroups-20261020/README.md).
++
++Unter SDL3-Offscreen meldete Mesa OpenGL 4.3 den Renderer `NVE7` (Quadro K1100M
++mit Nouveau). Bei 640×480
++und aktiven Renderoptionen lagen p50/p95/p99 für Update plus Draw bei
++132,107/140,873/156,307 ms; der kumulative Overload-Zähler erreichte 2.861
++Takte. SDL3-Offscreen nutzt hier die Quadro K1100M; der Standard-X-Desktop
++verwendet die Intel HD 4600. Diese Werte
++belegen den Profil-Export und den Renderpfad, aber weder eine belastbare
++Hardware-Baseline noch einen isolierten Leistungsgewinn der Culling-Patches.
++Der Screenshot zeigt die Szene, löst einzelne Asteroiden jedoch nicht klar auf.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 389 Client patches and two native patches. Each
++The active series contains 476 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -361,3 +361,62 @@
+ | 2402 | Report CMP component VMesh formats when an SDL_GPU part draw cannot be selected |
+ | 2403 | Allow selected unmapped CMP components in Surface-disabled SDL_GPU runs |
+ | 2404 | Record NAP SDL_GPU CMP part transform Surface-map A/B evidence |
++| 2423 | Record repeated full-quality renderer profiles with NAP-only provenance |
++| 2424 | Capture cumulative dropped simulation ticks in renderer profile CSVs |
++| 2425 | Document the local invulnerability option in renderer smoke evidence |
++| 2426 | Resolve diffuse textures from embedded CMP libraries in SDL_GPU diagnostics |
++| 2427 | Cover ambient-only material lighting without a source-light owner |
++| 2428 | Pass selected light indices directly to material shader binding |
++| 2429 | Grow transparent command and sort buffers past the fixed scene limit |
++| 2430 | Capture transparent command and vertex draw-call counts in frame profiles |
++| 2431 | Record an all-render-options NAP runtime profile and performance evidence |
++| 2432 | Arm a renderer profile for paused F9 capture, route F1 around UI keyboard focus, and record NAP-only evidence |
++
++| 2445 | Include expected and archive versions in NAP manifest mismatch errors |
++
++| 2446 | Remove avoidable LINQ allocations from renderer frame and buffer paths |
++
++| 2447 | Record the offscreen SDL_GPU production pipeline audit |
++| 2448 | Route DetailMap materials with metallic/roughness data through the PBR shader while preserving legacy fallback |
++| 2449 | Route Masked2 detail maps through PBR while preserving alpha selection, tile rates and the second sampler |
++| 2450 | Route IllumDetailMap through PBR while preserving its alpha-weighted illumination layer and feature flags |
++| 2451 | Route DetailMap2Dm1Msk2Pass through PBR while preserving its diffuse-alpha detail mask |
++| 2452 | Record current SDL_GPU PBR material pipeline coverage and the OpenGL NAP capture limit |
++| 2453 | Include NAP manifest identity and resolved paths in package version mismatch errors |
++| 2454 | Record NAP stage package verification and distinguish stale app manifests from display startup failures |
++| 2455 | Route DetailMap MAT normal maps through the lit PBR shader and cover the routing gate |
++| 2456 | Remove unsupported Atmosphere Fade behavior speculation and record binary scan limits |
++| 2457 | Cover MAT normal-map PBR routing for all specialized detail-map materials |
++| 2458 | Preserve asteroid LOD fades in PBR draws and reset per-command material fade state |
++| 2459 | Bind the legacy Nomad BT facing-gradient sampler with compatibility fallbacks |
++
++| 2460 | Reject render-graph callback mutation and reentrant execution |
++
++| 2461 | Split renderer CPU profiles into update and draw plus GPU submit time |
++
++| 2462 | Record Hi02 PBR and HDR runtime captures on Mesa llvmpipe with NAP-only provenance |
++| 2463 | Apply linear nebula fog and XYZ view distances to PBR and legacy materials |
++| 2464 | Record NAP-only PBR and legacy nebula render captures with explicit visual limits |
++| 2465 | Record the NAP version mismatch diagnosis and successful current manifest recheck |
++| 2466 | Record paired Hi02 normal-map option captures and visual limits |
++| 2467 | Avoid redundant asteroid exclusion-zone and cube-distance work during rendering |
++| 2468 | Serialize asteroid culling tasks before reusing shared result buffers |
++| 2469 | Record current NAP-only Hi02 runtime and asteroid profile after culling changes |
++
++| 2470 | Record Freelancer main-executable atmosphere registration trace and remaining Fade uncertainty |
++| 2471 | Extract SDL_GPU device lifetime ownership for the renderer backend |
++| 2472 | Reuse checked SDL_GPU device ownership in the production pipeline audit |
++| 2473 | Add sRGB transfer and alpha regression coverage for HDR color handling |
++| 2474 | Record Hi02 opaque and transparent GPU pass hotspots with measurement limits |
++| 2475 | Add opaque and transparent renderer drawcall group counters to profiles |
++| 2476 | Attribute transparent renderer drawcalls to scene, asteroid, nebula, effect, billboard and fallback groups |
++| 2477 | Split transparent object drawcalls by model, renderer type and batched beams |
++| 2478 | Map SDL3-offscreen NVE7 profiles to Quadro K1100M and correct renderer evidence |
++| 2479 | Reuse particle child-effect update scratch collections |
++| 2480 | Record NAP-only particle child-effect runtime and baseline limits |
++| 2481 | Cull projectile particle effects outside the camera frustum |
++| 2482 | Profile projectile effect culling candidates, finite bounds and skipped draws |
++| 2483 | Compute conservative bounds for live particles in unbounded effects |
++| 2484 | Record live projectile-effect culling bounds and profile evidence |
++| 2485 | Skip redundant square-root work while measuring conservative projectile-effect bounds |
++| 2486 | Skip CPU work for fully transparent particles before GPU submission |
+--- a/patches/series
++++ b/patches/series
+@@ -402,3 +402,79 @@
+ client 2402-sdl-gpu-vmesh-failure-inventory.patch
+ client 2403-sdl-gpu-vmesh-unmapped-part-off.patch
+ client 2404-cmp-part-transform-runtime-evidence.patch
++client 2405-atmosphere-fade-property-table-evidence.patch
++client 2406-sdl-gpu-cmp-material-submeshes.patch
++client 2407-render-subpass-abort-contract.patch
++client 2408-sdl-gpu-dfm-readback-validation.patch
++client 2409-temporary-effect-null-lifecycle.patch
++client 2410-renderer-followup-bundle.patch
++client 2416-dfm-detailmap-normal-tangents.patch
++client 2417-reject-nonfinite-frame-lights.patch
++client 2418-model-lod-cull-no-linq.patch
++client 2419-asteroid-distance-squared-culling.patch
++client 2420-asteroid-candidate-buffer-growth.patch
++client 2422-cache-model-lod-cull-distance.patch
++client 2423-full-quality-profile-repeat-evidence.patch
++client 2424-render-profile-simulation-overload-counter.patch
++client 2425-document-local-invulnerability-render-smokes.patch
++client 2426-sdl-gpu-cmp-embedded-texture-lookup.patch
++client 2427-ambient-only-material-lighting-regression-test.patch
++client 2428-compact-object-light-bindings.patch
++client 2429-grow-transparent-command-buffers.patch
++client 2430-capture-render-command-profile-counts.patch
++client 2431-full-render-options-nap-profile-evidence.patch
++client 2432-armed-render-profile-capture.patch
++client 2433-fix-illum-detail-hdr-double-decode.patch
++client 2434-capture-first-space-frame.patch
++client 2435-preserve-save-player-orientation.patch
++client 2436-hi02-renderer-capture-evidence.patch
++client 2437-profile-transparent-command-breakdown.patch
++client 2438-cache-transparent-sort-comparer.patch
++client 2439-fix-hdr-nap-profile-version-in-roadmap.patch
++client 2440-declare-system-render-hook-resources.patch
++client 2441-declare-frame-setup-resource.patch
++client 2442-preserve-sun-spines-when-lens-glow-disabled.patch
++client 2443-trace-fp7-intro-render-assets.patch
++client 2444-null-safe-gpu-timer-profile.patch
++client 2445-report-nap-version-mismatch-details.patch
++client 2446-remove-projectile-render-filter-allocation.patch
++client 2447-offscreen-sdl-gpu-pipeline-audit-evidence.patch
++client 2448-detailmap-surface-pbr.patch
++client 2449-masked2-detailmap-pbr.patch
++client 2450-illum-detailmap-pbr.patch
++client 2451-detailmap2-msk2pass-pbr.patch
++client 2452-update-pbr-pipeline-audit-evidence.patch
++client 2453-report-nap-manifest-roots.patch
++client 2454-document-nap-runtime-root-diagnosis.patch
++client 2455-detailmap-mat-normal-pbr-route.patch
++client 2456-correct-atmosphere-fade-comment.patch
++client 2457-cover-mat-normal-routing-for-detail-materials.patch
++client 2458-preserve-lod-fade-in-pbr-materials.patch
++client 2459-use-nomad-bt-gradient.patch
++client 2460-render-graph-execution-guard.patch
++client 2461-split-renderer-cpu-profile-times.patch
++client 2462-hi02-llvmpipe-renderer-evidence.patch
++client 2463-pbr-nebula-fog.patch
++client 2464-pbr-nebula-visual-smoke.patch
++client 2465-document-nap-manifest-recheck.patch
++client 2466-hi02-normalmaps-run-ab-evidence.patch
++client 2467-asteroid-render-culling-hotpath.patch
++client 2468-serialize-asteroid-culling-tasks.patch
++client 2469-asteroid-culling-runtime-evidence.patch
++client 2470-atmosphere-fade-main-executable-trace.patch
++client 2471-sdl-gpu-device-owner.patch
++client 2472-unify-sdl-gpu-audit-device-lifecycle.patch
++client 2473-add-srgb-transfer-regression-coverage.patch
++client 2474-hi02-gpu-pass-hotspot-analysis.patch
++client 2475-profile-render-drawcall-groups.patch
++client 2476-profile-transparent-drawcall-sources.patch
++client 2477-profile-transparent-object-subgroups.patch
++client 2478-map-nve7-profile-adapter.patch
++client 2479-reuse-particle-child-effect-update-scratch.patch
++client 2480-particle-child-effect-runtime-evidence.patch
++client 2481-cull-offscreen-projectile-effects.patch
++client 2482-profile-projectile-effect-culling.patch
++client 2483-dynamic-particle-effect-cull-bounds.patch
++client 2484-projectile-effect-culling-live-evidence.patch
++client 2485-render-particle-cull-bound-math.patch
++client 2486-skip-zero-alpha-particle-work.patch

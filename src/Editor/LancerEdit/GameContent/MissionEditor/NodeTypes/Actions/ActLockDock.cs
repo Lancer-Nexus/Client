@@ -24,9 +24,13 @@ public sealed class ActLockDock : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
-        Controls.CheckboxUndo("Lock", undoBuffer, () => ref Data.Lock);
+        if (Controls.BeginEditorTable("ActLockDockFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+            Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
+            Controls.CheckboxUndo("Lock", undoBuffer, () => ref Data.Lock);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

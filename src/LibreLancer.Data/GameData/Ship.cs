@@ -28,6 +28,7 @@ public class Ship : NamedItem
     public float Hitpoints;
     public Explosion? Explosion;
     public ShipMissionProperty MissionProperty;
+    public ShipCockpit? Cockpit;
 
     public Vector3 ChaseOffset;
     public float MaxBankAngle;

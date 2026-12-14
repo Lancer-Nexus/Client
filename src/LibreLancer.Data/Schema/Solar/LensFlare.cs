@@ -28,20 +28,22 @@ public partial class LensFlare
 
 public struct Bead
 {
-    public float A;
-    public float B;
-    public float C;
-    public float D;
-    public float E;
-    public float F;
+    // Retail FUN_0050f850 uses these as position along the sun-to-screen-center
+    // vector, radius multiplier, RGB, and alpha multiplier respectively.
+    public float Position;
+    public float RadiusScale;
+    public float Red;
+    public float Green;
+    public float Blue;
+    public float Alpha;
 
     public Bead(Entry e)
     {
-        A = e[0].ToSingle();
-        B = e[1].ToSingle();
-        C = e[2].ToSingle();
-        D = e[3].ToSingle();
-        E = e[4].ToSingle();
-        F = e[5].ToSingle();
+        Position = e[0].ToSingle();
+        RadiusScale = e[1].ToSingle();
+        Red = e[2].ToSingle();
+        Green = e[3].ToSingle();
+        Blue = e[4].ToSingle();
+        Alpha = e[5].ToSingle();
     }
 }

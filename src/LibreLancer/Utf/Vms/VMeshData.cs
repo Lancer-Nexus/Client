@@ -58,7 +58,7 @@ namespace LibreLancer.Utf.Vms
 
         public Vector2 GetTexCoord(int index, int coordinate)
         {
-            if (coordinate > VertexFormat.TexCoords) throw new InvalidOperationException();
+            if (coordinate < 0 || coordinate >= VertexFormat.TexCoords) throw new InvalidOperationException();
 
             int offset = (coordinate * 8) + 12;
             if (VertexFormat.Normal) offset += 12;
@@ -117,6 +117,7 @@ namespace LibreLancer.Utf.Vms
             Resource = new VMeshResource()
             {
                 VertexResource = res,
+                SourceData = this,
                 Meshes = Meshes,
                 Indices = Indices,
             };

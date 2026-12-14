@@ -1,0 +1,195 @@
+--- a/src/LibreLancer.Base/SDL/SDLIOStream.cs
++++ b/src/LibreLancer.Base/SDL/SDLIOStream.cs
+@@ -0,0 +1,139 @@
++// MIT License - Copyright (c) Callum McGing
++// This file is subject to the terms and conditions defined in
++// LICENSE, which is part of this source code package
++
++using System;
++using System.IO;
++using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++
++namespace LibreLancer;
++
++// Focused declarations for SDL_iostream.h, which is outside the active generated bindings.
++internal static unsafe partial class SDL3
++{
++    internal enum SDL_IOWhence { SDL_IO_SEEK_SET, SDL_IO_SEEK_CUR, SDL_IO_SEEK_END }
++
++    [LibraryImport(nativeLibName, StringMarshalling = StringMarshalling.Utf8)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial IntPtr SDL_IOFromFile(string file, string mode);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial int SDL_CloseIO(IntPtr context);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial long SDL_GetIOSize(IntPtr context);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial long SDL_SeekIO(IntPtr context, long offset, SDL_IOWhence whence);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial long SDL_TellIO(IntPtr context);
++
++    [LibraryImport(nativeLibName)]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial UIntPtr SDL_ReadIO(IntPtr context, IntPtr ptr, UIntPtr size);
++}
++
++/// <summary>Read-only managed stream backed by an SDL3 IOStream.</summary>
++public sealed unsafe class SDLIOStream : Stream
++{
++    private IntPtr handle;
++
++    private SDLIOStream(IntPtr handle) => this.handle = handle;
++
++    /// <summary>
++    /// Opens a file through SDL3 when available, preserving the normal file stream
++    /// fallback for tools and deployments that do not load SDL3.
++    /// </summary>
++    public static Stream OpenRead(string path)
++    {
++        if (SDL3.Supported)
++        {
++            var io = SDL3.SDL_IOFromFile(path, "rb");
++            if (io != IntPtr.Zero)
++                return new SDLIOStream(io);
++        }
++
++        return File.OpenRead(path);
++    }
++
++    private IntPtr Handle => handle != IntPtr.Zero
++        ? handle
++        : throw new ObjectDisposedException(nameof(SDLIOStream));
++
++    public override bool CanRead => handle != IntPtr.Zero;
++    public override bool CanSeek => handle != IntPtr.Zero;
++    public override bool CanWrite => false;
++
++    public override long Length
++    {
++        get
++        {
++            var length = SDL3.SDL_GetIOSize(Handle);
++            if (length < 0) throw new IOException("SDL3 could not determine the IOStream length.");
++            return length;
++        }
++    }
++
++    public override long Position
++    {
++        get
++        {
++            var position = SDL3.SDL_TellIO(Handle);
++            if (position < 0) throw new IOException("SDL3 could not determine the IOStream position.");
++            return position;
++        }
++        set => Seek(value, SeekOrigin.Begin);
++    }
++
++    public override int Read(byte[] buffer, int offset, int count)
++    {
++        ArgumentNullException.ThrowIfNull(buffer);
++        ArgumentOutOfRangeException.ThrowIfNegative(offset);
++        ArgumentOutOfRangeException.ThrowIfNegative(count);
++        if (offset > buffer.Length - count) throw new ArgumentException("Invalid buffer range.");
++        return Read(buffer.AsSpan(offset, count));
++    }
++
++    public override int Read(Span<byte> buffer)
++    {
++        fixed (byte* ptr = buffer)
++        {
++            var read = SDL3.SDL_ReadIO(Handle, (IntPtr)ptr, (UIntPtr)buffer.Length).ToUInt64();
++            if (read > (ulong)buffer.Length) throw new IOException("SDL3 returned an invalid read length.");
++            return (int)read;
++        }
++    }
++
++    public override long Seek(long offset, SeekOrigin origin)
++    {
++        var whence = origin switch
++        {
++            SeekOrigin.Begin => SDL3.SDL_IOWhence.SDL_IO_SEEK_SET,
++            SeekOrigin.Current => SDL3.SDL_IOWhence.SDL_IO_SEEK_CUR,
++            SeekOrigin.End => SDL3.SDL_IOWhence.SDL_IO_SEEK_END,
++            _ => throw new ArgumentOutOfRangeException(nameof(origin))
++        };
++        var position = SDL3.SDL_SeekIO(Handle, offset, whence);
++        if (position < 0) throw new IOException("SDL3 could not seek the IOStream.");
++        return position;
++    }
++
++    public override void Flush() { }
++    public override void SetLength(long value) => throw new NotSupportedException();
++    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
++
++    protected override void Dispose(bool disposing)
++    {
++        var io = handle;
++        handle = IntPtr.Zero;
++        if (io != IntPtr.Zero)
++            SDL3.SDL_CloseIO(io);
++        base.Dispose(disposing);
++    }
++}
+--- a/src/LibreLancer.Data/IO/FileSystem.cs
++++ b/src/LibreLancer.Data/IO/FileSystem.cs
+@@ -452,7 +452,7 @@
+             Name = name;
+             FullPath = path;
+         }
+-        public override Stream OpenRead() => File.OpenRead(FullPath);
++        public override Stream OpenRead() => SDLIOStream.OpenRead(FullPath);
+         public override string GetBackingFilename() => FullPath;
+     }
+ 
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -8,13 +8,14 @@
+ needs priority and overlay behavior. `GameDataManager.GetAudioStream` already
+ uses this same VFS boundary for audio assets.
+ 
+-SDL3 exposes `SDL_IOStream` file and memory functions, but the corresponding
+-bindings in `src/LibreLancer.Base/SDL/SDL3.cs` are inside disabled `SDL3_FULL`
+-blocks. Enabling them could support a raw filesystem provider or SDL-owned
+-base/preference paths. It would not replace ZIP, LRPK or NAP providers, and no
+-current platform-specific I/O gap was identified that would justify routing all
+-game-data reads through SDL. Revisit this if a concrete platform storage or
+-packaging requirement needs SDL's path APIs.
++The active generated bindings leave `SDL_IOStream` outside their enabled
++sections. Patch 2829 adds focused SDL IO bindings and a read-only `SDLIOStream`;
++loose-directory VFS files now open through SDL3 when it is available, with
++`File.OpenRead` fallback for tools and deployments without SDL3. ZIP, LRPK and
++NAP providers keep their existing stream implementations and overlay order.
++This moves filesystem reads onto SDL's cross-platform API without changing the
++archive/container boundary. Read throughput has not been benchmarked, and SDL
++path discovery/base-directory migration remains a separate follow-up.
+ 
+ ## Audio
+ 
+@@ -35,8 +36,8 @@
+ 
+ ## Recommended next steps
+ 
+-1. Record a concrete SDL3 path/storage requirement before adding a new VFS
+-   provider; preserve the existing archive and NAP overlay order.
++1. Benchmark SDL-backed loose-file reads against `FileStream` on supported
++   platforms, especially small-file and random-seek workloads.
+ 2. Prototype SDL3 audio behind the existing audio-manager boundary. Device,
+    incremental decode/feed, repeated-loop queueing and a two-source device mix
+    are covered; next add category/source gain and compare loop, device-switch
+--- a/patches/series
++++ b/patches/series
+@@ -671,3 +671,4 @@
+ client 2826-stream-audio-decoder-incrementally-into-sdl3.patch
+ client 2827-smoke-sdl3-audio-decoder-looping.patch
+ client 2828-verify-sdl3-multistream-audio-mixing.patch
++client 2829-use-sdl3-iostream-for-filesystem-reads.patch

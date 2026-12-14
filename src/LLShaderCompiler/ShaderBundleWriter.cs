@@ -17,14 +17,15 @@ public class ShaderBundle
 
 public class ShaderBundleWriter
 {
-    private const uint FORMAT_VERSION = 1;
+    private const uint BUNDLE_FORMAT_VERSION = 1;
+    private const uint SHADER_FORMAT_VERSION = 6;
 
     public static void Write(Stream outStream, ShaderBundle bundle)
     {
         using var comp = new ZstdSharp.CompressionStream(outStream, 22);
         var writer = new BinaryWriter(comp);
         writer.Write("\b\0LLSHDR"u8);
-        writer.Write(FORMAT_VERSION);
+        writer.Write(BUNDLE_FORMAT_VERSION);
         uint featuresMask = 0;
 
         var written = new ShaderBytes[bundle.Shaders.Length];
@@ -32,7 +33,7 @@ public class ShaderBundleWriter
         {
             var shader = bundle.Shaders[i];
             written[i] = new ShaderBytes(
-                spirv: GetShaderBytes(shader.SPIRV),
+                spirv: GetShaderBytes(shader.SPIRV, shader.GL, includeSdlGpuBindings: true),
                 dxil: GetShaderBytes(shader.DXIL),
                 msl: GetShaderBytes(shader.MSL),
                 gl: shader.GL == null ? null : GetGLBytes(shader.GL));
@@ -121,7 +122,7 @@ public class ShaderBundleWriter
         public void Write(BinaryWriter writer)
         {
             writer.Write("shdr"u8);
-            writer.Write(FORMAT_VERSION);
+            writer.Write(SHADER_FORMAT_VERSION);
             writer.Write(SPIRV.Length);
             writer.Write(DXIL.Length);
             writer.Write(MSL.Length);
@@ -143,7 +144,7 @@ public class ShaderBundleWriter
         writer.Write(bytes);
     }
 
-    static byte[] GetShaderBytes(GPUProgram? sh)
+    static byte[] GetShaderBytes(GPUProgram? sh, GLShader? gl = null, bool includeSdlGpuBindings = false)
     {
         if (sh == null)
         {
@@ -151,21 +152,63 @@ public class ShaderBundleWriter
         }
         var ms = new MemoryStream();
         var writer = new BinaryWriter(ms);
-        WriteVarUInt32(writer, sh.Vertex.NumSamplers);
-        WriteVarUInt32(writer, sh.Vertex.NumStorageTextures);
-        WriteVarUInt32(writer, sh.Vertex.NumStorageBuffers);
-        WriteVarUInt32(writer, sh.Vertex.NumUniformBuffers);
-        WriteUTF8(writer, sh.Vertex.EntryPoint);
-        WriteVarUInt32(writer, (uint)sh.Vertex.Code.Length);
-        writer.Write(sh.Vertex.Code);
-        WriteVarUInt32(writer, sh.Fragment.NumSamplers);
-        WriteVarUInt32(writer, sh.Fragment.NumStorageTextures);
-        WriteVarUInt32(writer, sh.Fragment.NumStorageBuffers);
-        WriteVarUInt32(writer, sh.Fragment.NumUniformBuffers);
-        WriteUTF8(writer, sh.Fragment.EntryPoint);
-        WriteVarUInt32(writer, (uint)sh.Fragment.Code.Length);
-        writer.Write(sh.Fragment.Code);
+        WriteStage(writer, sh.Vertex, gl?.Textures, includeSdlGpuBindings);
+        WriteStage(writer, sh.Fragment, gl?.Textures, includeSdlGpuBindings);
         return ms.ToArray();
+    }
+
+    static void WriteStage(BinaryWriter writer, ReflectedShader shader,
+        IReadOnlyList<GLTextureBinding>? glTextures, bool includeSdlGpuBindings)
+    {
+        WriteVarUInt32(writer, shader.NumSamplers);
+        WriteVarUInt32(writer, shader.NumStorageTextures);
+        WriteVarUInt32(writer, shader.NumStorageBuffers);
+        WriteVarUInt32(writer, shader.NumUniformBuffers);
+        IReadOnlyList<SpirvBindingRemap> remaps = includeSdlGpuBindings
+            ? shader.SdlGpuBindingRemaps
+            : Array.Empty<SpirvBindingRemap>();
+        WriteVarUInt32(writer, (uint)remaps.Count);
+        foreach (var remap in remaps)
+        {
+            WriteVarUInt32(writer, remap.DescriptorSet);
+            WriteVarUInt32(writer, remap.OriginalBinding);
+            WriteVarUInt32(writer, remap.SdlBinding);
+            WriteVarUInt32(writer, (uint)remap.Kind);
+            WriteVarUInt32(writer, remap.ResourceSlot);
+            var samplerSlot = remap.SamplerSlot;
+            if (remap.Kind == SpirvResourceKind.SampledImage)
+            {
+                if (glTextures == null || glTextures.Count == 0)
+                {
+                    // Bundles with no GL-stage metadata use already-combined
+                    // sampled-image descriptors, where tN and sN share N.
+                    samplerSlot = remap.OriginalBinding;
+                }
+                else
+                {
+                    var matches = glTextures.Where(x => x.Unit == remap.OriginalBinding)
+                        .Select(x => x.Sampler).Distinct().ToArray();
+                    samplerSlot = matches.Length == 1
+                        ? checked((uint)matches[0])
+                        : uint.MaxValue;
+                }
+            }
+            WriteVarUInt32(writer, samplerSlot);
+        }
+        IReadOnlyList<SpirvUniformBlock> uniformBlocks = includeSdlGpuBindings
+            ? shader.SdlGpuUniformBlocks
+            : Array.Empty<SpirvUniformBlock>();
+        WriteVarUInt32(writer, (uint)uniformBlocks.Count);
+        foreach (var block in uniformBlocks)
+        {
+            WriteVarUInt32(writer, block.DescriptorSet);
+            WriteVarUInt32(writer, block.Binding);
+            WriteVarUInt32(writer, block.SizeBytes);
+        }
+        WriteUTF8(writer, shader.EntryPoint);
+        var code = includeSdlGpuBindings ? shader.SdlGpuCode ?? shader.Code : shader.Code;
+        WriteVarUInt32(writer, (uint)code.Length);
+        writer.Write(code);
     }
 
     static byte[] GetGLBytes(GLShader gl)

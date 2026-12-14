@@ -112,35 +112,20 @@ public sealed class MultipartLoopAnimationTests
         var script = new Script("Sc_offset");
         AddTrack(script, "Valve", 4f, 4f);
         animation.Scripts.Add(script.Name, script);
-
         var root = new RigidModelPart { Name = "Root", Children = [] };
-        var model = new RigidModel
-        {
-            Root = root,
-            Parts = new ModelPartCollection(),
-            Source = RigidModelSource.Compound
-        };
+        var model = new RigidModel { Root = root, Parts = new ModelPartCollection(), Source = RigidModelSource.Compound };
         var part = new RigidModelPart
         {
             Name = "Valve",
-            Construct = new PrisConstruct
-            {
-                ParentName = "Root",
-                ChildName = "Valve",
-                AxisTranslation = Vector3.UnitX,
-                Min = -10,
-                Max = 10
-            }
+            Construct = new PrisConstruct { ParentName = "Root", ChildName = "Valve", AxisTranslation = Vector3.UnitX, Min = -10, Max = 10 }
         };
         root.Children.Add(part);
         model.Parts.Add(root);
         model.Parts.Add(part);
         model.AllParts = [root, part];
-
         var component = new AnimationComponent(model, animation);
         component.StartAnimation(script, loop: false, start_time: 1.5f);
         component.Update(0, null!);
-
         Assert.InRange(model.Parts["Valve"].Construct!.LocalTransform.Position.X, 1.499f, 1.501f);
     }
 

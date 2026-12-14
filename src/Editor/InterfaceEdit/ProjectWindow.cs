@@ -2,6 +2,7 @@
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
+using LibreLancer;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -132,7 +133,7 @@ public class ProjectWindow : IDisposable
                             }
                         }
                         if(create)
-                            File.WriteAllText(Path.Combine(folder, str), "");
+                            SDLIOStream.WriteAllText(Path.Combine(folder, str), "");
                         ImGui.CloseCurrentPopup();
                     }
                 }

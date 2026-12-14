@@ -43,13 +43,15 @@ public class ChatHistory : UiWidget
         {
             builtText?.Dispose();
             var nodes = new List<RichTextNode>();
-            for (int i = 0; i < Chat.Messages.Count; i++) {
-                nodes.AddRange(Chat.Messages[i].Nodes);
-                if(i < (Chat.Messages.Count - 1)) nodes.Add(new RichTextParagraphNode());
+            var messages = Chat.GetVisibleMessages();
+            for (int i = 0; i < messages.Length; i++) {
+                nodes.AddRange(messages[i].Nodes);
+                if(i < (messages.Length - 1)) nodes.Add(new RichTextParagraphNode());
             }
             builtText = context.RenderContext.Renderer2D.RichText.BuildText(nodes,
                 displayRect.Width, textMultiplier);
             builtMultiplier = textMultiplier;
+            builtVersion = Chat.Version;
         }
         builtText.Recalculate(displayRect.Width);
 

@@ -1,0 +1,202 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -159,3 +159,11 @@
+ implements `ITextureCube`, but it is not yet created by a production render
+ context or resolved from the live material texture slots; environment-map
+ sampling is therefore still unverified on SDL_GPU.
++
++Patch 2784 adds `SDL3GpuTextureSlots`, which resolves reflected sampled-image
++bindings by their original engine slot and binds either the SDL_GPU 2D or cube
++texture with its selected sampler. Draw state can use this for vertex and
++fragment samplers while keeping storage-resource binding on its separate
++callback. The production render context still does not own these slots or wire
++them to `RenderContext.Textures`/`Samplers`, and separate image/sampler pairs
++remain unsupported by this resolver.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -718,3 +718,4 @@
+ | 2781 | Translate SDL_GPU stencil pipeline state |
+ | 2782 | Enable SDL_GPU depth-only draw passes |
+ | 2783 | Add SDL_GPU cubemap texture uploads |
++| 2784 | Resolve SDL_GPU engine texture slots |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -626,3 +626,4 @@
+ client 2781-translate-sdl-gpu-stencil-state.patch
+ client 2782-enable-sdl-gpu-depth-only-draw-passes.patch
+ client 2783-add-sdl-gpu-cubemap-texture-uploads.patch
++client 2784-resolve-sdl-gpu-engine-texture-slots.patch
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuDrawState.cs
+@@ -20,6 +20,7 @@
+ 
+     /// <summary>Supplies reflected texture and storage bindings for the selected shader.</summary>
+     public Action<SDL3GpuShader, SDL3GpuRenderPass>? BindResources { get; set; }
++    public SDL3GpuTextureSlots? TextureSlots { get; set; }
+ 
+     public SDL3GpuDrawState(SDL3GpuRenderPass pass, SDL3GpuFrame frame,
+         SDL3GpuGraphicsPipelineCache pipelines, SDL3.SDL_GPUTextureFormat colorFormat,
+@@ -50,7 +51,8 @@
+         ArgumentNullException.ThrowIfNull(replacement);
+         var rebound = new SDL3GpuDrawState(replacement, frame, pipelines, colorFormat, target)
+         {
+-            BindResources = BindResources
++            BindResources = BindResources,
++            TextureSlots = TextureSlots
+         };
+         if (hasState)
+             rebound.ApplyState(in state);
+@@ -75,7 +77,14 @@
+         pass.BindPipeline(pipeline.Handle);
+         shader.PushUniforms(frame.CommandBuffer);
+ 
+-        if (HasReflectedResources(shader))
++        if (HasReflectedSamplers(shader))
++        {
++            var slots = TextureSlots
++                        ?? throw new InvalidOperationException("SDL_GPU shader samplers have no active engine texture-slot resolver.");
++            slots.Bind(shader, pass);
++        }
++
++        if (HasReflectedNonSamplerResources(shader))
+         {
+             var bind = BindResources
+                        ?? throw new InvalidOperationException("SDL_GPU shader resources have no active draw-state binder.");
+@@ -83,8 +92,10 @@
+         }
+     }
+ 
+-    private static bool HasReflectedResources(SDL3GpuShader shader) =>
+-        shader.VertexStage.Samplers > 0 || shader.VertexStage.StorageBuffers > 0 ||
+-        shader.VertexStage.StorageTextures > 0 || shader.FragmentStage.Samplers > 0 ||
++    private static bool HasReflectedSamplers(SDL3GpuShader shader) =>
++        shader.VertexStage.Samplers > 0 || shader.FragmentStage.Samplers > 0;
++
++    private static bool HasReflectedNonSamplerResources(SDL3GpuShader shader) =>
++        shader.VertexStage.StorageBuffers > 0 || shader.VertexStage.StorageTextures > 0 ||
+         shader.FragmentStage.StorageBuffers > 0 || shader.FragmentStage.StorageTextures > 0;
+ }
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+@@ -10,6 +10,8 @@
+ /// <summary>Owns an SDL_GPU shader pair and implements the renderer's uniform-block shader contract.</summary>
+ internal sealed class SDL3GpuShader : IShader
+ {
++    internal const uint VertexResourceSet = 0;
++    internal const uint FragmentResourceSet = 2;
+     private readonly SDL3GpuUniformBindingMap vertexUniformBindings;
+     private readonly SDL3GpuUniformBindingMap fragmentUniformBindings;
+     private readonly SDL3GpuUniformBlockSet uniformBlocks;
+@@ -96,10 +98,10 @@
+     }
+ 
+     public void BindFragmentSamplers(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuSamplerResource> resources) =>
+-        BindSamplers(pass, FragmentStage, descriptorSet: 2, resources: resources);
++        BindSamplers(pass, FragmentStage, descriptorSet: FragmentResourceSet, resources: resources);
+ 
+     public void BindVertexSamplers(SDL3GpuRenderPass pass, ReadOnlySpan<SDL3GpuSamplerResource> resources) =>
+-        BindSamplers(pass, VertexStage, descriptorSet: 0, resources: resources);
++        BindSamplers(pass, VertexStage, descriptorSet: VertexResourceSet, resources: resources);
+ 
+     private static void BindSamplers(SDL3GpuRenderPass pass, SDL3GpuCompiledStage stage, uint descriptorSet,
+         ReadOnlySpan<SDL3GpuSamplerResource> resources)
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+@@ -0,0 +1,90 @@
++using System;
++using System.Linq;
++using LibreLancer.Graphics;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Resolves engine texture/sampler slots to reflected SDL_GPU shader bindings.</summary>
++internal sealed class SDL3GpuTextureSlots
++{
++    private readonly Texture?[] textures = new Texture[TextureSlots.Capacity];
++    private readonly SamplerState[] samplers = new SamplerState[TextureSlots.Capacity];
++    private readonly SDL3GpuSamplerCache samplerCache;
++
++    public SDL3GpuTextureSlots(SDL3GpuSamplerCache samplerCache)
++    {
++        this.samplerCache = samplerCache ?? throw new ArgumentNullException(nameof(samplerCache));
++        Array.Fill(samplers, SamplerState.LinearRepeat);
++    }
++
++    public void SetTextureSlot(int slot, Texture? texture)
++    {
++        ValidateSlot(slot);
++        if (texture?.IsDisposed == true)
++            throw new ObjectDisposedException(nameof(texture));
++        textures[slot] = texture;
++    }
++
++    public void SetSamplerState(int slot, SamplerState samplerState)
++    {
++        ValidateSlot(slot);
++        samplers[slot] = samplerState;
++    }
++
++    public void Bind(SDL3GpuShader shader, SDL3GpuRenderPass pass)
++    {
++        ArgumentNullException.ThrowIfNull(shader);
++        ArgumentNullException.ThrowIfNull(pass);
++        BindStage(shader, pass, shader.VertexStage, SDL3GpuShader.VertexResourceSet, vertex: true);
++        BindStage(shader, pass, shader.FragmentStage, SDL3GpuShader.FragmentResourceSet, vertex: false);
++    }
++
++    private void BindStage(SDL3GpuShader shader, SDL3GpuRenderPass pass,
++        SDL3GpuCompiledStage stage, uint descriptorSet, bool vertex)
++    {
++        var remaps = stage.BindingRemaps
++            .Where(x => x.DescriptorSet == descriptorSet &&
++                        x.Kind is SDL3GpuResourceKind.SampledImage or SDL3GpuResourceKind.SeparateSampler)
++            .OrderBy(x => x.SdlBinding)
++            .ToArray();
++        if (remaps.Length == 0 && stage.Samplers == 0)
++            return;
++        if (remaps.Length == 0)
++            throw new NotSupportedException("SDL_GPU shader samplers have no reflected binding map and cannot be resolved to engine texture slots.");
++        if (remaps.Any(x => x.Kind != SDL3GpuResourceKind.SampledImage) ||
++            (uint)remaps.Length != stage.Samplers)
++            throw new NotSupportedException("Engine texture slots currently require one reflected sampled-image binding per SDL_GPU sampler; separate image/sampler pairing is not available in the slot resolver.");
++
++        var resources = new SDL3GpuSamplerResource[remaps.Length];
++        for (var i = 0; i < remaps.Length; i++)
++        {
++            var binding = remaps[i].OriginalBinding;
++            if (binding >= textures.Length)
++                throw new NotSupportedException($"Shader sampler binding {binding} exceeds the engine texture-slot capacity of {textures.Length}.");
++            var texture = textures[binding]
++                          ?? throw new InvalidOperationException($"No engine texture is assigned to sampler slot {binding}.");
++            if (texture.IsDisposed)
++                throw new ObjectDisposedException($"Texture slot {binding}");
++            resources[i] = texture.Backing switch
++            {
++                SDL3GpuTexture2D texture2D => texture2D.GetSamplerResource(binding,
++                    samplers[binding], samplerCache),
++                SDL3GpuTextureCube textureCube => textureCube.GetSamplerResource(binding,
++                    samplers[binding], samplerCache),
++                _ => throw new ArgumentException($"Texture slot {binding} is not backed by an SDL_GPU texture.")
++            };
++        }
++
++        if (vertex)
++            shader.BindVertexSamplers(pass, resources);
++        else
++            shader.BindFragmentSamplers(pass, resources);
++    }
++
++    private static void ValidateSlot(int slot)
++    {
++        if ((uint)slot >= TextureSlots.Capacity)
++            throw new ArgumentOutOfRangeException(nameof(slot));
++    }
++}

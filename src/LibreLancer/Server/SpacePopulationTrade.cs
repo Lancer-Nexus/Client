@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -281,8 +281,8 @@ public partial class SpacePopulationManager
             var otherLeader = other.Ships.FirstOrDefault(Alive);
             if (ReferenceEquals(other, attacked) || !IsTradeGroup(other) ||
                 attackedLeader == null || otherLeader == null ||
-                System.Numerics.Vector3.DistanceSquared(attackedLeader.WorldTransform.Position,
-                    otherLeader.WorldTransform.Position) > BattleDistance * BattleDistance ||
+                System.Numerics.Vector3.DistanceSquared(attackedLeader.Transform.Position,
+                    otherLeader.Transform.Position) > BattleDistance * BattleDistance ||
                 !GroupsAreFriendly(attacked, other))
                 continue;
             DirectGroupToFriendlyDock(other, attacked.Ships.FirstOrDefault(Alive)?.GetComponent<SRepComponent>()?.Faction);
@@ -302,7 +302,7 @@ public partial class SpacePopulationManager
         var leader = group.Ships.FirstOrDefault(Alive);
         if (leader == null)
             return;
-        var route = BuildFriendlyEscapeRoute(group, leader.WorldTransform.Position, threatenedFaction);
+        var route = BuildFriendlyEscapeRoute(group, leader.Transform.Position, threatenedFaction);
         if (route.Length == 0)
             return;
         group.Fleeing = true;
@@ -362,7 +362,7 @@ public partial class SpacePopulationManager
                 !obj.TryGetComponent<SDockableComponent>(out var dockable) ||
                 dockable.Action.Kind != DockKinds.Base || dockable.DockPoints.Length == 0)
                 continue;
-            var distance = System.Numerics.Vector3.DistanceSquared(position, obj.WorldTransform.Position);
+            var distance = System.Numerics.Vector3.DistanceSquared(position, obj.Transform.Position);
             var baseData = obj.SystemObject.Base;
             var friendly = baseData.LocalFaction != null && leaderFaction != null &&
                            leaderFaction.GetReputation(baseData.LocalFaction) >= Faction.FriendlyThreshold ||
@@ -520,7 +520,7 @@ public partial class SpacePopulationManager
                 !dockable.Action.Target!.Equals(targetSystem, StringComparison.OrdinalIgnoreCase) ||
                 excludeNickname?.Equals(obj.Nickname, StringComparison.OrdinalIgnoreCase) == true)
                 continue;
-            var distance = System.Numerics.Vector3.DistanceSquared(position, obj.WorldTransform.Position);
+            var distance = System.Numerics.Vector3.DistanceSquared(position, obj.Transform.Position);
             if (distance >= bestDistance)
                 continue;
             nearest = obj;

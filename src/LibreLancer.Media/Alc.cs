@@ -14,7 +14,7 @@ internal static unsafe class Alc
     public static delegate* unmanaged<IntPtr, void> alcDestroyContext;
     public static delegate* unmanaged<IntPtr, void> alcCloseDevice;
     public static delegate* unmanaged<IntPtr, void> alcMakeContextCurrent;
-    public static delegate* unmanaged<IntPtr, int, IntPtr, int*, void> alcGetIntegerv;
+    public static delegate* unmanaged<IntPtr, int, int, int*, void> alcGetIntegerv;
     public static delegate* unmanaged<IntPtr, IntPtr, void*> alcGetProcAddress;
     private static delegate* unmanaged<IntPtr, IntPtr, int> _alcIsExtensionPresent;
     public static delegate* unmanaged<IntPtr, int, IntPtr> alcGetString;
@@ -27,7 +27,7 @@ internal static unsafe class Alc
         alcDestroyContext = (delegate* unmanaged<IntPtr, void>)NativeLibrary.GetExport(library, "alcDestroyContext");
         alcCloseDevice =  (delegate* unmanaged<IntPtr, void>)NativeLibrary.GetExport(library, "alcCloseDevice");
         alcMakeContextCurrent = (delegate*  unmanaged<IntPtr, void>)NativeLibrary.GetExport(library, "alcMakeContextCurrent");
-        alcGetIntegerv = (delegate* unmanaged<IntPtr, int, IntPtr, int*, void>)NativeLibrary.GetExport(library, "alcGetIntegerv");
+        alcGetIntegerv = (delegate* unmanaged<IntPtr, int, int, int*, void>)NativeLibrary.GetExport(library, "alcGetIntegerv");
         alcGetProcAddress = (delegate* unmanaged<IntPtr, IntPtr, void*>)NativeLibrary.GetExport(library, "alcGetProcAddress");
         _alcIsExtensionPresent = (delegate* unmanaged<IntPtr, IntPtr, int>)NativeLibrary.GetExport(library, "alcIsExtensionPresent");
         alcGetString = (delegate* unmanaged<IntPtr, int, IntPtr>)NativeLibrary.GetExport(library, "alcGetString");
@@ -41,6 +41,7 @@ internal static unsafe class Alc
 
 
     public const int ALC_CONNECTED = 0x313;
+    public const int ALC_HRTF_SOFT = 0x1992;
     public const int ALC_EVENT_TYPE_DEFAULT_DEVICE_CHANGED_SOFT = 0x19D6;
     public const int ALC_ALL_DEVICES_SPECIFIER = 0x1013;
 
@@ -68,7 +69,7 @@ internal static unsafe class Alc
      public static extern void alcCloseDevice(IntPtr device);
 
      [DllImport(lib, CallingConvention = CallingConvention.Cdecl)]
-     public static extern void alcGetIntegerv(IntPtr device, int param, IntPtr size, ref int values);
+     public static extern void alcGetIntegerv(IntPtr device, int param, int size, ref int values);
 
      [DllImport(lib, CallingConvention = CallingConvention.Cdecl, EntryPoint = "alcGetProcAddress")]
      private static extern IntPtr _alcGetProcAddress(IntPtr dev, [MarshalAs(UnmanagedType.LPUTF8Str)]string proc);

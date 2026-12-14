@@ -1,0 +1,230 @@
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -564,6 +564,7 @@
+         IntPtr pipeline = IntPtr.Zero;
+         IntPtr copyPipeline = IntPtr.Zero;
+         IntPtr pbrPipeline = IntPtr.Zero;
++        IntPtr pbrHdrPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         SDL3GpuBindingRemap[] pbrSamplerBindings = [];
+         SDL3GpuBindingRemap[] shadowPbrSamplerBindings = [];
+@@ -728,6 +729,13 @@
+                 false, freelancerFvfLayout, alphaBlend: testPbrTransparency);
+             if (pbrPipeline == IntPtr.Zero)
+                 throw Failure("Creating an SDL_GPU pipeline for the embedded Freelancer PBR shader failed");
++            if (!testPbrSpotlight && !testPbrTransparency && realVmeshVertices == null && !skinnedDfm)
++            {
++                pbrHdrPipeline = CreatePipeline(device, pbrVertexShader, pbrFragmentShader, hdrFormat,
++                    false, freelancerFvfLayout);
++                if (pbrHdrPipeline == IntPtr.Zero)
++                    throw Failure("Creating an HDR target pipeline for the embedded Freelancer PBR shader failed");
++            }
+             shadowPbrPipeline = CreatePipeline(device, shadowPbrVertexShader, shadowPbrFragmentShader,
+                 swapchainFormat, false, freelancerFvfLayout);
+             if (shadowPbrPipeline == IntPtr.Zero)
+@@ -737,7 +745,7 @@
+             readbackBuffer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+             {
+                 usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+-                size = capturePath == null ? 28u : checked(32u + width * height * 4u)
++                size = capturePath == null ? 36u : checked(40u + width * height * 4u)
+             });
+             if (readbackBuffer == IntPtr.Zero)
+                 throw Failure("Creating the SDL_GPU pixel readback buffer failed");
+@@ -914,6 +922,32 @@
+                     outputIsSrgb: swapchainIsSrgb);
+             }
+ 
++            if (pbrHdrPipeline != IntPtr.Zero)
++            {
++                colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
++                {
++                    texture = hdrSceneTexture,
++                    clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
++                    load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
++                    store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++                };
++                renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
++                if (renderPass == IntPtr.Zero)
++                    throw Failure("Beginning the production PBR HDR clear pass failed");
++                SDL3.SDL_EndGPURenderPass(renderPass);
++                renderPass = IntPtr.Zero;
++
++                ExecuteProductionPbrDraw(commandBuffer, pbrHdrPipeline, vertexBuffer, diffuseTexture,
++                    normalSampler, colorTargets, width, height,
++                    materialDiffuse: realMaterialDiffuse,
++                    materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
++                    normalTexture: realNormalTexture, roughnessTexture: realRoughnessTexture,
++                    metallicTexture: realMetallicTexture, normalStrength: realNormalStrength,
++                    roughness: realRoughness, metallic: realMetallic,
++                    samplerBindings: pbrSamplerBindings,
++                    outputIsSrgb: true);
++            }
++
+             copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+             if (copyPass == IntPtr.Zero)
+                 throw Failure("Beginning the SDL_GPU pixel readback pass failed");
+@@ -954,7 +988,7 @@
+                 var fullFrameDestination = new SDL3.SDL_GPUTextureTransferInfo
+                 {
+                     transfer_buffer = readbackBuffer,
+-                    offset = 32,
++                    offset = 40,
+                     pixels_per_row = width,
+                     rows_per_layer = height
+                 };
+@@ -982,6 +1016,13 @@
+             pbrPixel.y = (uint)(height * (testPbrTransparency ? 0.375f : pbrSampleY));
+             pixelDestination.offset = 4;
+             SDL3.SDL_DownloadFromGPUTexture(copyPass, pbrPixel, pixelDestination);
++            if (pbrHdrPipeline != IntPtr.Zero)
++            {
++                var hdrPbrPixel = pbrPixel;
++                hdrPbrPixel.texture = hdrSceneTexture;
++                pixelDestination.offset = 28;
++                SDL3.SDL_DownloadFromGPUTexture(copyPass, hdrPbrPixel, pixelDestination);
++            }
+             var visibleShadowPixel = pbrPixel;
+             visibleShadowPixel.x = (uint)(width * (0.39f + viewportLocalX));
+             visibleShadowPixel.y = (uint)(height * (0.04f + viewportLocalY));
+@@ -1070,7 +1111,7 @@
+             if (capturePath != null)
+             {
+                 var frame = new byte[checked((int)(width * height * 4))];
+-                Marshal.Copy(IntPtr.Add(mappedPixel, 32), frame, 0, frame.Length);
++                Marshal.Copy(IntPtr.Add(mappedPixel, 40), frame, 0, frame.Length);
+                 WritePpmCapture(capturePath, frame, width, height, isBgra);
+             }
+             if (!testPbrTransparency && realVmeshVertices == null && !skinnedDfm)
+@@ -1122,6 +1163,28 @@
+                     (!skinnedDfm && realVmeshVertices == null
+                         ? $"; expected approximately ({expectedPbrRed}, {expectedPbrGreen}, 0, 255)."
+                         : "; expected an opaque production material draw."));
++            if (pbrHdrPipeline != IntPtr.Zero)
++            {
++                var hdrPixel = new ReadOnlySpan<Half>((void*)IntPtr.Add(mappedPixel, 28), 4);
++                var expectedHdrRed = SrgbToLinear(pbrRed / 255f);
++                var expectedHdrGreen = SrgbToLinear(pbrGreen / 255f);
++                var expectedHdrBlue = SrgbToLinear(pbrBlue / 255f);
++                var hdrRed = (float)hdrPixel[0];
++                var hdrGreen = (float)hdrPixel[1];
++                var hdrBlue = (float)hdrPixel[2];
++                var hdrAlpha = (float)hdrPixel[3];
++                if (MathF.Abs(hdrRed - expectedHdrRed) > 0.02f ||
++                    MathF.Abs(hdrGreen - expectedHdrGreen) > 0.02f ||
++                    MathF.Abs(hdrBlue - expectedHdrBlue) > 0.02f || MathF.Abs(hdrAlpha - 1f) > 0.01f)
++                    throw new InvalidOperationException(
++                        $"SDL_GPU production PBR HDR/LDR color-space mismatch for {swapchainFormat}: " +
++                        $"LDR=({pbrRed}, {pbrGreen}, {pbrBlue}, {pbrAlpha}), " +
++                        $"HDR=({hdrRed:F4}, {hdrGreen:F4}, {hdrBlue:F4}, {hdrAlpha:F4}); " +
++                        "the linear HDR output must match decoding the LDR sRGB output.");
++                Console.WriteLine(
++                    $"PBR HDR/LDR color-space readback passed: LDR sRGB=({pbrRed}, {pbrGreen}, {pbrBlue}), " +
++                    $"HDR linear=({hdrRed:F4}, {hdrGreen:F4}, {hdrBlue:F4}).");
++            }
+             var visibleShadowChannel0 = Marshal.ReadByte(mappedPixel, 8);
+             var visibleShadowGreen = Marshal.ReadByte(mappedPixel, 9);
+             var visibleShadowChannel2 = Marshal.ReadByte(mappedPixel, 10);
+@@ -1302,6 +1365,8 @@
+                     SDL3.SDL_ReleaseGPUGraphicsPipeline(device, copyPipeline);
+                 if (pbrPipeline != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUGraphicsPipeline(device, pbrPipeline);
++                if (pbrHdrPipeline != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUGraphicsPipeline(device, pbrHdrPipeline);
+                 if (shadowPbrPipeline != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUGraphicsPipeline(device, shadowPbrPipeline);
+                 if (pbrVertexShader != IntPtr.Zero)
+@@ -2451,4 +2516,12 @@
+             : linear;
+         return (byte)Math.Clamp((int)MathF.Round(display * 255f), 0, 255);
+     }
++
++    private static float SrgbToLinear(float srgb)
++    {
++        srgb = Math.Clamp(srgb, 0f, 1f);
++        return srgb <= 0.04045f
++            ? srgb / 12.92f
++            : MathF.Pow((srgb + 0.055f) / 1.055f, 2.4f);
++    }
+ }
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -190,7 +190,13 @@
+    keine konkrete Adapter-ID; der Test belegt den SDL_GPU-Vulkan-Ausführungspfad,
+    aber keine zuordenbare RTX-Messung. Feste HDR/LDR-Bildvergleiche für reale
+    Legacy-Materialien und Effekte sowie die Annahme sRGB-kodierter Retail-Farben
+-   bleiben offen. Testumfang und Grenzen:
++   bleiben offen. Der Produktions-PBR-Smoke zeichnet denselben synthetischen
++   FVF3-Fixture zusätzlich in ein RGBA16F-HDR-Ziel und vergleicht dessen
++   linearen GPU-Readback mit der sRGB-Dekodierung des SDR-Readbacks (RGB-Toleranz
++   0,02). Auf Xephyr/Mesa-Vulkan bestand der Test mit LDR sRGB `(200, 150, 0)`
++   und HDR linear `(0.5796, 0.3057, 0.0000)`. Das ist ein synthetischer
++   Shader-/Target-Vertrag, keine Abnahme realer Legacy-Materialien, Effekte oder
++   Ingame-Szenen. Testumfang und Grenzen:
+    [Farbtransfer-Regressionen](evidence/renderer/color-space-transfer-tests-20261020.md)
+    und [PBR GPU-Pixel-Fixtures](evidence/renderer/pbr-gpu-color-fixtures-20261023.md).
+ 2. **PBR/IBL visuell abnehmen.** GGX-Prefilterung und diffuse Irradiance sind
+--- /dev/null
++++ b/docs/evidence/renderer/pbr-hdr-ldr-linear-readback-20261023.md
+@@ -0,0 +1,39 @@
++# Production PBR HDR/LDR linear-output fixture (2026-10-23)
++
++## Fixture
++
++The existing SDL_GPU production PBR smoke now draws the same synthetic FVF3
++fixture to the SDR swapchain and an RGBA16F scene target. The HDR GPU readback
++is compared with the piecewise sRGB decode of the SDR output bytes, with a
++0.02 tolerance per RGB channel and a 0.01 alpha tolerance. This directly checks
++the production PBR shader's linear HDR output against its LDR display encoding.
++
++The fixture uses generated triangle geometry and a generated diffuse texture. It
++does not cover legacy material shaders, transparent effects, retail colors,
++real in-game scenes, or OpenGL output.
++
++## Build and execution
++
++`BuildEngine` compiled the updated smoke. The Release app was copied under
++`Data/NAP/QA/renderer-hdr-ldr-pixel-20261023/` and launched on Xephyr with
++Mesa/Vulkan and the host Steam SDL3 runtime. The first attempt used an SDL3
++library from the Steam Linux Runtime 4 platform directory and aborted during
++startup (`stack smashing detected`, exit 134). Using the host-provided
++`~/.steam/debian-installation/steamrt64/libSDL3.so` succeeded. Vulkan warned
++that Xephyr has no DRI3 presentation support, but the smoke completed its GPU
++readbacks with exit code 0.
++
++The production PBR pixel was LDR sRGB `(200, 150, 0)` and HDR linear
++`(0.5796, 0.3057, 0.0000)`. The sRGB-decoded LDR channels agree with the HDR
++readback within 0.02 per channel; alpha is within 0.01. The full run output is
++retained at
++`Data/NAP/QA/renderer-hdr-ldr-pixel-20261023/application/pbr-hdr-ldr-smoke-hostsdl.log`
++(SHA-256 `2d5aa8104f4b754b89a60b69e217497e3747096a9c7214af77cbc4de76054452`).
++
++This validates the synthetic production PBR shader and target encodings. It
++does not cover legacy material shaders, transparent effects, retail colors,
++real in-game scenes, or OpenGL output. The earlier 2026-10-23 PBR fixtures
++remain separately recorded for their SDR, alpha, spotlight, and shadow checks.
++
++The command output is retained at
++`Data/NAP/QA/renderer-hdr-ldr-pixel-20261023/application/pbr-hdr-ldr-smoke.log`.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 501 Client patches and two native patches. Each
++The active series contains 502 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -444,3 +444,4 @@
+ | 2508 | Record production PBR GPU color and blend fixtures |
+ | 2509 | Expose the soft-particle renderer toggle in live Effects options |
+ | 2510 | Add a Soft Particles depth-fade distance control for visual calibration |
++| 2511 | Compare production PBR linear HDR and sRGB LDR GPU readbacks |
+--- a/patches/series
++++ b/patches/series
+@@ -502,3 +502,4 @@
+ client 2508-record-pbr-gpu-color-fixtures-20261023.patch
+ client 2509-add-soft-particles-live-option.patch
+ client 2510-add-soft-particle-distance-quality-control.patch
++client 2511-add-production-pbr-hdr-ldr-color-readback.patch

@@ -1,7 +1,8 @@
-Texture2D<float4> EdgesTex : register(t0, TEXTURE_SPACE);
-Texture2D<float4> AreaTex : register(t1, TEXTURE_SPACE);
-Texture2D<float4> SearchTex : register(t2, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> EdgesTex : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> AreaTex : register(t1, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] Texture2D<float4> SearchTex : register(t2, TEXTURE_SPACE);
 
+#define SMAA_WEIGHT_BINDINGS
 #define SMAA_INCLUDE_VS 0
 #define SMAA_INCLUDE_PS 1
 #include "SMAAIntegration.hlsl"

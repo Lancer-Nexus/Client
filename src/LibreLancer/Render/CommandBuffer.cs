@@ -4,8 +4,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using LibreLancer;
 using LibreLancer.Graphics;
 using LibreLancer.Utf.Cmp;
 
@@ -13,31 +15,56 @@ namespace LibreLancer.Render
 {
 	public class CommandBuffer : IDisposable
 	{
-        private const int MAX_COMMANDS = 16384;
-        private const int MAX_TRANSPARENT_COMMANDS = 16384;
+        private const int INITIAL_TRANSPARENT_COMMANDS = 16384;
 
 		// public List<RenderCommand> Commands = new List<RenderCommand>();
 		// RenderCommand[] Commands = new RenderCommand[MAX_COMMANDS];
-        private RenderCommand[] Transparents = new RenderCommand[MAX_TRANSPARENT_COMMANDS];
+        private RenderCommand[] Transparents = new RenderCommand[INITIAL_TRANSPARENT_COMMANDS];
+        private readonly KeyComparer transparentComparer;
         private int currentCommand = 0;
         private int transparentCommand = 0;
+        private int depthOnlyDrawCalls;
+        private int depthOnlyAlphaTestDrawCalls;
+        private readonly List<string> depthOnlyAlphaTestTextures = [];
+        private readonly List<string> depthOnlyAlphaTestSources = [];
         private RenderContext rstate;
+        internal TransparentDrawCallGroup ProfileDrawCallGroup { get; set; }
         public StorageBuffer BonesBuffer;
         public int BonesMax;
         public int BonesOffset;
+        public bool DepthOnlyPass;
+        public int DepthOnlyDrawCalls => depthOnlyDrawCalls;
+        public int DepthOnlyAlphaTestDrawCalls => depthOnlyAlphaTestDrawCalls;
+        public string DepthOnlyAlphaTestTextureNames => string.Join(",", depthOnlyAlphaTestTextures);
+        public string DepthOnlyAlphaTestSources => string.Join(",", depthOnlyAlphaTestSources);
+        internal string? ShadowDepthDiagnosticSource { get; set; }
         public WorldMatrixBuffer WorldBuffer;
         public ICamera? Camera;
         public CommandBuffer(RenderContext context)
         {
             rstate = context;
+            transparentComparer = new KeyComparer(Transparents);
             BonesBuffer = new StorageBuffer(context, 65536, 64);
             WorldBuffer = new WorldMatrixBuffer();
+        }
+
+        internal static bool ShouldQueueTransparentCommand(bool depthOnlyPass, bool transparent, float opacity) =>
+            !depthOnlyPass && (transparent || opacity < 1);
+
+        internal void ResetDepthOnlyDrawDiagnostics()
+        {
+            depthOnlyDrawCalls = 0;
+            depthOnlyAlphaTestDrawCalls = 0;
+            depthOnlyAlphaTestTextures.Clear();
+            depthOnlyAlphaTestSources.Clear();
+            ShadowDepthDiagnosticSource = null;
         }
 
         public void StartFrame(RenderContext rstate)
 		{
 			currentCommand = 0;
 			transparentCommand = 0;
+            ProfileDrawCallGroup = TransparentDrawCallGroup.Other;
             WorldBuffer.Reset();
             this.rstate = rstate;
 		}
@@ -64,8 +91,9 @@ namespace LibreLancer.Render
             {
                 throw new ArgumentException("count cannot be 0");
             }
-			if (material.IsTransparent || opacity < 1)
+			if (ShouldQueueTransparentCommand(DepthOnlyPass, material.IsTransparent, opacity))
 			{
+				ReserveTransparentCommand();
 				Transparents[transparentCommand++] = new RenderCommand()
 				{
                     Key = RenderCommand.MakeKey(RenderType.Transparent, material.Key, layer, z, offset),
@@ -80,11 +108,30 @@ namespace LibreLancer.Render
                     World = world,
                     UserData = userData,
                     Hash = Unsafe.BitCast<float,int>(opacity),
-                    EnvMap = envMap
+                    EnvMap = envMap,
+                    Bones = skinning == null ? null : BonesBuffer,
+                    BoneOffset = skinning?.BufferOffset ?? 0,
+                    DrawCallGroup = ProfileDrawCallGroup
                 };
 			}
 			else
 			{
+                if (DepthOnlyPass)
+                {
+                    depthOnlyDrawCalls++;
+                    if (material is Materials.BasicMaterial { AlphaTest: true })
+                    {
+                        depthOnlyAlphaTestDrawCalls++;
+                        var diffuse = ((Materials.BasicMaterial)material).DtSampler;
+                        if (!string.IsNullOrWhiteSpace(diffuse) && !depthOnlyAlphaTestTextures.Contains(diffuse,
+                                StringComparer.OrdinalIgnoreCase))
+                            depthOnlyAlphaTestTextures.Add(diffuse);
+                        if (!string.IsNullOrWhiteSpace(ShadowDepthDiagnosticSource) &&
+                            !depthOnlyAlphaTestSources.Contains(ShadowDepthDiagnosticSource,
+                                StringComparer.OrdinalIgnoreCase))
+                            depthOnlyAlphaTestSources.Add(ShadowDepthDiagnosticSource);
+                    }
+                }
                 if (skinning != null)
                 {
                     material.Bones = BonesBuffer;
@@ -96,21 +143,40 @@ namespace LibreLancer.Render
                 }
                 material.MaterialAnim = anim;
                 material.World = world;
-                material.Use(rstate, buffer.VertexType, ref lights, userData);
                 material.EnvMap = envMap;
-                if (material.DoubleSided) {
-                    rstate.Cull = false;
-                }
-                if(baseVertex == -1)
-                    buffer.Draw(primitive, start, count);
-                else
-                    buffer.Draw(primitive, baseVertex, start, count);
-                if (material.DoubleSided) {
-                    rstate.Cull = true;
+                var previousDepthOnlyPass = material.DepthOnlyPass;
+                material.DepthOnlyPass = DepthOnlyPass;
+                var previousCull = rstate.Cull;
+                var previousCullFace = rstate.CullFace;
+                if (previousCull && !material.DoubleSided && world.IsMirrored)
+                    rstate.CullFace = previousCullFace == CullFaces.Back ? CullFaces.Front : CullFaces.Back;
+                if (material.DoubleSided) rstate.Cull = false;
+                try {
+                    material.Use(rstate, buffer.VertexType, ref lights, userData);
+                    try
+                    {
+                        if(baseVertex == -1) buffer.Draw(primitive, start, count);
+                        else buffer.Draw(primitive, baseVertex, start, count);
+                    }
+                    catch (Exception drawException)
+                    {
+                        FLLog.Error("Renderer", $"Draw failed for material={material.GetType().FullName}, " +
+                            $"materialKey={material.Key}, vertexType={buffer.VertexType.GetType().FullName}, " +
+                            $"primitive={primitive}, baseVertex={baseVertex}, start={start}, count={count}: " +
+                            drawException.Message);
+                        throw;
+                    }
+                } finally {
+                    try {
+                        material.AfterDraw(rstate);
+                    } finally {
+                        material.DepthOnlyPass = previousDepthOnlyPass;
+                        rstate.Cull = previousCull;
+                        rstate.CullFace = previousCullFace;
+                    }
                 }
             }
 		}
-		// TODO: Implement MaterialAnim for asteroids
 		public void AddCommandFade(
             RenderMaterial material,
             WorldMatrixHandle world,
@@ -124,13 +190,15 @@ namespace LibreLancer.Render
             Vector2 fadeParams,
             float z = 0,
             int offset = 0,
-            int userData = 0)
+            int userData = 0,
+            MaterialAnim? anim = null)
 		{
+			ReserveTransparentCommand();
 			Transparents[transparentCommand++] = new RenderCommand()
 			{
                 Key = RenderCommand.MakeKey(RenderType.Transparent, material.Key, layer, z, offset),
 				Source = material,
-				MaterialAnim = null,
+				MaterialAnim = anim,
 				Lights = lights,
 				Buffer = buffer,
 				Start = start,
@@ -140,12 +208,14 @@ namespace LibreLancer.Render
                 Hash = Unsafe.BitCast<float,int>(fadeParams.X),
 				Index = Unsafe.BitCast<float, int>(fadeParams.Y),
 				World = world,
-                UserData = userData
+                UserData = userData,
+                DrawCallGroup = ProfileDrawCallGroup
             };
 		}
 
         public void AddCommand(Billboards billboards, int hash, int index, int sortLayer, float z)
 		{
+			ReserveTransparentCommand();
 			Transparents[transparentCommand++] = new RenderCommand()
 			{
                 Key = RenderCommand.MakeKey(RenderType.Transparent, 0, sortLayer, z, 0),
@@ -153,6 +223,7 @@ namespace LibreLancer.Render
 				Source = billboards,
 				Hash = hash,
 				Index = index,
+                DrawCallGroup = TransparentDrawCallGroup.Billboards
             };
 		}
 
@@ -177,11 +248,13 @@ namespace LibreLancer.Render
 
         private void SortTransparent()
 		{
+			if (transparentCommand == 0)
+				return;
 			for (var i = 0; i < transparentCommand; i++)
 			{
 				cmdptr[i] = i;
 			}
-			Array.Sort<int>(cmdptr, 0, transparentCommand, new KeyComparer(Transparents));
+			Array.Sort<int>(cmdptr, 0, transparentCommand, transparentComparer);
 			for (var i = transparentCommand - 1; i >= 0; i--)
 			{
 				if (Transparents[cmdptr[i]].CmdType == RenderCmdType.Billboard)
@@ -192,23 +265,96 @@ namespace LibreLancer.Render
 			}
 		}
 
-        private int[] cmdptr = new int[MAX_COMMANDS];
+        private int[] cmdptr = new int[INITIAL_TRANSPARENT_COMMANDS];
         private int transparentCount = 0;
+		internal int TransparentCommandCount => transparentCommand;
+		internal int TransparentCommandCapacity => Transparents.Length;
+		internal int TransparentSortCapacity => cmdptr.Length;
+		internal TransparentCommandCounts GetTransparentCommandCounts() =>
+			CountTransparentCommands(Transparents.AsSpan(0, transparentCommand));
+
+		internal static TransparentCommandCounts CountTransparentCommands(ReadOnlySpan<RenderCommand> commands)
+		{
+			var materials = 0;
+			var fades = 0;
+			var overrides = 0;
+			var billboards = 0;
+			foreach (var command in commands)
+			{
+				switch (command.CmdType)
+				{
+					case RenderCmdType.Material: materials++; break;
+					case RenderCmdType.MaterialFade: fades++; break;
+					case RenderCmdType.MaterialOverride: overrides++; break;
+					case RenderCmdType.Billboard: billboards++; break;
+					default:
+						throw new InvalidOperationException($"Unknown transparent render command type: {command.CmdType}");
+				}
+			}
+			return new TransparentCommandCounts(materials, fades, overrides, billboards);
+		}
+		private void ReserveTransparentCommand()
+		{
+			if (transparentCommand == int.MaxValue)
+				throw new InvalidOperationException("Transparent render-command limit was exceeded");
+			var required = transparentCommand + 1;
+			if (required <= Transparents.Length)
+				return;
+			var capacity = GetExpandedCapacity(Transparents.Length, required);
+			Array.Resize(ref Transparents, capacity);
+			Array.Resize(ref cmdptr, capacity);
+			transparentComparer.UpdateCommands(Transparents);
+		}
+
+		internal static int GetExpandedCapacity(int currentCapacity, int requiredCapacity)
+		{
+			if (currentCapacity < 0)
+				throw new ArgumentOutOfRangeException(nameof(currentCapacity));
+			if (requiredCapacity < 0)
+				throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
+			if (requiredCapacity <= currentCapacity)
+				return currentCapacity;
+
+			var capacity = Math.Max(currentCapacity, 16);
+			while (capacity < requiredCapacity)
+			{
+				if (capacity > int.MaxValue / 2)
+					return requiredCapacity;
+				capacity *= 2;
+			}
+			return capacity;
+		}
+
 		public void DrawTransparent(RenderContext context)
 		{
+			var profileDrawCalls = context.GpuTimingEnabled;
 		  	Billboards? lastbb = null;
 			for (var i = transparentCommand - 1; i >= 0; i--)
 			{
 				if (lastbb != null && Transparents[cmdptr[i]].CmdType != RenderCmdType.Billboard)
 				{
-					lastbb.FlushCommands(context);
+					FlushBillboards(lastbb, context, profileDrawCalls);
 					lastbb = null;
 				}
 				lastbb = (Transparents[cmdptr[i]].Source as Billboards);
-				Transparents[cmdptr[i]].Run(context);
+				var command = Transparents[cmdptr[i]];
+				var before = profileDrawCalls ? VertexBuffer.TotalDrawcalls : 0;
+				command.Run(context);
+				if (profileDrawCalls && command.CmdType != RenderCmdType.Billboard)
+					GpuPassProfile.AddTransparentDrawCalls(command.DrawCallGroup,
+						VertexBuffer.TotalDrawcalls - before);
 			}
 			if (lastbb != null)
-				lastbb.FlushCommands(context);
+				FlushBillboards(lastbb, context, profileDrawCalls);
+		}
+
+		private static void FlushBillboards(Billboards billboards, RenderContext context, bool profileDrawCalls)
+		{
+			var before = profileDrawCalls ? VertexBuffer.TotalDrawcalls : 0;
+			billboards.FlushCommands(context);
+			if (profileDrawCalls)
+				GpuPassProfile.AddTransparentDrawCalls(TransparentDrawCallGroup.Billboards,
+					VertexBuffer.TotalDrawcalls - before);
 		}
 
         public void Dispose()
@@ -219,6 +365,12 @@ namespace LibreLancer.Render
 
 	}
 
+	internal readonly record struct TransparentCommandCounts(int Materials = 0, int Fades = 0,
+		int Overrides = 0, int Billboards = 0)
+	{
+		public int Total => Materials + Fades + Overrides + Billboards;
+	}
+
     internal class KeyComparer : IComparer<int>
 	{
         private RenderCommand[] cmds;
@@ -226,6 +378,7 @@ namespace LibreLancer.Render
 		{
 			cmds = commands;
 		}
+		public void UpdateCommands(RenderCommand[] commands) => cmds = commands;
 		public int Compare(int x, int y)
 		{
             return cmds[x].Key.CompareTo(cmds[y].Key);
@@ -287,6 +440,9 @@ namespace LibreLancer.Render
 		public int Index;
         public int UserData;
         public string? EnvMap;
+        public StorageBuffer? Bones;
+        public int BoneOffset;
+        internal TransparentDrawCallGroup DrawCallGroup;
 
         public RenderCmdType CmdType => (RenderCmdType) (Type >> 4);
         public PrimitiveTypes Primitive => (PrimitiveTypes) (Type & 0xF);
@@ -310,24 +466,51 @@ namespace LibreLancer.Render
 				Material.World = World;
                 Material.OpacityMultiplier = 1;
                 Material.EnvMap = EnvMap;
-                if (CmdType == RenderCmdType.MaterialFade)
+                Material.Bones = Bones;
+                Material.BufferOffset = BoneOffset;
+                var materialFade = CmdType == RenderCmdType.MaterialFade;
+                Material.SetFadeState(materialFade,
+                    materialFade ? Unsafe.BitCast<int, float>(Hash) : 0,
+                    materialFade ? Unsafe.BitCast<int, float>(Index) : 0);
+                if (materialFade)
 				{
-					Material.Fade = true;
-                    Material.FadeNear = Unsafe.BitCast<int, float>(Hash);
-                    Material.FadeFar = Unsafe.BitCast<int, float>(Index);
                     Material.OpacityMultiplier = 1;
                 }
                 else
                 {
                     Material.OpacityMultiplier = Unsafe.BitCast<int, float>(Hash);
                 }
-                if (Material.DisableCull || Material.DoubleSided) context.Cull = false;
-				Material.Use(context, Buffer.VertexType, ref Lights, UserData);
-				if ((CmdType != RenderCmdType.MaterialFade) && BaseVertex != -1)
-					Buffer.Draw(Primitive, BaseVertex, Start, Count);
-				else
-					Buffer.Draw(Primitive, Start, Count);
-                if (Material.DisableCull || Material.DoubleSided) context.Cull = true;
+                var previousCull = context.Cull;
+                var previousCullFace = context.CullFace;
+                var disableCull = Material.DisableCull || Material.DoubleSided;
+                if (previousCull && !disableCull && World.IsMirrored)
+                    context.CullFace = previousCullFace == CullFaces.Back ? CullFaces.Front : CullFaces.Back;
+                if (disableCull) context.Cull = false;
+                try {
+                    Material.Use(context, Buffer.VertexType, ref Lights, UserData);
+                    try
+                    {
+                        if ((CmdType != RenderCmdType.MaterialFade) && BaseVertex != -1)
+                            Buffer.Draw(Primitive, BaseVertex, Start, Count);
+                        else
+                            Buffer.Draw(Primitive, Start, Count);
+                    }
+                    catch (Exception drawException)
+                    {
+                        FLLog.Error("Renderer", $"Queued draw failed for material={Material.GetType().FullName}, " +
+                            $"materialKey={Material.Key}, vertexType={Buffer.VertexType.GetType().FullName}, " +
+                            $"primitive={Primitive}, baseVertex={BaseVertex}, start={Start}, count={Count}, " +
+                            $"commandType={CmdType}: {drawException.Message}");
+                        throw;
+                    }
+                } finally {
+                    try {
+                        Material.AfterDraw(context);
+                    } finally {
+                        context.Cull = previousCull;
+                        context.CullFace = previousCullFace;
+                    }
+                }
 			}
 		}
 	}

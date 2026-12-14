@@ -9,4 +9,6 @@ public class GunEquipment : Equipment
     public required Data.Schema.Equipment.Gun Def;
     public required MunitionEquip Munition;
     public ResolvedFx? FlashEffect;
+    public Data.Schema.LightAnim? FlashLightAnimation;
+    public float FlashRadius;
 }

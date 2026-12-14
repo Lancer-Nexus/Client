@@ -42,13 +42,28 @@ namespace LibreLancer.Render
             var id = (ulong) ((ulong) ticks << 32 | (ulong) currentIndex);
             var idx = currentIndex;
             buffer[currentIndex++] = world;
-            Matrix4x4.Invert(world, out var normal);
-            buffer[currentIndex++] = Matrix4x4.Transpose(normal);
+            buffer[currentIndex++] = CreateNormalMatrix(world);
             return new WorldMatrixHandle()
             {
                 Source = &buffer[idx],
                 ID = id
             };
+        }
+
+        internal static Matrix4x4 CreateNormalMatrix(Matrix4x4 world)
+        {
+            Matrix4x4.Invert(world, out var normal);
+            var normalMatrix = Matrix4x4.Transpose(normal);
+            // M44 is unused by direction transforms (w=0); carry the orientation
+            // sign there so tangent-space handedness survives mirrored objects.
+            normalMatrix.M44 = CalculateTangentHandedness(world);
+            return normalMatrix;
+        }
+
+        internal static float CalculateTangentHandedness(Matrix4x4 world)
+        {
+            var determinant = world.GetDeterminant();
+            return float.IsFinite(determinant) && determinant < 0 ? -1.0f : 1.0f;
         }
         public void Dispose()
         {
@@ -59,5 +74,6 @@ namespace LibreLancer.Render
     {
         public Matrix4x4* Source;
         public ulong ID;
+        public bool IsMirrored => Source != null && Source[1].M44 < 0;
     }
 }

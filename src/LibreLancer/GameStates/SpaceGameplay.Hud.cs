@@ -298,10 +298,34 @@ partial class SpaceGameplay
         );
     }
 
+    private void DrawPickRects(DrawList2D drawList)
+    {
+        var hovered = GetReticleScreenSelection(Game.Mouse.X, Game.Mouse.Y);
+        foreach (var obj in world.Objects)
+        {
+            if (!IsSelectionCandidate(obj) || !TryGetPickRect(obj, out var rect))
+                continue;
+
+            var color = obj == hovered
+                ? new Color4(255, 255, 0, 255)
+                : new Color4(255, 0, 255, 255);
+            var tl = new Vector2(rect.X, rect.Y);
+            var tr = new Vector2(rect.X + rect.Width, rect.Y);
+            var bl = new Vector2(rect.X, rect.Y + rect.Height);
+            var br = new Vector2(rect.X + rect.Width, rect.Y + rect.Height);
+            drawList.DrawLine(color, tl, tr, 1.5f);
+            drawList.DrawLine(color, tr, br, 1.5f);
+            drawList.DrawLine(color, br, bl, 1.5f);
+            drawList.DrawLine(color, bl, tl, 1.5f);
+        }
+    }
+
     private void IndicatorLayerOnRender(UiContext context, double delta, DrawList2D drawList,
         RectangleF clientRectangle)
     {
         DrawSteeringArrows(context, drawList);
+        if (showPickRects)
+            DrawPickRects(drawList);
 
         foreach (var obj in world.Objects)
         {
@@ -320,7 +344,7 @@ partial class SpaceGameplay
                         DrawUnselectedArrow(delta, obj, pos, context, drawList, clientRectangle);
                         break;
                     case true when (obj.Flags & GameObjectFlags.Hidden) == 0:
-                        var distance = Vector3.Distance(player.WorldTransform.Position, obj.WorldTransform.Position);
+                        var distance = Vector3.Distance(player.Transform.Position, obj.Transform.Position);
                         if (distance <= ShipReticleRange)
                         {
                             DrawShipReticle(obj, pos, distance, context, drawList);
@@ -442,7 +466,7 @@ partial class SpaceGameplay
                 return false;
             }
 
-            return g.scanner?.CanScan(g.Selection.Selected) ?? false;
+            return g.player.CoreEquipment.Scanner?.CanScan(g.Selection.Selected) ?? false;
         }
 
         public void ScanSelected() => g.session.SpaceRpc.Scan(g.Selection.Selected!);
@@ -493,7 +517,7 @@ partial class SpaceGameplay
         {
             return g.canTractorAny && g.Selection.Selected != null &&
                    g.Selection.Selected.Kind == GameObjectKind.Loot &&
-                   Vector3.Distance(g.Selection.Selected.WorldTransform.Position, g.tractorOrigin) <
+                   Vector3.Distance(g.Selection.Selected.Transform.Position, g.tractorOrigin) <
                    g.maxTractorDistance;
         }
 
@@ -531,7 +555,18 @@ partial class SpaceGameplay
 
         public void ApplySettings(GameSettings settings)
         {
+            var disableSurfaceNormalMaps = g.Game.Config.Settings.SurfaceNormalMapsEnabled && !settings.SurfaceNormalMapsEnabled;
+            var disableSurfacePbrMaps = g.Game.Config.Settings.SurfacePbrMapsEnabled && !settings.SurfacePbrMapsEnabled;
+            var disableGeneratedTangents = g.Game.Config.Settings.SurfaceGeneratedTangentsEnabled && !settings.SurfaceGeneratedTangentsEnabled;
             g.Game.Config.Settings.Apply(settings);
+            g.Game.ResourceManager.SurfaceNormalMapsEnabled = settings.SurfaceNormalMapsEnabled;
+            g.Game.ResourceManager.SurfacePbrMapsEnabled = settings.SurfacePbrMapsEnabled;
+            g.Game.ResourceManager.PbrEnvironmentMapsEnabled = settings.PbrEnvironmentMapsEnabled;
+            g.Game.ResourceManager.LegacyEnvironmentMapsEnabled = settings.RenderLegacyEnvironmentMaps;
+            g.Game.ResourceManager.PbrDiffuseIblEnabled = settings.PbrDiffuseIblEnabled;
+            g.Game.ResourceManager.SurfaceGeneratedTangentsEnabled = settings.SurfaceGeneratedTangentsEnabled;
+            if (disableSurfaceNormalMaps || disableGeneratedTangents) g.Game.ResourceManager.ClearGeneratedTangentResources();
+            if (disableSurfaceNormalMaps || disableSurfacePbrMaps) g.Game.ResourceManager.SurfaceGpuTextures?.ClearUnused();
             g.Game.Config.Save();
         }
 
@@ -553,6 +588,26 @@ partial class SpaceGameplay
 
         public bool IsMultiplayer() => g.session.Multiplayer;
 
+        public bool IsSocialAvailable() => g.session.SocialAvailable;
+        public LuaCompatibleDictionary GetSocialView() => g.session.SocialView();
+        public void RefreshSocial() => g.session.RefreshSocialMembership();
+        public LuaCompatibleDictionary[] GetChatContacts() => g.session.ChatContacts();
+        public void CreateSocialGuild(string name, string tag) => g.session.SocialCreateGuild(name, tag);
+        public void CreateSocialAlliance(string name) => g.session.SocialCreateAlliance(name);
+        public void InviteSocialCharacter(long characterId) => g.session.SocialGuildInvite(characterId);
+        public void RespondSocialGuildInvite(string invitationId, bool accept) => g.session.SocialGuildRespond(invitationId, accept);
+        public void LeaveSocialGuild() => g.session.SocialGuildLeave();
+        public void RemoveSocialGuildMember(long characterId) => g.session.SocialGuildRemove(characterId);
+        public void SetSocialGuildRole(long characterId, int role) => g.session.SocialGuildSetRole(characterId, role);
+        public void TransferSocialGuildLeadership(long characterId) => g.session.SocialGuildTransfer(characterId);
+        public void DisbandSocialGuild() => g.session.SocialGuildDisband();
+        public void InviteSocialGuild(string guildId) => g.session.SocialAllianceInvite(guildId);
+        public void RespondSocialAllianceInvite(string invitationId, bool accept) => g.session.SocialAllianceRespond(invitationId, accept);
+        public void LeaveSocialAlliance() => g.session.SocialAllianceLeave();
+        public void RemoveSocialAllianceGuild(string guildId) => g.session.SocialAllianceRemove(guildId);
+        public void TransferSocialAllianceLeadership(string guildId) => g.session.SocialAllianceTransfer(guildId);
+        public void DisbandSocialAlliance() => g.session.SocialAllianceDisband();
+
         public SaveGameFolder SaveGames() => g.Game.Saves;
         public void DeleteSelectedGame() => g.Game.Saves.TryDelete(g.Game.Saves.Selected);
 
@@ -562,10 +617,11 @@ partial class SpaceGameplay
             {
                 g.session.OnExit();
                 var embeddedServer =
-                    new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder());
+                    new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder(),
+                        g.Game.StartInvulnerableOnLaunch);
                 var session = new CGameSession(g.Game, embeddedServer);
                 embeddedServer.StartFromSave(g.Game.Saves.SelectedFile!,
-                    File.ReadAllBytes(g.Game.Saves.SelectedFile!));
+                    SDLIOStream.ReadAllBytes(g.Game.Saves.SelectedFile!));
                 g.Game.ChangeState(new NetWaitState(session, g.Game));
             });
         }
@@ -579,9 +635,10 @@ partial class SpaceGameplay
             {
                 g.session.OnExit();
                 var embeddedServer =
-                    new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder());
+                    new EmbeddedServer(g.Game.GameData, g.Game.ResourceManager, g.Game.GetSaveFolder(),
+                        g.Game.StartInvulnerableOnLaunch);
                 var session = new CGameSession(g.Game, embeddedServer);
-                embeddedServer.StartFromSave(path, File.ReadAllBytes(path));
+                embeddedServer.StartFromSave(path, SDLIOStream.ReadAllBytes(path));
                 g.Game.ChangeState(new NetWaitState(session, g.Game));
             });
         }
@@ -625,7 +682,7 @@ partial class SpaceGameplay
 
         public string SelectionName()
         {
-            return g.Selection.Selected?.Name?.GetName(g.Game.GameData, g.player.WorldTransform.Position) ??
+            return g.Selection.Selected?.Name?.GetName(g.Game.GameData, g.player.Transform.Position) ??
                    "NULL";
         }
 
@@ -638,8 +695,8 @@ partial class SpaceGameplay
                 return "";
             }
 
-            var playerPosition = g.player.WorldTransform.Position;
-            var targetPosition = g.Selection.Selected.WorldTransform.Position;
+            var playerPosition = g.player.Transform.Position;
+            var targetPosition = g.Selection.Selected.Transform.Position;
             var distance = Vector3.Distance(playerPosition, targetPosition);
             return distance < 2000f
                 ? $"{(int)distance}-M"
@@ -671,17 +728,8 @@ partial class SpaceGameplay
 
         public float SelectionShield()
         {
-            if (g.Selection.Selected == null)
-            {
-                return -1;
-            }
-
-            if (!g.Selection.Selected.TryGetFirstChildComponent<CShieldComponent>(out var shield))
-            {
-                return -1;
-            }
-
-            return shield.ShieldPercent;
+            var sh = g.Selection.Selected?.CoreEquipment.Shield;
+            return sh == null ? -1 : (sh.ShieldHealth / sh.Equipment.Def.MaxCapacity);
         }
 
         public string SelectionReputation()
@@ -726,8 +774,8 @@ partial class SpaceGameplay
             nav.PopulateIcons(g.ui, g.sys);
             nav.SetAddWaypointFunction(g.CreateUserWaypoint);
             nav.SetBestPathFunction(g.ComputeBestPathToSelection);
-            nav.SetPlayerPositionProvider(() => g.player.WorldTransform.Position);
-            nav.SetPlayerOrientationProvider(() => g.player.WorldTransform.Orientation);
+            nav.SetPlayerPositionProvider(() => g.player.Transform.Position);
+            nav.SetPlayerOrientationProvider(() => g.player.Transform.Orientation);
             nav.SetPlayerSystemProvider(() => g.sys.CRC);
             nav.SetUserWaypointProvider(g.session.GetUserWaypointsForNavmap);
         }
@@ -753,16 +801,18 @@ partial class SpaceGameplay
 
         public bool RadiationWarning()
         {
-            var position = g.player.WorldTransform.Position;
+            var position = g.player.Transform.Position;
             return g.world.ZoneDamageAt(position) > 0 && !g.world.InAtmosphere(position);
         }
 
         public float GetPlayerShield()
         {
-            return g.player.GetFirstChildComponent<CShieldComponent>()?.ShieldPercent ?? -1;
+            var sh = g.player.CoreEquipment.Shield;
+            return sh == null ? -1 : (sh.ShieldHealth / sh.MaxHealth);
         }
 
-        public float GetPlayerPower() => g.powerCore.CurrentEnergy / g.powerCore.Equip.Capacity;
+        public float GetPlayerPower() =>
+            g.player.CoreEquipment.Power!.CurrentEnergy / g.player.CoreEquipment.Power!.Equipment.Def.Capacity;
 
         private string activeManeuver = "FreeFlight";
 
@@ -821,7 +871,7 @@ partial class SpaceGameplay
         }
 
         public int ThrustPercent() =>
-            ((int)(g.powerCore.CurrentThrustCapacity / g.powerCore.Equip.ThrustCapacity * 100));
+            ((int)(g.player.CoreEquipment.Power!.CurrentThrustCapacity / g.player.CoreEquipment.Power!.Equipment.Def.ThrustCapacity * 100));
 
         public int Speed() => ((int)g.player.PhysicsComponent!.Body.LinearVelocity.Length());
     }

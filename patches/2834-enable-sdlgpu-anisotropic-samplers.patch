@@ -1,0 +1,180 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+@@ -44,11 +44,17 @@
+     private bool disposed;
+ 
+     public AntialiasMode MaxAntialias => AntialiasMode.SMAAUltra;
+-    public int MaxAnisotropy => 1;
++    // The selected SDL_GPU driver is Vulkan, whose required minimum sampler
++    // anisotropy limit is 16. SDL_GPU enables samplerAnisotropy by default.
++    public int MaxAnisotropy => 16;
+     public int AnisotropyLevel
+     {
+         get => anisotropy;
+-        set => anisotropy = 1;
++        set
++        {
++            anisotropy = Math.Clamp(value, 1, MaxAnisotropy);
++            textureSlots.AnisotropyLevel = anisotropy;
++        }
+     }
+     public bool SupportsWireframe => false;
+     public bool SupportsGpuTimerQueries => false;
+@@ -103,7 +109,7 @@
+                 debugMode, driver);
+             workQueue = new SDL3GpuWorkQueue(device.Handle);
+             buffers = new SDL3GpuBufferHost(device.Handle, workQueue);
+-            samplers = new SDL3GpuSamplerCache(device.Handle, workQueue);
++            samplers = new SDL3GpuSamplerCache(device.Handle, workQueue, maxAnisotropy: 16);
+             pipelines = new SDL3GpuGraphicsPipelineCache(device.Handle, workQueue);
+             var slots = new SDL3GpuTextureSlots(samplers);
+             depthCache = new SDL3GpuSwapchainDepthCache(device.Handle, workQueue);
+@@ -271,7 +277,8 @@
+         GraphicsFeature.GLES => false,
+         GraphicsFeature.S3TC => supportsS3tc,
+         GraphicsFeature.RGTC => supportsRgtc,
+-        GraphicsFeature.Anisotropy or GraphicsFeature.DebugInfo => false,
++        GraphicsFeature.Anisotropy => true,
++        GraphicsFeature.DebugInfo => false,
+         _ => false
+     };
+ 
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuSamplerCache.cs
+@@ -11,7 +11,7 @@
+     private readonly IntPtr device;
+     private readonly SDL3GpuWorkQueue workQueue;
+     private readonly int maxAnisotropy;
+-    private readonly Dictionary<(SamplerState State, int MaxMipLevel), SDL3GpuOwnedResource> samplers = new();
++    private readonly Dictionary<(SamplerState State, int MaxMipLevel, int Anisotropy), SDL3GpuOwnedResource> samplers = new();
+     private bool disposed;
+ 
+     public IntPtr Device => !disposed ? device : throw new ObjectDisposedException(nameof(SDL3GpuSamplerCache));
+@@ -31,12 +31,14 @@
+         this.maxAnisotropy = maxAnisotropy;
+     }
+ 
+-    public IntPtr Get(SamplerState state, int maxMipLevel = int.MaxValue)
++    public IntPtr Get(SamplerState state, int maxMipLevel = int.MaxValue, int anisotropyLevel = 1)
+     {
+         ObjectDisposedException.ThrowIf(disposed, this);
+         if (maxMipLevel < 0)
+             throw new ArgumentOutOfRangeException(nameof(maxMipLevel));
+-        if (samplers.TryGetValue((state, maxMipLevel), out var existing))
++        if (anisotropyLevel is < 1 || anisotropyLevel > maxAnisotropy)
++            throw new ArgumentOutOfRangeException(nameof(anisotropyLevel));
++        if (samplers.TryGetValue((state, maxMipLevel, anisotropyLevel), out var existing))
+             return existing.Handle;
+ 
+         var (min, mag, mipmap, maxLod, anisotropic) = Filtering(state.Filtering);
+@@ -50,15 +52,15 @@
+             address_mode_v = Address(state.WrapT),
+             address_mode_w = SDL3.SDL_GPUSamplerAddressMode.SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+             max_lod = maxLod,
+-            max_anisotropy = anisotropic ? maxAnisotropy : 1,
+-            enable_anisotropy = anisotropic && maxAnisotropy > 1
++            max_anisotropy = anisotropic ? anisotropyLevel : 1,
++            enable_anisotropy = anisotropic && anisotropyLevel > 1
+         });
+         if (sampler == IntPtr.Zero)
+             throw new InvalidOperationException($"Creating an SDL_GPU sampler failed: {SDL3.SDL_GetError()}");
+         try
+         {
+             var owned = new SDL3GpuOwnedResource(device, sampler, workQueue, SDL3.SDL_ReleaseGPUSampler);
+-            samplers.Add((state, maxMipLevel), owned);
++            samplers.Add((state, maxMipLevel, anisotropyLevel), owned);
+             return owned.Handle;
+         }
+         catch
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureSlots.cs
+@@ -11,7 +11,17 @@
+     private readonly Texture?[] textures = new Texture[TextureSlots.Capacity];
+     private readonly SamplerState[] samplers = new SamplerState[TextureSlots.Capacity];
+     private readonly SDL3GpuSamplerCache samplerCache;
++    private int anisotropyLevel = 1;
+     public IntPtr Device => samplerCache.Device;
++    public int AnisotropyLevel
++    {
++        get => anisotropyLevel;
++        set
++        {
++            if (value is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(value));
++            anisotropyLevel = value;
++        }
++    }
+ 
+     public SDL3GpuTextureSlots(SDL3GpuSamplerCache samplerCache)
+     {
+@@ -114,9 +124,9 @@
+             resources[i] = texture.Backing switch
+             {
+                 SDL3GpuTexture2D texture2D => texture2D.GetSamplerResource(remap.OriginalBinding,
+-                    samplers[samplerSlot], samplerCache),
++                    samplers[samplerSlot], samplerCache, anisotropyLevel),
+                 SDL3GpuTextureCube textureCube => textureCube.GetSamplerResource(remap.OriginalBinding,
+-                    samplers[samplerSlot], samplerCache),
++                    samplers[samplerSlot], samplerCache, anisotropyLevel),
+                 _ => throw new ArgumentException($"Texture slot {textureSlot} is not backed by an SDL_GPU texture.")
+             };
+         }
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+@@ -25,7 +25,7 @@
+     public SDL3GpuTexture Resource => !disposed ? texture : throw new ObjectDisposedException(nameof(SDL3GpuTexture2D));
+ 
+     public SDL3GpuSamplerResource GetSamplerResource(uint originalBinding,
+-        SamplerState samplerState, SDL3GpuSamplerCache samplers)
++        SamplerState samplerState, SDL3GpuSamplerCache samplers, int anisotropyLevel)
+     {
+         EnsureActive();
+         ArgumentNullException.ThrowIfNull(samplers);
+@@ -34,7 +34,7 @@
+         if (samplers.Device != texture.Device)
+             throw new ArgumentException("SDL_GPU texture and sampler cache must use the same device.", nameof(samplers));
+         return new SDL3GpuSamplerResource(originalBinding, texture.Handle,
+-            samplers.Get(samplerState, maxLevel));
++            samplers.Get(samplerState, maxLevel, anisotropyLevel));
+     }
+ 
+     public SDL3GpuTexture2D(IntPtr device, SDL3GpuWorkQueue workQueue,
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
+@@ -84,14 +84,14 @@
+     }
+ 
+     public SDL3GpuSamplerResource GetSamplerResource(uint originalBinding,
+-        SamplerState samplerState, SDL3GpuSamplerCache samplers)
++        SamplerState samplerState, SDL3GpuSamplerCache samplers, int anisotropyLevel)
+     {
+         EnsureActive();
+         ArgumentNullException.ThrowIfNull(samplers);
+         if (samplers.Device != texture.Device)
+             throw new ArgumentException("SDL_GPU cubemap and sampler cache must use the same device.", nameof(samplers));
+         return new SDL3GpuSamplerResource(originalBinding, texture.Handle,
+-            samplers.Get(samplerState, maxLevel));
++            samplers.Get(samplerState, maxLevel, anisotropyLevel));
+     }
+ 
+     public void SetData<T>(CubeMapFace face, int level, Rectangle? rect,
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -817,6 +817,11 @@
+    claim before releasing the previous window binding, preserving the current
+    context if the replacement claim fails. Native failure-injection coverage
+    for a live window switch remains open.
++   Patch 2834 enables SDL_GPU anisotropic samplers through the Vulkan driver's
++   guaranteed 16× sampler limit. The selected in-game anisotropy level is part
++   of the sampler-cache key and reaches both 2D and cubemap bindings. The
++   Release build compiles this path; a texture-heavy runtime A/B still needs to
++   confirm image quality and sampler creation on packaged SDL3/Vulkan drivers.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/patches/series
++++ b/patches/series
+@@ -676,3 +676,4 @@
+ client 2831-report-sdlgpu-bc-texture-capabilities.patch
+ client 2832-preserve-sdlgpu-window-on-claim-failure.patch
+ client 2833-document-sdl3-data-and-audio-migration-todo.patch
++client 2834-enable-sdlgpu-anisotropic-samplers.patch

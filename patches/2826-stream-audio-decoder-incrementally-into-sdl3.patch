@@ -1,0 +1,197 @@
+--- a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
++++ b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+@@ -3,6 +3,7 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System;
++using System.IO;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
+ 
+@@ -91,8 +92,9 @@
+         return RunPcm(MemoryMarshal.AsBytes(samples.AsSpan()).ToArray(), SDL3AudioFormat.Float32, 2, 48000);
+     }
+ 
+-    public static int RunDecoded(byte[] pcm, SDL3AudioFormat format, int channels, int frequency)
+-    {
++    public static int RunDecoded(Stream pcm, SDL3AudioFormat format, int channels, int frequency)
++    {
++        ArgumentNullException.ThrowIfNull(pcm);
+         var bytesPerSample = format switch
+         {
+             SDL3AudioFormat.Unsigned8 => 1,
+@@ -101,20 +103,21 @@
+             _ => throw new ArgumentOutOfRangeException(nameof(format))
+         };
+         var blockAlign = checked(channels * bytesPerSample);
+-        if (channels is < 1 or > 2 || frequency <= 0 || pcm.Length == 0 || pcm.Length % blockAlign != 0)
+-        {
+-            Console.Error.WriteLine("SDL3 audio decoder smoke failed: invalid decoded PCM format or length");
+-            return 1;
+-        }
+-        if (pcm.Length <= QueueChunkBytes)
+-        {
+-            Console.Error.WriteLine("SDL3 audio decoder smoke failed: fixture did not span multiple queue chunks");
++        if (channels is < 1 or > 2 || frequency <= 0)
++        {
++            Console.Error.WriteLine("SDL3 audio decoder smoke failed: invalid decoded PCM format");
+             return 1;
+         }
+         return RunPcm(pcm, format, channels, frequency);
+     }
+ 
+     private static unsafe int RunPcm(byte[] pcm, SDL3AudioFormat format, int channels, int frequency)
++    {
++        using var source = new MemoryStream(pcm, writable: false);
++        return RunPcm(source, format, channels, frequency);
++    }
++
++    private static unsafe int RunPcm(Stream pcm, SDL3AudioFormat format, int channels, int frequency)
+     {
+         _ = Platform.GetHintBoolean("librelancer_audioenabled", true);
+         if (!SDL3.Supported)
+@@ -151,26 +154,46 @@
+                 throw new InvalidOperationException($"SDL_BindAudioStream failed: {SDL3.SDL_GetError()}");
+             bound = true;
+ 
+-            var chunkBytes = QueueChunkBytes - QueueChunkBytes % (channels * (format switch
++            var blockAlign = channels * (format switch
+             {
+                 SDL3AudioFormat.Unsigned8 => 1,
+                 SDL3AudioFormat.Signed16 => 2,
+                 SDL3AudioFormat.Float32 => 4,
+                 _ => throw new ArgumentOutOfRangeException(nameof(format))
+-            }));
+-            var cursor = 0;
++            });
++            var chunkBytes = QueueChunkBytes - QueueChunkBytes % blockAlign;
++            var decodedChunk = new byte[chunkBytes];
++            var totalBytes = 0;
+             var chunks = 0;
+-            while (cursor < pcm.Length)
++            bool eof;
++            while (true)
+             {
+-                var length = Math.Min(chunkBytes, pcm.Length - cursor);
++                var length = 0;
++                eof = false;
++                while (length < decodedChunk.Length)
++                {
++                    var read = pcm.Read(decodedChunk, length, decodedChunk.Length - length);
++                    if (read == 0)
++                    {
++                        eof = true;
++                        break;
++                    }
++                    length += read;
++                }
++
++                if (eof && length % blockAlign != 0)
++                    throw new InvalidDataException($"Decoded PCM ended with an incomplete {blockAlign}-byte audio frame ({length} trailing bytes).");
++                if (length == 0)
++                    break;
++
+                 while (SDL3.SDL_GetAudioStreamQueued(stream) > MaxQueuedBytes)
+                     SDL3.SDL_Delay(10);
+-                fixed (byte* sampleData = &pcm[cursor])
++                fixed (byte* sampleData = decodedChunk)
+                 {
+                     if (!SDL3.SDL_PutAudioStreamData(stream, (IntPtr)sampleData, length))
+                         throw new InvalidOperationException($"SDL_PutAudioStreamData failed: {SDL3.SDL_GetError()}");
+                 }
+-                cursor += length;
++                totalBytes += length;
+                 chunks++;
+                 if (chunks == 1)
+                 {
+@@ -180,7 +203,12 @@
+                     if (!SDL3.SDL_ResumeAudioStreamDevice(stream))
+                         throw new InvalidOperationException($"SDL_ResumeAudioStreamDevice failed: {SDL3.SDL_GetError()}");
+                 }
++                if (eof)
++                    break;
+             }
++
++            if (totalBytes == 0 || chunks < 2)
++                throw new InvalidDataException($"Decoded PCM stream was empty or too short for incremental playback ({totalBytes} bytes in {chunks} chunks).");
+ 
+             var drainAttempts = 0;
+             while (SDL3.SDL_GetAudioStreamQueued(stream) > 0 && drainAttempts++ < 1000)
+@@ -189,7 +217,7 @@
+             if (remaining != 0)
+                 throw new TimeoutException($"SDL audio stream did not drain; {remaining} bytes remain queued");
+ 
+-            Console.WriteLine($"SDL3 audio stream smoke passed: device={device}, input={pcm.Length} bytes, chunks={chunks}, drained={remaining}, format={format}/{channels}ch/{frequency}Hz");
++            Console.WriteLine($"SDL3 incremental audio stream smoke passed: device={device}, decoded={totalBytes} bytes while playing, chunks={chunks}, drained={remaining}, format={format}/{channels}ch/{frequency}Hz");
+             return 0;
+         }
+         catch (Exception e)
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -622,8 +622,6 @@
+                 return;
+             }
+             using var decoder = new AudioDecoder(source);
+-            using var decoded = new MemoryStream();
+-            decoder.CopyTo(decoded);
+             var format = decoder.Format switch
+             {
+                 LdFormat.Mono8 or LdFormat.Stereo8 => SDL3AudioFormat.Unsigned8,
+@@ -631,7 +629,7 @@
+                 _ => throw new InvalidOperationException($"Unsupported decoder format: {decoder.Format}")
+             };
+             var channels = decoder.Format is LdFormat.Mono8 or LdFormat.Mono16 ? 1 : 2;
+-            Environment.ExitCode = SDL3AudioSmoke.RunDecoded(decoded.ToArray(), format, channels, decoder.Frequency);
++            Environment.ExitCode = SDL3AudioSmoke.RunDecoded(decoder, format, channels, decoder.Frequency);
+             return;
+         }
+         if (args.Length == 1 && args[0] == "--sdl3-audio-smoke")
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1972,10 +1972,11 @@
+ queues a synthetic 440 Hz tone and releases the stream/device. This checks the
+ SDL3 device lifecycle and stream-input path, not audible quality or production
+ mixing. A follow-up smoke feeds chunked PCM from the existing Freelancer Ogg
+-decoder into the same SDL3 stream and waits for the queue to drain; it still
+-does not test the OpenAL replacement features. The embedded Vorbis fixture
+-passed on the bundled Linux SDL3 runtime with 13 PCM chunks and zero bytes left
+-queued on the dummy output driver. The source audit is recorded in [SDL3 data/audio feasibility]
++decoder into the same SDL3 stream without first buffering the whole decoded
++track. Playback resumes after the first chunk; the remainder is decoded and
++queued in 13 frame-aligned chunks under backpressure. The embedded Vorbis
++fixture drained to zero on the bundled Linux SDL3 runtime with the dummy output
++driver. This still does not test the OpenAL replacement features. The source audit is recorded in [SDL3 data/audio feasibility]
+ (evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+ 
+ ### Linux SDL3 bundle build (2026-11-01)
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -63,12 +63,15 @@
+ Neither run captures physical output.
+ 
+ The decoder smoke also passed against the bundled runtime and dummy driver.
+-`AudioDecoder` decoded the embedded Vorbis fixture to 100,332 bytes of signed
+-16-bit stereo PCM at 44.1 kHz. SDL accepted it in 13 chunks with queue
+-backpressure and drained to zero; the command exited 0. The PCM is decoded into
+-memory before chunk submission, so this validates decoder-format handoff and
+-SDL stream feeding, not concurrent real-time decode, long music streams, or
+-hardware output.
++It now passes the production `AudioDecoder` stream directly to SDL's bounded
++queue feeder instead of copying the full decoded track into memory first. SDL
++playback resumes after the first chunk; decoding and queue submission then
++continue in 13 frame-aligned chunks under queue backpressure. The embedded
++Vorbis fixture produced 100,332 bytes of signed 16-bit stereo PCM at 44.1 kHz,
++and the queued data drained to zero; the command exited 0. This validates
++incremental single-track decode/feed while the output queue is active. It does
++not validate concurrent decoder threads, long-form music, looping, multiple
++sources, physical output or hardware latency.
+ 
+ The bindings are declared in a focused file instead of enabling the generated
+ `SDL3_FULL` audio header block, which also exposes unrelated APIs. No SDL3
+--- a/patches/series
++++ b/patches/series
+@@ -668,3 +668,4 @@
+ client 2823-fix-legacy-spotlight-facing.patch
+ client 2824-verify-legacy-spotlight-production-readback.patch
+ client 2825-run-live-sdl-gpu-context-offscreen.patch
++client 2826-stream-audio-decoder-incrementally-into-sdl3.patch

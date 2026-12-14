@@ -101,6 +101,7 @@ namespace LibreLancer.Utf.Cmp
                     MaterialCrc = t.MaterialCrc,
                     BaseVertex = StartVertex + t.StartVertex,
                     StartIndex = t.TriangleStart,
+                    MeshIndex = i + StartMesh,
                     PrimitiveCount = t.NumRefVertices / 3,
                 };
             }

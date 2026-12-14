@@ -6,41 +6,60 @@ namespace LLShaderCompiler;
 
 static class Shell
 {
+    private static SemaphoreSlim mutex = new(Environment.ProcessorCount);
+
     public static async Task<int> Run(string cmd, params string[] arguments)
     {
-        var args = string.Join(' ', arguments.Select(Quote));
-        var startInfo = new ProcessStartInfo(cmd)
+        await mutex.WaitAsync();
+        try
         {
-            UseShellExecute = false,
-            Arguments = args
-        };
-        var p = Process.Start(startInfo);
-        if (p == null)
-        {
-            return int.MinValue;
+            var args = string.Join(' ', arguments.Select(Quote));
+            var startInfo = new ProcessStartInfo(cmd)
+            {
+                UseShellExecute = false,
+                Arguments = args
+            };
+            var p = Process.Start(startInfo);
+            if (p == null)
+            {
+                return int.MinValue;
+            }
+            await p.WaitForExitAsync();
+            return p.ExitCode;
         }
-        await p.WaitForExitAsync();
-        return p.ExitCode;
+        finally
+        {
+            mutex.Release();
+        }
     }
 
     public static async Task<string> RunString(string cmd, params string[] arguments)
     {
-        var args = string.Join(' ', arguments.Select(Quote));
-        var startInfo = new ProcessStartInfo(cmd)
+        await mutex.WaitAsync();
+        try
         {
-            UseShellExecute = false,
-            Arguments = args,
-            RedirectStandardOutput = true
-        };
-        var p = Process.Start(startInfo);
-        if (p == null)
-        {
-            throw new Exception($"Fail running on {cmd} {args}");
+            var args = string.Join(' ', arguments.Select(Quote));
+            var startInfo = new ProcessStartInfo(cmd)
+            {
+                UseShellExecute = false,
+                Arguments = args,
+                RedirectStandardOutput = true
+            };
+            var p = Process.Start(startInfo);
+            if (p == null)
+            {
+                throw new Exception($"Fail running on {cmd} {args}");
+            }
+            await p.WaitForExitAsync();
+            if (p.ExitCode != 0)
+                throw new Exception($"Fail running on {cmd} {args}");
+            return await p.StandardOutput.ReadToEndAsync();
         }
-        await p.WaitForExitAsync();
-        if (p.ExitCode != 0)
-            throw new Exception($"Fail running on {cmd} {args}");
-        return await p.StandardOutput.ReadToEndAsync();
+        finally
+        {
+            mutex.Release();
+        }
+
     }
 
     public static string CommandString(string cmd, params string[] arguments) =>

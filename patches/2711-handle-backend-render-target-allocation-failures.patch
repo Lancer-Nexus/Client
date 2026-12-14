@@ -1,0 +1,162 @@
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1,6 +1,6 @@
+ # Renderer-Pipeline: Ist-Stand und Abschlussplan
+ 
+-Stand: 2026-10-25. Dieser Überblick beschreibt den aktuellen Client-Overlay-Stand.
++Stand: 2026-10-31. Dieser Überblick beschreibt den aktuellen Client-Overlay-Stand.
+ Quellcode und Laufzeitnachweise bleiben maßgeblich; ein vorhandener Schalter
+ allein gilt nicht als Qualitäts- oder Plattformabnahme.
+ 
+@@ -605,8 +605,11 @@
+    im [Bloom-Frame-Graph-Laufzeitnachweis]
+    (evidence/renderer/bloom-framegraph-runtime-20261031/README.md).
+    Patch 2710 injiziert im Null-Backend einen Fehler nach der ersten
+-   Target-Erzeugung und prüft, dass das Teilresultat entsorgt wird. Das belegt
+-   den Teardownpfad, aber keine Treiber-/Speicherknappheitsbehandlung. Native
++   Target-Erzeugung und prüft, dass das Teilresultat entsorgt wird. Patch 2711
++   typisiert Fehler aus Backend-Target-Allokationen; Bloom kann diese gezielt
++   abfangen und den Frame ohne Bloom fortsetzen, während die betroffene
++   Ressource und Backend-Ausnahme erhalten bleiben. Der Null-Backend-Test prüft
++   die Fehlerzuordnung; ein nativer Treiberfehlerlauf steht noch aus. Native
+    Hardware-GPU-Ausführung, tatsächliche Speicherersparnis sowie weitere
+    Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
+    Synchronisierung und GPU-Freigabe bleiben offen. SDL_GPU besitzt weiterhin
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 547 Client entries, five Protocol patches and two
++The active series contains 548 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -645,3 +645,4 @@
+ | 2708 | Allocate Bloom frame targets through the resource plan |
+ | 2709 | Record Bloom frame-graph OpenGL NAP runtime smoke |
+ | 2710 | Verify render-resource target cleanup after injected allocation failure |
++| 2711 | Handle backend render-target allocation failures in Bloom |
+--- a/patches/series
++++ b/patches/series
+@@ -553,3 +553,4 @@
+ client 2708-allocate-bloom-frame-targets-through-resource-plan.patch
+ client 2709-record-bloom-frame-graph-opengl-nap-runtime-smoke.patch
+ client 2710-verify-render-resource-target-cleanup-on-failure.patch
++client 2711-handle-backend-render-target-allocation-failures.patch
+--- a/src/LibreLancer.Base/Graphics/BloomPass.cs
++++ b/src/LibreLancer.Base/Graphics/BloomPass.cs
+@@ -230,7 +230,8 @@
+                 context.RetireAfterFrame(previous.Dispose);
+             return true;
+         }
+-        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException)
++        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException
++                                   or RenderResourceAllocationException)
+         {
+             failed = true;
+             width = CalculateBloomExtractExtent(source.Width);
+--- a/src/LibreLancer.Base/Graphics/RenderResourceAllocationException.cs
++++ b/src/LibreLancer.Base/Graphics/RenderResourceAllocationException.cs
+@@ -0,0 +1,15 @@
++using System;
++
++namespace LibreLancer.Graphics;
++
++/// <summary>Wraps a backend failure while creating a renderer-owned resource target.</summary>
++public sealed class RenderResourceAllocationException : Exception
++{
++    public SystemRenderResourceId Resource { get; }
++
++    public RenderResourceAllocationException(SystemRenderResourceId resource, Exception innerException)
++        : base($"Failed to allocate render resource '{resource}'.", innerException)
++    {
++        Resource = resource;
++    }
++}
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -47,7 +47,8 @@
+ 
+     internal static SystemRenderResourceTargetSet Create(RenderContext context,
+         SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents,
+-        Action<RenderTarget2D>? targetCreated)
++        Action<RenderTarget2D>? targetCreated,
++        Func<SystemRenderResourceId, Exception?>? allocationFailure = null)
+     {
+         ArgumentNullException.ThrowIfNull(context);
+         ArgumentNullException.ThrowIfNull(plan);
+@@ -97,15 +98,17 @@
+                                 $"Depth/stencil attachment '{depthResource}' does not match color target dimensions.");
+                         var stencil = auxiliary.Stencil != SystemRenderResource.None;
+                         ValidateDepthAttachment(auxiliary, stencil);
+-                        depthBuffer = scope.Own(new DepthBuffer(context, dimensions.Width,
+-                            dimensions.Height, stencil));
++                        depthBuffer = scope.Own(Allocate(FirstResource(auxiliary.Depth, auxiliary.Stencil),
++                            () => new DepthBuffer(context, dimensions.Width, dimensions.Height, stencil),
++                            allocationFailure));
+                         sharedDepths.Add(key, (depthBuffer, dimensions.Width, dimensions.Height));
+                         AddDepthAliases(depthBuffers, auxiliary, depthBuffer);
+                     }
+                 }
+ 
+-                var target = scope.Own(new RenderTarget2D(context, dimensions.Width, dimensions.Height,
+-                    depthBuffer, false, format));
++                var target = scope.Own(Allocate(members[0],
++                    () => new RenderTarget2D(context, dimensions.Width, dimensions.Height,
++                        depthBuffer, false, format), allocationFailure));
+                 foreach (var member in members)
+                     targets.Add(member, target);
+                 targetCreated?.Invoke(target);
+@@ -128,6 +131,22 @@
+         }
+     }
+ 
++    private static T Allocate<T>(SystemRenderResourceId resource, Func<T> create,
++        Func<SystemRenderResourceId, Exception?>? allocationFailure) where T : class
++    {
++        try
++        {
++            var injected = allocationFailure?.Invoke(resource);
++            if (injected != null)
++                throw injected;
++            return create();
++        }
++        catch (Exception ex) when (ex is not RenderResourceAllocationException)
++        {
++            throw new RenderResourceAllocationException(resource, ex);
++        }
++    }
++
+     public RenderTarget2D GetTarget(SystemRenderResourceId resource)
+     {
+         ObjectDisposedException.ThrowIf(disposed, this);
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -385,6 +385,26 @@
+         Assert.Same(edgesTarget.DepthBuffer, targetSet.GetDepthBuffer(SystemRenderResourceId.SmaaStencil));
+         Assert.True(edgesTarget.DepthBuffer!.HasStencil);
+         Assert.True(targetSet.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void TargetAllocationErrorsPreserveTheResourceAndBackendFailure()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("write edges", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaEdges, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes());
++        var backendFailure = new Exception("Injected backend framebuffer allocation failure");
++
++        var thrown = Assert.Throws<RenderResourceAllocationException>(() =>
++            SystemRenderResourceTargetSet.Create(context, allocations,
++                new SystemRenderResourceExtentContext(640, 360, 640, 360, 1, 1), null,
++                resource => resource == SystemRenderResourceId.SmaaEdges ? backendFailure : null));
++
++        Assert.Equal(SystemRenderResourceId.SmaaEdges, thrown.Resource);
++        Assert.Same(backendFailure, thrown.InnerException);
+     }
+ 
+     [Fact]

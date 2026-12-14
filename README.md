@@ -20,7 +20,7 @@ The client targets the current .NET version used by the upstream project. Cluste
 
 Client changes are maintained as patches in `patches/series`. After changing the patch stack, validate a fresh overlay with `python3 scripts/verify-lancer-nexus-overlay.py`; the LancerEdit Release build and NAP tests were verified against `origin/main` with patch 2122.
 
-Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/renderer-roadmap.md). It records current normal-map, PBR, SMAA and particle-blur support alongside planned post-processing and lighting work.
+Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/renderer-roadmap.md). The [graphics implementation plan](docs/graphics-implementation-plan.md) orders the NAP surface-map integration, renderer effects, and complete Vulkan backend work with explicit validation gates. It records current normal-map, PBR, SMAA and particle-blur support alongside planned post-processing and lighting work.
 
 ## Related repositories
 
@@ -28,7 +28,9 @@ Proposed graphics and rendering work is tracked in the [renderer roadmap](docs/r
 - `Protocol` – shared wire contracts
 - `Cluster` – shared client/server abstractions
 
-See `AGENTS.md` for contribution and integration rules.
+See `AGENTS.md` for contribution and integration rules. Native Nexus adjustments are maintained in the patch series for `lancerdecode` and `blurgtext`; the build applies and verifies their pinned overlays before compiling. BlurgText disables FreeType SVG hooks only when the system FreeType API lacks them.
+
+The Linux x64 shader toolchain uses DXC 1.8.2502 so it builds on glibc 2.35 hosts. Windows keeps its DXC 1.9.2602 pin. After changing a DXC pin, relocate the cached `obj/dxc.tar.gz` and the DXC binary/libraries under `bin/builddeps` before running `./build.sh ShaderDependencies` to fetch the configured version.
 
 ## Shared Protocol
 
@@ -56,7 +58,7 @@ NAP V1 provides the `Nexus.Assets` reader/writer and `nexus-pack` CLI for `pack`
 
 LLServer can optionally load trusted source-recompiled FLHookCompat managed plugins. This feature is disabled by default and requires an LLServer build with `-p:EnableFlHookCompat=true`, plus `FlHookCompatEnabled: true`, Gateway `LoginUrl`, and `InstanceId` in the clustered server profile. Provision the public-key-only `trust-root.json` and place each assigned plugin under `flhook-plugins/<plugin-id>/` with `manifest-envelope.json`, `plugin.dll`, and optional `configuration.json`. Set `FlHookCompatPluginIds` and `FlHookCompatApprovedCapabilities` explicitly. The current plugin capability is `server.events.subscribe`; events are authenticated local account/character lifecycle and local system changes. Plugins run in-process and must be trusted first-party code.
 
-Optional Coordinator publishing is enabled with `FlHookCompatClusterEventsEnabled: true`; the server must be built with both `EnableClusterIntegration=true` and `EnableFlHookCompat=true`. Configure `CoordinatorQuicEndpoint`, `CoordinatorQuicServerName`, `ClusterAgentNodeId`, `CoordinatorQuicClientCertificate`, and `CoordinatorQuicCaCertificate`. The client certificate must be the Agent's mTLS identity (Client Authentication EKU and one DNS SAN matching `ClusterAgentNodeId`); its password is read from `LANCER_NEXUS_COORDINATOR_QUIC_CLIENT_CERT_PASSWORD`. Pending events are appended and fsynced to a durable JSONL outbox, then retried over mTLS/QUIC until Coordinator returns a matching `Stored` or `Duplicate`. The acknowledged epoch/sequence cursor is written atomically to `FlHookCompatEventCursorFile`; the outbox defaults beside the server database and can be moved with `FlHookCompatEventOutboxFile`. The outbox preserves sequenced events across process restarts, fails closed on corrupt or missing pending history, and permits one LLServer process per outbox path. Runtime status sets `FlHookEventCaptureReady=false` and `IsReady=false` if the event dispatcher fails or its bounded ingress queue drops an event. The ingress queue runs before durable publication, so an immediate crash can still lose events waiting in that queue. A maximum of 100,000 pending events and 256 MiB of journal data is enforced; operators must restore Coordinator connectivity before reaching either limit. Coordinator replay for downstream consumers and cluster command APIs remain open.
+Optional Coordinator publishing is enabled with `FlHookCompatClusterEventsEnabled: true`; the server must be built with both `EnableClusterIntegration=true` and `EnableFlHookCompat=true`. Configure `CoordinatorQuicEndpoint`, `CoordinatorQuicServerName`, `ClusterAgentNodeId`, `CoordinatorQuicClientCertificate`, and `CoordinatorQuicCaCertificate`. The client certificate must be the Agent's mTLS identity (Client Authentication EKU and one DNS SAN matching `ClusterAgentNodeId`); its password is read from `LANCER_NEXUS_COORDINATOR_QUIC_CLIENT_CERT_PASSWORD`. Events enter a bounded worker queue before they are appended and fsynced to the durable JSONL outbox, then are retried over mTLS/QUIC until Coordinator returns a matching `Stored` or `Duplicate`. The acknowledged epoch/sequence cursor is written atomically to `FlHookCompatEventCursorFile`; the outbox defaults beside the server database and can be moved with `FlHookCompatEventOutboxFile`. The outbox preserves sequenced events across process restarts, fails closed on corrupt or missing pending history, and permits one LLServer process per outbox path. Runtime status sets `FlHookEventCaptureReady=false` and `IsReady=false` if the capture worker fails, its queue reaches 75% of capacity, or the queue overflows. Queue overflow is logged and fails capture closed; an abrupt process exit can lose events still waiting in memory. A maximum of 100,000 pending events and 256 MiB of journal data is enforced; operators must restore Coordinator connectivity before reaching either limit. Coordinator replay for downstream consumers and cluster command APIs remain open.
 
 `LLServer` can optionally publish an atomic JSON runtime snapshot for the host Agent. Set `RuntimeStatusFile`, `InstanceId`, `SystemId`, `InstanceEndpoint`, and `MaxPlayers` in its server configuration. `MaxPlayers` controls the listener limit and must match the Agent's `Agent__Instance__MaxPlayers`. The snapshot reports the actual listener running state and connected peers; it contains no credentials. Optionally set `DrainFlagFile` to a host-local path; while that file exists, the snapshot reports `IsDraining=true`, and the Coordinator stops assigning new sessions while existing sessions remain connected. The host lifecycle controller can enter or leave drain by creating or removing the flag file. Leave these fields unset for standalone deployments. The Agent treats missing or stale snapshots as not ready; LLServer removes the snapshot on a clean stop.
 
@@ -124,3 +126,51 @@ The checker requires Python 3 and Git; it does not initialize or fetch submodule
 before writing fingerprints. Use normal patch application for a fresh checkout;
 recording an incomplete overlay fails and preserves the previous marker. Checker
 tests run with `python3 -m unittest discover -s scripts/tests`.
+
+## Shader resource ownership
+
+`Shader` and `ShaderBundle` implement `IDisposable`; creation, use and release
+must occur on the owning render thread. RenderContext tracks every created
+shader, so a forgotten bundle remains owned until `DisposeShaders()` releases
+all remaining programs and uniform buffers. SDL2/SDL3 normal cleanup calls this
+before native context shutdown, including when the application cleanup hook
+throws. This method closes the shader scope; it does not dispose all other
+render resources. See [the shader lifecycle validation](docs/shader-lifecycle.md).
+Headless lifecycle tests also initialize the native text engine; make the native
+libraries produced by the supported build available on the library search path.
+
+## Runtime tangent geometry
+
+The engine now references the existing `extern/SimpleMesh/SimpleMesh` project
+for managed MikkTSpace. Initialize that submodule before building the client;
+its assembly must be included with the runtime files. `VMeshTangentBuilder`
+creates a separate per-draw FVF3/FVF4 buffer from NORMAL+TEX1/TEX2 data and
+preserves source assets. Authored TEX3/TEX4 data remains untouched. Tangent
+geometry is built asynchronously per VMesh draw and cached as a separate GPU
+resource. The opt-in Surface normal-map setting supports authored FVF3/FVF4 and
+generated tangents from VMesh NORMAL+TEX1/TEX2 layouts. See
+[the tangent validation](docs/vmesh-tangents.md).
+
+## Explicit Surface GPU uploads
+
+`SurfaceGpuTextureCache` shares supplemental uploads by library file and node,
+and enforces a 256 MiB logical residency budget per resource manager across
+active and fence-retiring entries. `surface_normal_maps` is opt-in and currently
+applies to authored FVF3/FVF4 and generated VMesh tangents from NORMAL+TEX1/TEX2;
+each draw holds a GPU lease only for its execution. Tangentenvertex-Residencybudget, DFM-Tangenten and retail NAP visual validation
+remain open.
+[Upload and BC5 sampler validation](docs/surface-gpu-upload.md).
+
+## GPU frame retirement
+
+`RenderContext.RetireAfterFrame` batches release callbacks after the current
+frame's last commands. OpenGL waits for a fence, or uses a synchronous fallback
+without sync support. Normal shutdown drains pending releases before shaders
+and native context shutdown. `SurfaceGpuTexture.RetireAfterFrame` marks its scope
+unavailable immediately and delays physical Dispose; later Dispose cannot bypass
+the fence. [Validation and limits](docs/gpu-frame-retirement.md).
+
+
+### Events participant presence
+
+Cluster LLServer instances can report registered event participants who are actively present. Set `EventsUrl` in `llserver.json` and provide `LANCER_NEXUS_EVENTS_INSTANCE_KEY` through the protected service environment. The key must match the Events service key registered for the same `InstanceId` and contain at least 32 UTF-8 bytes. The optional poller is disabled when `EventsUrl` is unset and requires a build with `EnableClusterIntegration=true`. It reads only assignments returned to its authenticated instance and reports `Present` only when the roster's account/character pair matches a live player with a current Gateway lease in the assigned system and no transfer or shutdown freeze. Withdrawals, disqualification and result export remain separate operator/event workflows. Configure a private HTTPS URL; loopback HTTP is allowed only for local development. Never put the Events key in `llserver.json` or logs.

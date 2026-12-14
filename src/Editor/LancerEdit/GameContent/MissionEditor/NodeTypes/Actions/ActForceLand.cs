@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,7 +25,12 @@ public sealed class ActForceLand : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, gameData.BasesByName);
+        if (Controls.BeginEditorTable("ActForceLand", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, gameData.BasesByName);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -4,6 +4,7 @@
 
 using LibreLancer.Data.Schema.Audio;
 using LibreLancer.Data.Schema.Effects;
+using LibreLancer.Data.Schema;
 
 namespace LibreLancer.Data.GameData;
 
@@ -15,4 +16,8 @@ public class ResolvedFx : IdentifiableItem
     public BeamSpear? Spear;
     public BeamBolt? Bolt;
     public AudioEntry? Sound;
+    public LightAnim? DynamicLightAnimation;
+    public float LightRangeScale;
+    public float LightTimeScale = 1f;
+    public float LightRadius;
 }

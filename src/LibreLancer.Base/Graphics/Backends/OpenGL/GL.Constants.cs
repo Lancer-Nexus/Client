@@ -1,4 +1,4 @@
-﻿// MIT License - Copyright (c) Callum McGing
+// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
@@ -8,16 +8,33 @@ internal static partial class GL
 {
     //debug
     public const int GL_DEBUG_OUTPUT_KHR = 0x92E0;
+    public const int GL_DEBUG_SOURCE_API = 0x8246;
+    public const int GL_DEBUG_SOURCE_WINDOW_SYSTEM = 0x8247;
     public const int GL_DEBUG_SOURCE_SHADER_COMPILER = 0x8248;
+    public const int GL_DEBUG_SOURCE_THIRD_PARTY = 0x8249;
+    public const int GL_DEBUG_SOURCE_APPLICATION = 0x824A;
     public const int GL_DEBUG_SOURCE_OTHER = 0x824B;
     public const int GL_DONT_CARE = 0x1100;
+    public const int GL_DEBUG_SEVERITY_HIGH = 0x9146;
+    public const int GL_DEBUG_SEVERITY_MEDIUM = 0x9147;
     public const int GL_DEBUG_SEVERITY_LOW = 0x9148;
-    public const int GL_DEBUG_TYPE_PERFORMANCE = 0x8250;
+    public const int GL_DEBUG_SEVERITY_NOTIFICATION = 0x826B;
     public const int GL_DEBUG_TYPE_ERROR = 0x824C;
+    public const int GL_DEBUG_TYPE_DEPRECATED_BEHAVIOR = 0x824D;
+    public const int GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR = 0x824E;
+    public const int GL_DEBUG_TYPE_PORTABILITY = 0x824F;
+    public const int GL_DEBUG_TYPE_PERFORMANCE = 0x8250;
+    public const int GL_DEBUG_TYPE_MARKER = 0x8268;
+    public const int GL_DEBUG_TYPE_PUSH_GROUP = 0x8269;
+    public const int GL_DEBUG_TYPE_POP_GROUP = 0x826A;
+    public const int GL_TIME_ELAPSED = 0x88BF;
+    public const int GL_QUERY_RESULT = 0x8866;
+    public const int GL_QUERY_RESULT_AVAILABLE = 0x8867;
     //clear buffers
     public const int GL_COLOR_BUFFER_BIT = 0x00004000;
     public const int GL_DEPTH_BUFFER_BIT = 0x00000100;
     public const int GL_STENCIL_BUFFER_BIT = 0x00000400;
+    public const int GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
     //Shaders
     public const int GL_FRAGMENT_SHADER = 0x8B30;
     public const int GL_COMPUTE_SHADER = 0x91B9;
@@ -109,6 +126,7 @@ internal static partial class GL
     public const int GL_COPY_READ_BUFFER = 0x8F36;
     public const int GL_COPY_WRITE_BUFFER = 0x8F37;
     public const int GL_PIXEL_PACK_BUFFER = 0x88EB;
+    public const int GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
 
     public const int GL_STREAM_DRAW = 0x88E0;
     public const int GL_DYNAMIC_DRAW = 0x88E8;
@@ -139,11 +157,16 @@ internal static partial class GL
     public const int GL_EXTENSIONS = 0x1F03;
 
     public const int GL_FRAMEBUFFER = 0x8D40;
+    public const int GL_NONE = 0;
     public const int GL_READ_FRAMEBUFFER = 0x8CA8;
+    public const int GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
+    public const int GL_READ_BUFFER = 0x0C02;
     public const int GL_DRAW_FRAMEBUFFER = 0x8CA9;
+    public const int GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
     public const int GL_RENDERBUFFER = 0x8D41;
     public const int GL_DEPTH_COMPONENT16 = 0x81A5;
     public const int GL_DEPTH_COMPONENT24 = 0x81A6;
+    public const int GL_DEPTH_COMPONENT32F = 0x8CAC;
     public const int GL_DEPTH24_STENCIL8 = 0x88f0;
     public const int GL_DEPTH_COMPONENT = 0x1902;
     public const int GL_DEPTH_ATTACHMENT = 0x8D00;
@@ -159,6 +182,7 @@ internal static partial class GL
     public const int GL_BACK = 0x0405;
 
     public const int GL_UNPACK_ALIGNMENT = 0x0CF5;
+    public const int GL_PACK_ALIGNMENT = 0x0D05;
     public const int GL_ONE_MINUS_SRC_COLOR = 0x0301;
     public const int GL_ONE_MINUS_DST_COLOR = 0x0307;
     public const int GL_DST_COLOR = 0x0306;
@@ -182,6 +206,7 @@ internal static partial class GL
     public const int GL_ALREADY_SIGNALED = 0x911A;
     public const int GL_CONDITION_SATISFIED = 0x911C;
 
+    public const int GL_FRAMEBUFFER_SRGB = 0x8DB9;
     public const int GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS = 0x90d6;
 
     //Stencil Ops

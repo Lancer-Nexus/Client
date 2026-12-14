@@ -26,6 +26,8 @@ public sealed class ActPlayMusic : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActPlayMusicFields", ImGui.GetContentRegionAvail().X))
+        {
         Controls.CheckboxUndo("Reset to Default", undoBuffer, () => ref Data.Reset);
 
         nodePopups.StringCombo("Space", undoBuffer, () => ref Data.Space, gameData.MusicByName, true);
@@ -45,6 +47,8 @@ public sealed class ActPlayMusic : NodeTriggerEntry
         if(Controls.Music("Motif", gameData.Sounds, !string.IsNullOrWhiteSpace(Data.Motif)))
             gameData.Sounds.PlayMusic(Data.Motif, 0, true);
         Controls.InputFloatUndo("Fade", undoBuffer, () => ref Data.Fade);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

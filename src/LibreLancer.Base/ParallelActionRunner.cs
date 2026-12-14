@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace LibreLancer;
@@ -55,14 +56,44 @@ public class ParallelActionRunner : IDisposable
 
     private void DispatchThread(int workerIndex)
     {
-        managedWorker?.Invoke(workerIndex);
-        if (Interlocked.Decrement(ref remainingWorkerCounter.Value) == -1)
+        try
         {
-            finished.Set();
+            managedWorker?.Invoke(workerIndex);
+        }
+        catch (Exception exception)
+        {
+            Interlocked.CompareExchange(ref workerException, ExceptionDispatchInfo.Capture(exception), null);
+        }
+        finally
+        {
+            if (Interlocked.Decrement(ref remainingWorkerCounter.Value) == -1)
+                finished.Set();
         }
     }
 
     private volatile Action<int>? managedWorker;
+    private ExceptionDispatchInfo? workerException;
+
+    private void RunParallel(Action<int> workerBody, int maximumWorkerCount)
+    {
+        workerException = null;
+        managedWorker = workerBody;
+        try
+        {
+            SignalThreads(maximumWorkerCount);
+            // Calling thread does work. No reason to spin up another worker and block this one!
+            DispatchThread(0);
+            finished.WaitOne();
+        }
+        finally
+        {
+            managedWorker = null;
+        }
+
+        var failure = workerException;
+        workerException = null;
+        failure?.Throw();
+    }
 
     //We'd like to avoid the thread readonly values above being adjacent to the thread readwrite counter.
     //If they were in the same cache line, it would cause a bit of extra contention for no reason.
@@ -143,12 +174,7 @@ public class ParallelActionRunner : IDisposable
         }
         else
         {
-            managedWorker = workerBody;
-            SignalThreads(maximumWorkerCount);
-            //Calling thread does work. No reason to spin up another worker and block this one!
-            DispatchThread(0);
-            finished.WaitOne();
-            managedWorker = null;
+            RunParallel(workerBody, maximumWorkerCount);
         }
     }
 
@@ -163,6 +189,7 @@ public class ParallelActionRunner : IDisposable
         if (managedWorker != null)
             throw new InvalidOperationException();
 
+        taskCount = actions.Count;
         if (taskCount <= 0)
         {
             return;
@@ -171,24 +198,23 @@ public class ParallelActionRunner : IDisposable
         currentTask = -1;
         tasks = actions;
 
-        if (maximumWorkerCount <= 1)
+        try
         {
-            for (int i = 0; i < taskCount; i++)
+            if (maximumWorkerCount <= 1)
             {
-                actions[i]();
+                for (int i = 0; i < taskCount; i++)
+                    actions[i]();
+            }
+            else
+            {
+                RunParallel(ActionWorker, maximumWorkerCount);
             }
         }
-        else
+        finally
         {
-            managedWorker = ActionWorker;
-            SignalThreads(maximumWorkerCount);
-            //Calling thread does work. No reason to spin up another worker and block this one!
-            DispatchThread(0);
-            finished.WaitOne();
-            managedWorker = null;
+            tasks = null;
+            taskCount = 0;
         }
-
-        tasks = null;
     }
 
     public void RunActions(Action<int> taskBody, int taskCount, int maximumWorkerCount = int.MaxValue)
@@ -200,22 +226,22 @@ public class ParallelActionRunner : IDisposable
         currentTask = -1;
         this.taskCount = taskCount;
         this.taskBody = taskBody;
-        if (maximumWorkerCount <= 1) {
-            for (int i = 0; i < taskCount; i++)
+        try
+        {
+            if (maximumWorkerCount <= 1)
             {
-                taskBody(i);
+                for (int i = 0; i < taskCount; i++)
+                    taskBody(i);
+            }
+            else
+            {
+                RunParallel(IndexWorker, maximumWorkerCount);
             }
         }
-        else
+        finally
         {
-            managedWorker = IndexWorker;
-            SignalThreads(maximumWorkerCount);
-            //Calling thread does work. No reason to spin up another worker and block this one!
-            DispatchThread(0);
-            finished.WaitOne();
-            managedWorker = null;
+            this.taskBody = null;
         }
-        this.taskBody = null;
     }
 
     private volatile bool disposed;

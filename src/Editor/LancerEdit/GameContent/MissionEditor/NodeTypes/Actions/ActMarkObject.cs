@@ -24,8 +24,12 @@ public sealed class ActMarkObject : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
-        Controls.CheckboxUndo("Important", undoBuffer, () => ref Data.Important);
+        if (Controls.BeginEditorTable("ActMarkObjectFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Object", undoBuffer, () => ref Data.Object, lookups.ShipsSolarsWithPlayer);
+            Controls.CheckboxUndo("Important", undoBuffer, () => ref Data.Important);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

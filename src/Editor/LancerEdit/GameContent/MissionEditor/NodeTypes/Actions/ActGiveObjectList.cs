@@ -1,4 +1,6 @@
-﻿using LibreLancer.Data.Ini;
+﻿using System.Linq;
+using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,8 +25,24 @@ public sealed class ActGiveObjectList : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("List", undoBuffer, () => ref Data.List);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+        if (Controls.BeginEditorTable("ActGiveObjList", ImGui.GetContentRegionAvail().X))
+        {
+            var lists = lookups.ObjLists
+                .Select(x => x.Nickname)
+                .Append("no_ol")
+                .Order()
+                .ToArray();
+            var targets = lookups.Ships
+                .Concat(lookups.Formations)
+                .Append(new MissionTriggerLookup(MissionTriggerKind.Ship, "Player"))
+                .OrderBy(x => x.Nickname)
+                .ToArray();
+
+            nodePopups.StringCombo("List", undoBuffer, () => ref Data.List, lists);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, targets);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

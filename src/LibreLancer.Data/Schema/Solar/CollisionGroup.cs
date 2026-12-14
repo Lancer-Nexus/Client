@@ -16,6 +16,8 @@ public partial class CollisionGroup
     public string obj = null!;
     [Entry("child_impulse")]
     public float ChildImpulse;
+    [Entry("explosion_resistance")]
+    public float ExplosionResistance;
     [Entry("debris_type")]
     public string? DebrisType;
     [Entry("mass")]

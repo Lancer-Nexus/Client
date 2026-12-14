@@ -20,6 +20,9 @@ public partial class MBasesIni
     [Section("basefaction", Type = typeof(BaseFaction), Child = true)]
     public List<MBase> MBases = [];
 
+    [Section("accessory", Type = typeof(BaseAccessory))]
+    public List<BaseAccessory> Accessories = [];
+
     public void AddFile(string path, FileSystem vfs, IniStringPool? stringPool = null)
     {
         ParseIni(path, vfs, stringPool);

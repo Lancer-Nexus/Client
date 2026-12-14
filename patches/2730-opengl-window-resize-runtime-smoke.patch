@@ -1,0 +1,196 @@
+From: Lancer Nexus
+Subject: [PATCH 2730] Verify actual SDL window resizing in the OpenGL smoke
+
+The native OpenGL probe now changes the live SDL drawable through multiple
+window sizes, checks the reported drawable dimensions, restores the original
+size, and then runs the existing target and pixel checks.
+
+--- a/src/LibreLancer.Base/Game.cs
++++ b/src/LibreLancer.Base/Game.cs
+@@ -139,6 +139,8 @@
+ 
+     public int Width => impl.Width;
+ 
++    protected void SetWindowSizeForSmoke(int width, int height) => impl.SetWindowSizeForSmoke(width, height);
++
+     protected readonly List<object> Services = [];
+     public T? GetService<T>() where T : class
+     {
+
+--- a/src/LibreLancer.Base/Platforms/IGame.cs
++++ b/src/LibreLancer.Base/Platforms/IGame.cs
+@@ -13,6 +13,7 @@
+     float DpiScale { get; }
+     int Width { get; }
+     int Height { get; }
++    void SetWindowSizeForSmoke(int width, int height);
+     void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data);
+     bool Focused { get; }
+     string Title { get; set; }
+
+--- a/src/LibreLancer.Base/Platforms/NullGame.cs
++++ b/src/LibreLancer.Base/Platforms/NullGame.cs
+@@ -30,6 +30,8 @@
+     public void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data)
+     {
+     }
++
++    public void SetWindowSizeForSmoke(int width, int height) => throw new NotSupportedException("The null backend has no window to resize.");
+ 
+     public ScreenshotSaveHandler? OnScreenshotSave { get; set; }
+ 
+
+--- a/src/LibreLancer.Base/Platforms/SDL2Game.cs
++++ b/src/LibreLancer.Base/Platforms/SDL2Game.cs
+@@ -66,6 +66,8 @@
+ 
+     public float DpiScale { get; set; } = 1;
+     public int Width => width;
++
++    public void SetWindowSizeForSmoke(int width, int height) => SDL2.SDL_SetWindowSize(windowptr, width, height);
+ 
+     public unsafe void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data)
+     {
+
+--- a/src/LibreLancer.Base/Platforms/SDL3Game.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3Game.cs
+@@ -70,6 +70,8 @@
+ 
+     public float DpiScale { get; set; } = 1;
+     public int Width { get; private set; }
++
++    public void SetWindowSizeForSmoke(int width, int height) => SDL3.SDL_SetWindowSize(windowptr, width, height);
+ 
+     public unsafe void SetWindowIcon(int width, int height, ReadOnlySpan<Bgra8> data)
+     {
+
+--- a/src/lancer/GLRenderTargetResizeSmoke.cs
++++ b/src/lancer/GLRenderTargetResizeSmoke.cs
+@@ -36,6 +36,8 @@
+         private static readonly Color4 clearColor = Color4.Black;
+         private static readonly Color4 hdrClearColor = new(0.5f, 0.5f, 0.5f, 1f);
+         private bool viewportPrimed;
++        private int windowResizePhase;
++        private int resizeWaitFrames;
+         public int ExitCode { get; private set; } = 1;
+ 
+         protected override void Draw(double elapsed)
+@@ -46,6 +48,48 @@
+                 RenderContext.PushViewport(0, 0, 128, 96);
+                 viewportPrimed = true;
+                 return;
++            }
++
++            if (windowResizePhase < 3)
++            {
++                if (++resizeWaitFrames > 120)
++                    throw new TimeoutException($"Window resize phase {windowResizePhase} timed out at {Width}x{Height}.");
++                switch (windowResizePhase)
++                {
++                    case 0:
++                        SetWindowSizeForSmoke(160, 120);
++                        windowResizePhase = 1;
++                        resizeWaitFrames = 0;
++                        return;
++                    case 1 when Width == 160 && Height == 120:
++                        Console.WriteLine($"SDL window resize: {Width}x{Height}.");
++                        SetWindowSizeForSmoke(95, 71);
++                        windowResizePhase = 2;
++                        resizeWaitFrames = 0;
++                        return;
++                    case 2 when Width == 95 && Height == 71:
++                        Console.WriteLine($"SDL window resize: {Width}x{Height}.");
++                        SetWindowSizeForSmoke(128, 96);
++                        windowResizePhase = 3;
++                        resizeWaitFrames = 0;
++                        return;
++                    case 3:
++                        break;
++                    default:
++                        return;
++                }
++            }
++
++            if (Width != 128 || Height != 96)
++            {
++                if (++resizeWaitFrames > 120)
++                    throw new TimeoutException($"Window resize back to 128x96 timed out at {Width}x{Height}.");
++                return;
++            }
++            if (windowResizePhase == 3)
++            {
++                Console.WriteLine($"SDL window resize: {Width}x{Height} (restored).");
++                windowResizePhase = 4;
+             }
+ 
+             try
+
+--- a/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
++++ b/docs/evidence/renderer/render-target-msaa-resize-smoke-20261031.md
+@@ -21,7 +21,10 @@
+ 
+ The first draw is a warm-up frame. `GLRenderContext` refreshes the drawable
+ height during `SwapWindow`, which the probe needs before reading back screen
+-viewport output. The next frame created and released four consecutive 2x LDR
++viewport output. The probe then used SDL to resize the live window from
++128x96 to 160x120, then 95x71, and back to 128x96. Each drawable size was
++observed in the game loop before the MSAA checks began. It then created and
++released four consecutive 2x LDR
+ `AntialiasTarget` instances at 128x96, 95x63, 65x47, and 128x96. For each
+ target it checked color/depth presence, absence of stencil, cleared the
+ multisample target, resolved it to the default framebuffer, and read back
+@@ -38,9 +41,9 @@
+ replaced it. GPU work was drained before disposing each target. All checks
+ passed and the process exited with code 0.
+ 
+-This exercises allocation, framebuffer completeness, LDR edge coverage, LDR
+-and HDR color resolve, HDR tone mapping, readback, target replacement, and GPU
+-completion on one Mesa/Intel driver. It does not inject hardware allocation
+-failure, resize the actual window, exercise the full `SystemRenderer` frame
+-graph, test HDR resizing at multiple dimensions, or establish behavior on
+-other drivers.
++This exercises actual SDL window resize, allocation, framebuffer completeness,
++LDR edge coverage, LDR and HDR color resolve, HDR tone mapping, readback, target
++replacement, and GPU completion on one Mesa/Intel driver. It does not inject
++hardware allocation failure, exercise the full `SystemRenderer` frame graph,
++test HDR resizing at multiple dimensions, or establish behavior on other
++drivers.
+
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -658,8 +658,9 @@
+    (0/128/255) und GPU-Drain. Ein zusätzliches 2x-HDR-MSAA-Ziel meldete
+    RGBA16F-Speicher, bestand Resolve und ACES-Tonemapping und lieferte den
+    erwarteten Grauwert 154. Das prüft den HDR-Ausgabepfad auf diesem Treiber,
+-   aber nicht mehrere HDR-Resize-Größen. Echtes Fenster-Resize,
+-   `SystemRenderer`-Framegraph, Hardware-Fehlerinjektion und native GPU-
++   aber nicht mehrere HDR-Resize-Größen. Ein echter SDL-Fensterlauf wechselte
++   128×96 → 160×120 → 95×71 → 128×96 und bestätigte jede Drawable-Größe vor den
++   Renderzielprüfungen. `SystemRenderer`-Framegraph, Hardware-Fehlerinjektion und native GPU-
+    Retirement-Laufzeit bleiben offen. Weitere Subressourcen wie Mip-/Layer-
+    Bereiche sind ebenfalls nicht abgedeckt.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad.
+
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 566 Client entries, five Protocol patches and two
++The active series contains 567 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -664,3 +664,4 @@
+ | 2727 | Wait for GPU completion before replacing renderer targets |
+ | 2728 | Add native OpenGL MSAA resize and resolve smoke |
+ | 2729 | Verify OpenGL HDR MSAA resolve and tone mapping in the native smoke |
++| 2730 | Verify actual SDL window resizing in the OpenGL render-target smoke |
+
+--- a/patches/series
++++ b/patches/series
+@@ -572,3 +572,4 @@
+ client 2727-retire-renderer-targets-before-replacement.patch
+ client 2728-opengl-msaa-resize-resolve-smoke.patch
+ client 2729-opengl-msaa-hdr-tone-map-smoke.patch
++client 2730-opengl-window-resize-runtime-smoke.patch

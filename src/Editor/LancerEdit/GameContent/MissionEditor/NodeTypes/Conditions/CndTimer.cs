@@ -22,7 +22,12 @@ public class CndTimer : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputFloatUndo("Seconds", undoBuffer, () => ref Data.Seconds);
+        if (Controls.BeginEditorTable("OnTimerFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputFloatUndo("Seconds", undoBuffer, () => ref Data.Seconds);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -1,5 +1,6 @@
 require 'objects'
 require 'childwindowmanager'
+require 'socialmanager.lua'
 
 local function ModelRenderable(model, tint)
 {
@@ -150,11 +151,13 @@ class baseside : baseside_Designer
 		if(Game.IsMultiplayer()) {
 			this.Elements.nn_chat.Visible = true;
 			this.Elements.nn_request.Visible = true;
+			this.Elements.nn_guild.Visible = Game.IsSocialAvailable();
 			this.Elements.nnbox5.Visible = false;
 			this.Elements.nnbox7.Visible = true;
 		} else {
 			this.Elements.nn_chat.Visible = false;
 			this.Elements.nn_request.Visible = false;
+			this.Elements.nn_guild.Visible = false;
 			this.Elements.nnbox5.Visible = true;
 			this.Elements.nnbox7.Visible = false;
 		}
@@ -167,12 +170,14 @@ class baseside : baseside_Designer
 	    this.Map.InitMap()
 	    this.CommodityTrader = new commodity()
 		this.ChatHistory = new chathistory()
+		this.SocialManager = new socialmanager()
 	    local windows = {
 		    { this.Elements.nn_map, this.Map },
 		    { this.Elements.nn_info, this.InfoWindow },
 			{ this.Elements.nn_playerstatus, this.PlayerStatus },
 			{ this.Elements.nn_inventory, this.ScanCargo },
-			{ this.Elements.nn_chat, this.ChatHistory }
+			{ this.Elements.nn_chat, this.ChatHistory },
+			{ this.Elements.nn_guild, this.SocialManager }
 	    }
 	    if (has_news) {
 		    this.News = new news();
@@ -193,6 +198,8 @@ class baseside : baseside_Designer
 		    table.insert(windows, { shipdealer_button, this.ShipDealer })
 	    }
 	    this.WindowManager = new childwindowmanager(this.Widget, windows)
+		this.Elements.nn_guild.ClearClick();
+		this.Elements.nn_guild.OnClick(() => this.WindowManager.OpenWindow(this.Widget, this.SocialManager));
 	    this.Elements.chat.Chat = Game.GetChats()
 		this.Elements.nnobj.Visible = false;
     }

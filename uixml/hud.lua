@@ -1,6 +1,7 @@
 require 'ids.lua'
 
 local navbox = require 'navbox'
+require 'socialmanager.lua'
 
 local function ModelRenderable(model, tint)
 {
@@ -189,6 +190,7 @@ class hud : hud_Designer
 			all = e.filter_all
 		};
 
+		e.nn_guild.Visible = Game.IsSocialAvailable();
 		if(Game.IsMultiplayer()) {
 			this.Elements.nn_chat.Visible = true;
 			this.Elements.nn_request.Visible = true;
@@ -233,7 +235,9 @@ class hud : hud_Designer
 		this.InfoWindow = new infowindow()
 		this.PlayerStatus = new playerstatus()
 		this.ChatHistory = new chathistory()
+		this.ChatHistory.SetWhisperSelectionHandler((characterId) => e.chatbox.WhisperTo(characterId))
 		this.ScanCargo = new scancargo()
+		this.SocialManager = new socialmanager()
 	    this.Map.InitMap()
 		
 		var windows = {
@@ -242,9 +246,12 @@ class hud : hud_Designer
 			{ this.Elements.nn_playerstatus, this.PlayerStatus },
 			{ this.Elements.nn_inventory, this.ScanCargo },
 			{ this.Elements.nn_chat, this.ChatHistory },
+			{ e.nn_guild, this.SocialManager },
 			{ this.Elements.scanship, this.ScanCargo }
 		};
 		this.WindowManager = new childwindowmanager(this.Widget, windows)
+		e.nn_guild.ClearClick();
+		e.nn_guild.OnClick(() => this.WindowManager.OpenWindow(this.Widget, this.SocialManager));
 		
 		e.nn_inventory.ClearClick();
 		e.nn_inventory.OnClick(() => {

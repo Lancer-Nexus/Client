@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,7 +25,11 @@ public sealed class ActRemoveCargo : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Cargo", undoBuffer, () => ref Data.Cargo, gameData.GoodsByName);
+        if (Controls.BeginEditorTable("ActRemoveCargoFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Cargo", undoBuffer, () => ref Data.Cargo, gameData.GoodsByName);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

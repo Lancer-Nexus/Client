@@ -1,0 +1,308 @@
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -621,6 +621,8 @@
+         IntPtr copyFragmentShader = IntPtr.Zero;
+         IntPtr pbrVertexShader = IntPtr.Zero;
+         IntPtr pbrFragmentShader = IntPtr.Zero;
++        IntPtr legacyVertexShader = IntPtr.Zero;
++        IntPtr legacyFragmentShader = IntPtr.Zero;
+         IntPtr shadowPbrVertexShader = IntPtr.Zero;
+         IntPtr shadowPbrFragmentShader = IntPtr.Zero;
+         IntPtr alphaCasterVertexShader = IntPtr.Zero;
+@@ -629,12 +631,14 @@
+         IntPtr copyPipeline = IntPtr.Zero;
+         IntPtr dfmCopyTargetPipeline = IntPtr.Zero;
+         IntPtr pbrPipeline = IntPtr.Zero;
++        IntPtr legacySpotlightPipeline = IntPtr.Zero;
+         IntPtr pbrHdrPipeline = IntPtr.Zero;
+         IntPtr fvfControlPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         IntPtr alphaCasterPipeline = IntPtr.Zero;
+         SDL3GpuGraphicsPipelineCache? pipelineCache = null;
+         SDL3GpuShader? pbrShaderOwner = null;
++        SDL3GpuShader? legacyShaderOwner = null;
+         SDL3GpuShader? dfmReadbackShaderOwner = null;
+         SDL3GpuShader? shadowPbrShaderOwner = null;
+         SDL3GpuShader? alphaCasterShaderOwner = null;
+@@ -726,6 +730,12 @@
+                                   (realRoughnessDds != null ? 1u << 2 : 0u);
+             pbrShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures,
+                 gpuWorkQueue!, skinnedDfm);
++            if (testPbrSpotlight)
++            {
++                legacyShaderOwner = CreateProductionBasicShaders(device, 0, gpuWorkQueue!);
++                legacyVertexShader = legacyShaderOwner.VertexHandle;
++                legacyFragmentShader = legacyShaderOwner.FragmentHandle;
++            }
+             if (skinnedDfm)
+                 dfmReadbackShaderOwner = CreateProductionPbrShaders(device, 1u << 9, gpuWorkQueue!);
+             pbrVertexShader = pbrShaderOwner.VertexHandle;
+@@ -900,6 +910,10 @@
+             pbrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, readbackFormat,
+                 SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: testPbrTransparency),
+                 freelancerFvfLayout).Handle;
++            if (testPbrSpotlight)
++                legacySpotlightPipeline = pipelineCache.GetOrCreate(legacyVertexShader, legacyFragmentShader,
++                    readbackFormat, SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                    freelancerFvfLayout).Handle;
+             if (fvfTargetControl)
+                 fvfControlPipeline = pipelineCache.GetOrCreate(vertexShader, fragmentShader, readbackFormat,
+                     SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
+@@ -1205,6 +1219,12 @@
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, 1.0f),
+                     viewportX: 0.70f, viewportY: 0.35f, outputIsSrgb: readbackIsSrgb);
++                ExecuteProductionLegacySpotlightDraw(commandBuffer, legacySpotlightPipeline,
++                    vertexBuffer, pbrDiffuseTexture, normalSampler, colorTargets, width, height,
++                    legacyShaderOwner!, new Vector3(0.0f, 0.0f, -1.0f), 0.04f, 0.65f);
++                ExecuteProductionLegacySpotlightDraw(commandBuffer, legacySpotlightPipeline,
++                    vertexBuffer, pbrDiffuseTexture, normalSampler, colorTargets, width, height,
++                    legacyShaderOwner!, new Vector3(0.0f, 0.0f, 1.0f), 0.70f, 0.65f);
+             }
+ 
+             if (testPbrTransparency)
+@@ -1490,6 +1510,13 @@
+                 SDL3.SDL_DownloadFromGPUTexture(copyPass, spotlightPixel, pixelDestination);
+                 spotlightPixel.x = (uint)(width * 0.825f);
+                 pixelDestination.offset = 20;
++                SDL3.SDL_DownloadFromGPUTexture(copyPass, spotlightPixel, pixelDestination);
++                spotlightPixel.x = (uint)(width * 0.165f);
++                spotlightPixel.y = (uint)(height * 0.775f);
++                pixelDestination.offset = 32;
++                SDL3.SDL_DownloadFromGPUTexture(copyPass, spotlightPixel, pixelDestination);
++                spotlightPixel.x = (uint)(width * 0.825f);
++                pixelDestination.offset = 36;
+                 SDL3.SDL_DownloadFromGPUTexture(copyPass, spotlightPixel, pixelDestination);
+             }
+             if (testPbrTransparency)
+@@ -1744,6 +1771,16 @@
+                         "the front-facing aligned spotlight must illuminate the surface more strongly.");
+                 Console.WriteLine($"PBR spotlight readback passed: in-cone luma={inConeLuma}, " +
+                                   $"out-of-cone luma={outOfConeLuma}.");
++                var legacyIn = ReadPixelLuma(mappedPixel, 32, isBgra, out var legacyInAlpha);
++                var legacyOut = ReadPixelLuma(mappedPixel, 36, isBgra, out var legacyOutAlpha);
++                if (legacyInAlpha < 240 || legacyOutAlpha < 240 || legacyIn < legacyOut + 24)
++                    throw new InvalidOperationException(
++                        $"SDL_GPU legacy spotlight response failed for {swapchainFormat}: " +
++                        $"in-cone luma={legacyIn}, out-of-cone luma={legacyOut}, " +
++                        $"alpha=({legacyInAlpha}, {legacyOutAlpha}); " +
++                        "the production Basic_FVF spotlight must illuminate its front-facing sample.");
++                Console.WriteLine($"Legacy Basic_FVF spotlight readback passed: in-cone luma={legacyIn}, " +
++                                  $"out-of-cone luma={legacyOut}.");
+             }
+             if (testPbrTransparency)
+             {
+@@ -1877,11 +1914,15 @@
+                     pipeline = IntPtr.Zero;
+                     copyPipeline = IntPtr.Zero;
+                     pbrPipeline = IntPtr.Zero;
++                    legacySpotlightPipeline = IntPtr.Zero;
+                     pbrHdrPipeline = IntPtr.Zero;
+                     shadowPbrPipeline = IntPtr.Zero;
+                     alphaCasterPipeline = IntPtr.Zero;
+                     pbrShaderOwner?.Dispose();
+                     pbrShaderOwner = null;
++                    legacyShaderOwner?.Dispose();
++                    legacyShaderOwner = null;
++                    legacyVertexShader = legacyFragmentShader = IntPtr.Zero;
+                     dfmReadbackShaderOwner?.Dispose();
+                     dfmReadbackShaderOwner = null;
+                     pbrVertexShader = pbrFragmentShader = IntPtr.Zero;
+@@ -2072,6 +2113,111 @@
+         }
+     }
+ 
++    private static SDL3GpuShader CreateProductionBasicShaders(IntPtr device, uint features,
++        SDL3GpuWorkQueue workQueue)
++    {
++        var gameAssembly = Assembly.Load("LibreLancer");
++        using var stream = gameAssembly.GetManifestResourceStream("Basic_FVF.bin")
++                           ?? throw new FileNotFoundException("Missing embedded Basic_FVF production shader bundle.");
++        var bundle = BytecodesBundle.FromStream(stream);
++        var index = Enumerable.Range(0, bundle.ShaderCount)
++            .FirstOrDefault(i => bundle.GetFeatures(i) == features, -1);
++        if (index < 0)
++            throw new InvalidDataException($"The production Basic_FVF bundle has no feature variant {features}.");
++        var program = SDL3GpuShaderProgramReader.Parse(bundle.GetShader(index));
++        if (program.Fragment.Samplers != 1)
++            throw new InvalidDataException($"The production Basic_FVF diagnostic expected one diffuse sampler, found {program.Fragment.Samplers}.");
++        Console.WriteLine($"Loaded production Basic_FVF variant {features}: " +
++                          $"vertex UBOs={program.Vertex.UniformBuffers}, " +
++                          $"fragment UBOs={program.Fragment.UniformBuffers}, " +
++                          $"fragment samplers={program.Fragment.Samplers}.");
++        return new SDL3GpuShader(device, program, workQueue);
++    }
++
++    private static unsafe void ExecuteProductionLegacySpotlightDraw(IntPtr commandBuffer,
++        IntPtr pipeline, IntPtr vertexBuffer, IntPtr texture, IntPtr sampler,
++        Span<SDL3.SDL_GPUColorTargetInfo> colorTargets, uint width, uint height,
++        SDL3GpuShader shader, Vector3 direction, float viewportX, float viewportY)
++    {
++        Span<byte> transforms = stackalloc byte[128];
++        transforms.Clear();
++        var identity = Matrix4x4.Identity;
++        MemoryMarshal.Write(transforms, in identity);
++        MemoryMarshal.Write(transforms[64..], in identity);
++        Span<byte> camera = stackalloc byte[208];
++        camera.Clear();
++        MemoryMarshal.Write(camera, in identity);
++        MemoryMarshal.Write(camera[64..], in identity);
++        MemoryMarshal.Write(camera[128..], in identity);
++        WriteFloat(camera, 200, 2.0f);
++        Span<byte> lighting = stackalloc byte[912];
++        lighting.Clear();
++        WriteFloat(lighting, 8, 1.0f); // UseLighting
++        WriteFloat(lighting, 28, 1.0f); // LightCount
++        WriteFloat(lighting, 48, 0.0f); // spotlight position
++        WriteFloat(lighting, 52, 0.0f);
++        WriteFloat(lighting, 56, 1.0f);
++        WriteFloat(lighting, 60, 3.0f); // LightKind.Spotlight
++        WriteFloat(lighting, 64, 1.0f); // diffuse color
++        WriteFloat(lighting, 68, 1.0f);
++        WriteFloat(lighting, 72, 1.0f);
++        WriteFloat(lighting, 76, 10.0f); // range
++        WriteFloat(lighting, 104, 1.0f); // quadratic attenuation constant term
++        WriteFloat(lighting, 112, direction.X);
++        WriteFloat(lighting, 116, direction.Y);
++        WriteFloat(lighting, 120, direction.Z);
++        WriteFloat(lighting, 128, 1.0f); // spotlight enabled
++        WriteFloat(lighting, 132, 1.0f); // falloff
++        WriteFloat(lighting, 136, MathF.Cos(65.0f * MathF.PI / 180.0f));
++        WriteFloat(lighting, 140, MathF.Cos(75.0f * MathF.PI / 180.0f));
++        Span<byte> material = stackalloc byte[64];
++        material.Clear();
++        WriteFloat(material, 0, 1.0f);
++        WriteFloat(material, 4, 1.0f);
++        WriteFloat(material, 8, 1.0f);
++        WriteFloat(material, 12, 1.0f);
++        WriteFloat(material, 40, 1.0f); // Oc
++        WriteFloat(material, 48, 1.0f); // NormalStrength
++        Span<byte> materialAnimation = stackalloc byte[16];
++        materialAnimation.Clear();
++        WriteFloat(materialAnimation, 8, 1.0f);
++        WriteFloat(materialAnimation, 12, 1.0f);
++        Span<byte> texCoordSelectors = stackalloc byte[16];
++        texCoordSelectors.Clear();
++        Span<byte> colorSpace = stackalloc byte[16];
++        colorSpace.Clear();
++
++        shader.SetUniformBlock(0, transforms);
++        shader.SetUniformBlock(1, camera);
++        shader.SetUniformBlock(2, lighting);
++        shader.SetUniformBlock(3, material);
++        shader.SetUniformBlock(4, materialAnimation);
++        shader.SetUniformBlock(5, texCoordSelectors);
++        shader.SetUniformBlock(6, colorSpace);
++        shader.PushUniforms(commandBuffer);
++
++        colorTargets[0].load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
++        colorTargets[0].store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE;
++        using var pass = SDL3GpuRenderPass.Begin(commandBuffer, colorTargets, 1);
++        pass.BindPipeline(pipeline);
++        pass.SetViewport(new SDL3.SDL_GPUViewport
++        {
++            x = width * viewportX,
++            y = height * viewportY,
++            w = width * 0.25f,
++            h = height * 0.25f,
++            min_depth = 0.0f,
++            max_depth = 1.0f
++        });
++        Span<SDL3.SDL_GPUBufferBinding> vertices = stackalloc SDL3.SDL_GPUBufferBinding[1];
++        vertices[0] = new SDL3.SDL_GPUBufferBinding { buffer = vertexBuffer, offset = 0 };
++        pass.BindVertexBuffers(0, vertices);
++        Span<SDL3GpuSamplerResource> samplers = stackalloc SDL3GpuSamplerResource[1];
++        samplers[0] = new SDL3GpuSamplerResource(0, texture, sampler);
++        shader.BindFragmentSamplers(pass, samplers);
++        pass.Draw(3, 1, 3, 0);
++    }
++
+     private static unsafe void ExecuteProductionPbrDraw(IntPtr commandBuffer, IntPtr pipeline,
+         IntPtr vertexBuffer, IntPtr texture, IntPtr sampler, Span<SDL3.SDL_GPUColorTargetInfo> colorTargets,
+         uint width, uint height, SDL3GpuShader shader,
+@@ -2321,6 +2467,15 @@
+         resources.Add(new SDL3GpuSamplerResource(originalBinding, boundTexture, sampler));
+     }
+ 
++    private static int ReadPixelLuma(IntPtr pixels, int offset, bool bgra, out int alpha)
++    {
++        var c0 = Marshal.ReadByte(pixels, offset);
++        var green = Marshal.ReadByte(pixels, offset + 1);
++        var c2 = Marshal.ReadByte(pixels, offset + 2);
++        alpha = Marshal.ReadByte(pixels, offset + 3);
++        return (bgra ? c2 : c0) + green + (bgra ? c0 : c2);
++    }
++
+     private static (IntPtr Vertex, IntPtr Fragment) CreateShaders(IntPtr device,
+         string shaderBundleResource = ShaderBundleResource)
+     {
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -867,7 +867,7 @@
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-context-smoke (live IRenderContext clear, presentation, and screenshot readback)");
+             Console.WriteLine("       Renderer backend diagnostic: --gl-render-context-smoke (OpenGL Renderer2D, text, texture, and screenshot readback)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dds-upload-smoke (compressed two-mip DDS upload and retirement test)");
+-            Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
++            Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR and Basic_FVF in-cone/out-of-cone pixel checks)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+             Console.WriteLine("       Renderer shadow diagnostic: --sdl-gpu-pbr-alpha-shadow-smoke (production alpha-cutout depth caster and PBR shadow receiver pixel check)");
+             Console.WriteLine("       Renderer target diagnostic: --sdl-gpu-msaa-smoke (4x SDL_GPU pipeline, resolve readback and swapchain blit)");
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -273,7 +273,12 @@
+    `dot(normal, Direction)`-Prüfung schaltete die Lichtattenuation für die dem
+    Spotlight zugewandte Fläche ab. Sie wurde entfernt; Kegeltest und
+    diffuse `NdotL`-Berechnung bestimmen nun unabhängig voneinander Kegel- und
+-   Flächenbeleuchtung. Ein GPU-Readback des Legacy-Spotlightpfads bleibt offen.
++   Flächenbeleuchtung. Der SDL_GPU-Smoke zeichnet jetzt auch die eingebettete
++   Produktionsvariante `Basic_FVF`: Vulkan/Lavapipe liefert für In-Cone/Off-Cone
++   Luma 357/0 bei Alpha 255. Das bestätigt den synthetischen Legacy-Pixelpfad,
++   aber noch nicht `BasicMaterial`-Uniformbindung in einer Freelancer-Szene.
++   Eine sichtbare Ingame-Spotlight-Szene bleibt offen. Messlauf und Grenzen:
++   [Legacy-Spotlight-GPU-Readback](evidence/renderer/legacy-spotlight-gpu-readback-20261101.md).
+ 3. **Schattenqualität abnehmen.** Der dominante Richtungslichtpfad einschließlich
+    Shadow-Target, Frustum-Culling und 3×3-PCF ist integriert. `render_shadow_bias`
+    (0 bis 0,02; Standard 0,0015) ist jetzt als INI-Wert und
+--- a/patches/series
++++ b/patches/series
+@@ -666,3 +666,4 @@
+ client 2821-add-sdl3-audio-output-smoke.patch
+ client 2822-feed-decoded-pcm-through-sdl3-audio-streams.patch
+ client 2823-fix-legacy-spotlight-facing.patch
++client 2824-verify-legacy-spotlight-production-readback.patch
+diff --git a/docs/evidence/renderer/legacy-spotlight-gpu-readback-20261101.md b/docs/evidence/renderer/legacy-spotlight-gpu-readback-20261101.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/legacy-spotlight-gpu-readback-20261101.md
+@@ -0,0 +1,31 @@
++# Legacy spotlight production shader GPU readback
++
++On 2026-11-01, the Release `--sdl-gpu-pbr-spotlight-smoke` rendered two
++spotlight directions through both the embedded production PBR shader and the
++embedded production `Basic_FVF` shader. The synthetic FVF triangle faces a point
++spotlight at `(0, 0, 1)` with normal `(0, 0, 1)`; the second draw reverses the
++spotlight direction and places the fragment outside its cone.
++
++The PBR in-cone/off-cone readbacks were luma 241/0. The legacy `Basic_FVF`
++readbacks were luma 357/0, both with alpha 255. The legacy path uses the
++production pixel shader and its production lighting/material uniform blocks.
++Its spotlight direction check therefore exercises the removed
++`dot(normal, Direction)` rejection in the actual shader bundle.
++
++The run used the bundled Linux x64 SDL3 library and Vulkan Lavapipe with SDL's
++offscreen video driver:
++
++```sh
++SDL_VIDEODRIVER=offscreen \
++VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
++SDL_GPU_DRIVER=vulkan \
++DOTNET_ROOT=/opt/dotnet-10 DOTNET_ROOT_X64=/opt/dotnet-10 \
++LD_LIBRARY_PATH="$PWD/bin/natives/x64:$PWD/bin/natives${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
++src/lancer/bin/Release/net10.0/lancer --sdl-gpu-pbr-spotlight-smoke
++```
++
++The Release build completed with zero errors. This is a synthetic software-GPU
++readback, not a hardware performance result or an Ingame visual acceptance. It
++loads the compiled production shader bundle and supplies diagnostic uniforms;
++it does not exercise `BasicMaterial.Use()` uniform population, retail spotlight
++profiles, or the full Freelancer scene lighting selection.

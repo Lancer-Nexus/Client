@@ -12,6 +12,13 @@ class commodity : commodity_Designer with ChildWindow
 	commodity(kind)
 	{
 		this.PreviewPrice = 0;
+		this.PreviewItem = nil;
+		this.PreviewSide = nil;
+		this.PreviewQuote = nil;
+		this.PreviewQuoteKey = nil;
+		this.PreviewQuoteSequence = 0;
+		this.PreviewQuotePending = false;
+		this.PreviewQuoteDelay = 0;
 		base();
 		this.ChildWindowInit();
 		Game.Trader.OnUpdateInventory(() => this.construct_inventory());
@@ -55,6 +62,33 @@ class commodity : commodity_Designer with ChildWindow
 		e.close.OnClick(() => this.Close());
 
 		e.btn_buysell.OnClick(() => {
+			if (Game.Trader.DynamicMarketV1Enabled) {
+				local quote = this.PreviewQuote;
+				local item = this.PreviewItem;
+				local count = math.floor(e.quantitySlider.Value);
+				local sell = this.PreviewSide == "sell";
+				if (item == nil || quote == nil ||
+					!Game.Trader.IsMarketQuoteValid(quote, item.Good, count, sell))
+					return;
+				if (sell) {
+					local doUpdate = count < item.Count;
+					Game.Trader.SellQuoted(item, count, quote, (success) => {
+						if (success) {
+							if (doUpdate) this.set_preview(this.PlayerGoods[e.inv_list.SelectedIndex + 1], "sell");
+							else this.set_buysell("hidden");
+							PlaySound('ui_receive_money');
+						} else this.invalidate_market_quote();
+					});
+				} else {
+					Game.Trader.BuyQuoted(item.Good, count, quote, (success) => {
+						if (success) {
+							this.set_preview(this.TraderGoods[e.tr_list.SelectedIndex + 1], "buy");
+							PlaySound('ui_buy_commodity');
+						} else this.invalidate_market_quote();
+					});
+				}
+				return;
+			}
 			if (this.BuyState == "buy") {
 				Game.Trader.Buy(this.TraderGoods[e.tr_list.SelectedIndex + 1].Good, e.quantitySlider.Value, () => {
 					this.set_preview(this.TraderGoods[e.tr_list.SelectedIndex + 1], "buy")
@@ -110,6 +144,7 @@ class commodity : commodity_Designer with ChildWindow
 
 		switch(state) {
 			case "buy":
+				x.Enabled = true;
 				x.Strid = STRID_BUY;
 				x.Style =  GetStyle("trader_buy");
 				container.Visible = true;
@@ -117,6 +152,7 @@ class commodity : commodity_Designer with ChildWindow
 				iprev.Visible = true;
 				break;
 			case "sell":
+				x.Enabled = true;
 				x.Strid = STRID_SELL;
 				x.Style = GetStyle("trader_sell");
 				container.Visible = true;
@@ -124,12 +160,14 @@ class commodity : commodity_Designer with ChildWindow
 				iprev.Visible = true;
 				break;
 			case "error":
+				this.invalidate_market_quote();
 				container.Visible = false;
 				err.SetString(StringFromID(strid), "$Normal", 26)
 				iprev.Visible = true
 				err.Visible = true
 				break;
 			default:
+				this.invalidate_market_quote();
 				container.Visible = false;
 				err.Visible = false;
 				iprev.Visible = false;
@@ -208,25 +246,100 @@ class commodity : commodity_Designer with ChildWindow
 		);
 	}
 
+	invalidate_market_quote()
+	{
+		this.PreviewQuote = nil;
+		this.PreviewQuotePending = false;
+		this.PreviewQuoteKey = nil;
+		this.PreviewQuoteSequence = this.PreviewQuoteSequence + 1;
+		this.PreviewQuoteDelay = 0;
+		this.Elements.btn_buysell.Enabled = false;
+	}
+
+	update_market_quote(delta)
+	{
+		if (!Game.Trader.DynamicMarketV1Enabled || this.PreviewItem == nil ||
+			(this.PreviewSide != "buy" && this.PreviewSide != "sell") || this.BuyState != this.PreviewSide)
+			return;
+		local count = math.floor(this.Elements.quantitySlider.Value);
+		local sell = this.PreviewSide == "sell";
+		local item = this.PreviewItem;
+		local key = item.Good + ":" + tostring(count) + ":" + tostring(sell) + ":" + tostring(item.ID);
+		if (key != this.PreviewQuoteKey) {
+			this.PreviewQuoteSequence = this.PreviewQuoteSequence + 1;
+			this.PreviewQuoteKey = key;
+			this.PreviewQuote = nil;
+			this.PreviewQuotePending = false;
+			this.PreviewQuoteDelay = 0.2;
+			this.Elements.btn_buysell.Enabled = false;
+		}
+		if (this.PreviewQuote != nil &&
+			!Game.Trader.IsMarketQuoteValid(this.PreviewQuote, item.Good, count, sell)) {
+			this.PreviewQuote = nil;
+			this.PreviewQuotePending = false;
+			this.PreviewQuoteDelay = 0;
+		}
+		if (this.PreviewQuotePending || this.PreviewQuote != nil)
+			return;
+		this.PreviewQuoteDelay = this.PreviewQuoteDelay - delta;
+		if (this.PreviewQuoteDelay > 0)
+			return;
+		this.PreviewQuotePending = true;
+		local sequence = this.PreviewQuoteSequence;
+		Game.Trader.ReadMarketQuote(item.Good, count, sell, item.ID, (quote) => {
+			if (sequence != this.PreviewQuoteSequence)
+				return;
+			this.PreviewQuotePending = false;
+			if (quote != nil && Game.Trader.IsMarketQuoteValid(quote, item.Good, count, sell)) {
+				this.PreviewQuote = quote;
+				local canTrade = sell || Game.Trader.GetMarketQuoteTotalPrice(quote) <= Game.GetCredits();
+				this.Elements.btn_buysell.Enabled = canTrade;
+			} else {
+				this.PreviewQuoteDelay = 1.0;
+			}
+		});
+	}
+
 	PreviewUpdate(delta)
 	{
 		local e = this.Elements;
 		e.quantity_label.Text = tostring(e.quantitySlider.Value);
-		local prefix = this.BuyState == "sell" ? StringFromID(STRID_ADD_CREDITS) : StringFromID(STRID_NEG_CREDITS);
-		e.price_total.Text = prefix + NumberToStringCS(math.floor(e.quantitySlider.Value) * this.PreviewPrice, "N0")
+		if (Game.Trader.DynamicMarketV1Enabled) {
+			this.update_market_quote(delta);
+			if (this.PreviewQuote != nil) {
+				e.unit_price.Text = StringFromID(STRID_CREDIT_SIGN) +
+					NumberToStringCS(Game.Trader.GetMarketQuoteUnitPrice(this.PreviewQuote), "N0");
+				local prefix = this.PreviewSide == "sell" ? StringFromID(STRID_ADD_CREDITS) : StringFromID(STRID_NEG_CREDITS);
+				e.price_total.Text = prefix + NumberToStringCS(
+					Game.Trader.GetMarketQuoteTotalPrice(this.PreviewQuote), "N0");
+			} else {
+				e.unit_price.Text = "—";
+				e.price_total.Text = "—";
+			}
+		} else {
+			local prefix = this.BuyState == "sell" ? StringFromID(STRID_ADD_CREDITS) : StringFromID(STRID_NEG_CREDITS);
+			e.price_total.Text = prefix + NumberToStringCS(math.floor(e.quantitySlider.Value) * this.PreviewPrice, "N0");
+		}
 	}
 
 	set_preview(item,state)
 	{
 	    local maxAmount = get_max_amount(item);
+		this.PreviewItem = item;
+		this.PreviewSide = state;
+		this.PreviewQuote = nil;
+		this.PreviewQuoteKey = nil;
+		this.PreviewQuotePending = false;
+		this.PreviewQuoteDelay = 0;
+		this.PreviewQuoteSequence = this.PreviewQuoteSequence + 1;
 
 		if(state == "buy" && !Game.HasShip())
 			this.set_buysell("error", STRID_NO_SHIP);
-		elseif (state == "buy" && item.Price > Game.GetCredits())
+		elseif (state == "buy" && !Game.Trader.DynamicMarketV1Enabled && item.Price > Game.GetCredits())
 			this.set_buysell("error", STRID_INSUFFICIENT_CREDITS);
 		elseif (state == "buy" && maxAmount == 0)
 			this.set_buysell("error", STRID_INSUFFICIENT_SPACE);
-		elseif (item.Price == 0)
+		elseif (item.Price == 0 && !Game.Trader.DynamicMarketV1Enabled)
 			this.set_buysell("hidden");
 
 		local x = this.Elements.item_preview;
@@ -242,12 +355,19 @@ class commodity : commodity_Designer with ChildWindow
 		x.Children.Add(preview)
 		e.quantitySlider.Min = 1
 		if(state == "sell") maxAmount = item.Count;
+		if(Game.Trader.DynamicMarketV1Enabled) maxAmount = math.min(maxAmount, 1000000);
 		if(!item.Combinable) maxAmount = 1;
 		e.quantitySlider.Visible = (maxAmount > 1)
 		e.quantitySlider.Max = maxAmount
 		e.quantitySlider.Value = e.quantitySlider.Max
 		e.quantitySlider.Smooth = false
-		e.unit_price.Text = StringFromID(STRID_CREDIT_SIGN) + NumberToStringCS(item.Price, "N0")
+		if (Game.Trader.DynamicMarketV1Enabled) {
+			e.unit_price.Text = "—";
+			e.price_total.Text = "—";
+			e.btn_buysell.Enabled = false;
+		} else {
+			e.unit_price.Text = StringFromID(STRID_CREDIT_SIGN) + NumberToStringCS(item.Price, "N0")
+		}
 		this.update_cargo_meter()
 	}
 }

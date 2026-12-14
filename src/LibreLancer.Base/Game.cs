@@ -31,9 +31,10 @@ public enum ClipboardContents
     None
 }
 
-public class Game : IUIThread, IGLWindow
+public class Game : IUIThread, IRenderWindow
 {
     private readonly IGame impl;
+    private double? frozenTime;
     public Mouse Mouse => impl.Mouse;
     public Keyboard Keyboard => impl.Keyboard;
 
@@ -138,6 +139,11 @@ public class Game : IUIThread, IGLWindow
 
     public int Width => impl.Width;
 
+    protected void SetWindowSizeForSmoke(int width, int height) => impl.SetWindowSizeForSmoke(width, height);
+    protected string GetWindowSizeForSmoke() => impl.GetWindowSizeForSmoke();
+    protected void SetWindowMinimizedForSmoke(bool minimized) => impl.SetWindowMinimizedForSmoke(minimized);
+    protected bool IsWindowMinimizedForSmoke() => impl.IsWindowMinimizedForSmoke();
+
     protected readonly List<object> Services = [];
     public T? GetService<T>() where T : class
     {
@@ -165,7 +171,14 @@ public class Game : IUIThread, IGLWindow
 
     public int Height => impl.Height;
 
-    public double TotalTime => impl.TotalTime;
+    public double TotalTime => frozenTime ?? impl.TotalTime;
+
+    protected void FreezeTimeForCapture()
+    {
+        frozenTime ??= impl.TotalTime;
+    }
+
+    protected void UnfreezeTimeForCapture() => frozenTime = null;
     public double TimerTick => impl.TimerTick;
     public string Title
     {
@@ -175,6 +188,10 @@ public class Game : IUIThread, IGLWindow
 
     public double RenderFrequency => impl.RenderFrequency;
     public double FrameTime => impl.FrameTime;
+    public double FrameWorkTime => impl.FrameWorkTime;
+    public double FrameUpdateTime => impl.FrameUpdateTime;
+    public double FrameDrawEndTime => impl.FrameDrawEndTime;
+    public double FrameInterval => impl.FrameInterval;
 
 
     public void QueueUIThread(Action work) => impl.QueueUIThread(work);

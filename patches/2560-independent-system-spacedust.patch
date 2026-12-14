@@ -1,0 +1,146 @@
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -91,6 +91,9 @@
+         private string? currentSpaceDustName;
+         private int previousSpaceDustMaxParticles;
+         private int currentSpaceDustMaxParticles;
++        private ParticleEffectRenderer? systemSpaceDustRenderer;
++        private string? systemSpaceDustName;
++        private int systemSpaceDustMaxParticles;
+ 
+         private sealed class SpaceDustEffectRenderer(ParticleEffect? effect, Func<ICamera> getCamera)
+             : ParticleEffectRenderer(effect)
+@@ -261,8 +264,8 @@
+                 });
+             }
+ 
+-            var effectName = dustZone?.Spacedust ?? sys.Spacedust;
+-            var maxParticles = Math.Max(0, dustZone?.SpacedustMaxParticles ?? sys.SpacedustMaxParticles);
++            var effectName = dustZone?.Spacedust;
++            var maxParticles = Math.Max(0, dustZone?.SpacedustMaxParticles ?? 0);
+             var zoneWeight = dustZone == null ? 1f : GetSpaceDustZoneWeight(dustZone, position);
+ 
+             if (!StringComparer.OrdinalIgnoreCase.Equals(currentSpaceDustName, effectName))
+@@ -292,6 +295,20 @@
+ 
+             if (currentSpaceDustRenderer != null)
+                 currentSpaceDustRenderer.SParam = currentSpaceDustMaxParticles * 0.002f * zoneWeight;
++
++            // Retail updates the system-level effect independently of the active
++            // property-filtered zone effect; both can be visible at once.
++            var systemEffectName = sys.Spacedust;
++            systemSpaceDustMaxParticles = Math.Max(0, sys.SpacedustMaxParticles);
++            if (!StringComparer.OrdinalIgnoreCase.Equals(systemSpaceDustName, systemEffectName))
++            {
++                RemoveSpaceDustRenderer(systemSpaceDustRenderer);
++                systemSpaceDustRenderer = CreateSpaceDustRenderer(systemEffectName);
++                systemSpaceDustName = systemEffectName;
++            }
++
++            if (systemSpaceDustRenderer != null)
++                systemSpaceDustRenderer.SParam = systemSpaceDustMaxParticles * 0.002f;
+         }
+ 
+         public bool Dead = false;
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -398,11 +398,13 @@
+    (evidence/renderer/soft-particle-live-options-20261023/README.md).
+    Sonnen-/Planetenatmosphären, Lens Glow, Jump-Gates,
+    Tradelanes, Laser, Explosionen und Partikel ebenfalls in repräsentativen
+-   Szenen abnehmen. Zonengebundene SpaceDust-Partikeleffekte werden jetzt aus
+-   `spacedust`/`spacedust_maxparticles` erzeugt und mit Retail-Skalierung sowie
++   Szenen abnehmen. Zonen- und System-SpaceDust laufen nun als getrennte Effekte gleichzeitig.
++   Zonengebundene Partikeleffekte werden aus `spacedust`/
++   `spacedust_maxparticles` erzeugt und mit Retail-Skalierung sowie
+    einem `edge_fraction`-Randband für Kugel-/Ellipsoidzonen überblendet. Die
+-   Randgewichtung und überlappende Zonenauswahl sind Näherungen. Ein frischer
+-   NAP-LI01-Lauf rendert ein Partikelbild, aber der eingefrorene 2554-Client
++   Randgewichtung und überlappende Zonenauswahl sind Näherungen. Der Retail-Systemübergang überblendet zwei Systemstaubwerte mit einem globalen
++   Skalar; dieser Blend ist noch nicht rekonstruiert. Ein frischer NAP-LI01-Lauf
++   rendert ein Partikelbild, aber der eingefrorene 2554-Client
+    zeigt an derselben Stelle ähnlichen Dunst; der Effekt ist visuell noch nicht
+    eindeutig Patch 2559 zuzuordnen. Retail-Bildvergleich und exakte
+    Randgewichtung bleiben offen. Siehe
+diff --git a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+--- a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
++++ b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+@@ -160,12 +160,16 @@
+ The C# client parses zone `Spacedust`, `SpacedustMaxParticles`, `EdgeFraction`,
+ and property flags. Patch 2559 adds a runtime consumer: it selects an in-zone
+ spacedust definition, creates a `ParticleEffectRenderer`, and applies Retail's
+-`max_particles * 0.002` parameter scale to current and previous effects. It uses
+-the system-level dust definition when no dust zone is active. `GameWorld.InAtmosphere`
++`max_particles * 0.002` parameter scale to current and previous zone effects.
++A follow-up correction keeps the system-level effect running independently, as
++Retail does after the zone-effect branch; the two effects can therefore be
++active together. `GameWorld.InAtmosphere`
+ remains a separate binary containment query. Retail evidence establishes effect
+-scaling and the two-effect transition model, but not how the virtual weight maps
+-to the parsed `EdgeFraction`, whether highest `Sort` matches Retail's
+-`0x200000` property query, or how system-level dust interacts with zone dust.
++scaling and the two-effect zone transition model, but not how the virtual weight
++maps to the parsed `EdgeFraction` or whether highest `Sort` matches Retail's
++`0x200000` property query. The system effect is a separate third path in Retail;
++its interpolation between two system dust states uses the same global scalar
++that gates zone dust, and is not yet reconstructed in C#.
+ The edge band and overlap selection are explicit approximations, not recovered
+ Retail logic. Full REA records are preserved in
+ [`retail-zone-spacedust-rea.json`](../../../../Data/NAP/QA/atmosphere-parity-20261024/retail-zone-spacedust-rea.json)
+@@ -234,3 +238,30 @@
+ The fresh camera-follow capture, prelaunch verification, and runtime log are
+ preserved in `Data/NAP/QA/atmosphere-parity-20261024/spacedust-runtime-2559/`;
+ the QA README records SHA-256 hashes and NAP provenance.
++
++### Independent system-dust path follow-up (2026-10-24)
++
++A fresh decompilation of `FUN_0054beb0` confirms that when its global scalar is
++`<= 0.75`, Retail releases the current and previous zone effects. Above that
++threshold it queries the camera's zone context and crossfades the previous and
++current zone effects using complementary spatial weights. After that branch, a
++separate system-level effect is updated regardless of the zone threshold. Its
++parameter blends two system dust maxima using the global scalar. The source of
++that scalar and the two system states is not yet mapped to Client data or
++configuration. Patch 2560 gives the C# zone and system effects independent
++renderers, so zone dust no longer replaces system dust; the system renderer
++currently uses the active system's configured maximum without Retail's
++transition blend. This is a confirmed parity improvement with that remaining
++limitation explicit.
++
++The fresh REA bundle `retail-zone-weight-followup-rea.json` has SHA-256
++`6b1e739fbf6291773417bfad53da6e5446d4323b135fab620898f41e4fd959e4` (5 records).
++It includes Retail `FUN_0054beb0`, its `StarSys` caller, a zone procedure search,
++and the global scalar's exact references.
++
++A Patch 2560 Release `BuildEngine` NAP capture revalidated the concurrent
++system/zone path at the LI01 near-surface save. The 1280x720 frame renders the
++cloud and motes with no runtime failure. The active manifest passed immediately
++before launch; package inputs remain the same NAP-only snapshot. This does not
++provide controlled visual attribution or a Retail A/B. See the QA README for
++artifact hashes and setup.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 540 Client patches and two native patches. Each
++The active series contains 541 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -475,3 +475,4 @@
+ | 2557 | Record Atka atmosphere approach capture and expanded Retail Fade REA trace |
+ | 2558 | Record Retail SpaceDust zone transition and atmosphere-immersion REA evidence |
+ | 2559 | Render zone and system SpaceDust with Retail scaling and edge transitions |
++| 2560 | Keep system SpaceDust active alongside zonal effects |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -541,3 +541,4 @@
+ client 2557-atmosphere-approach-capture-evidence.patch
+ client 2558-retail-spacedust-zone-parity-evidence.patch
+ client 2559-zone-spacedust-effects.patch
++client 2560-independent-system-spacedust.patch

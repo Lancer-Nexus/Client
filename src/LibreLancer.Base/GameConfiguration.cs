@@ -1,4 +1,5 @@
 using System;
+using LibreLancer.Graphics;
 using LibreLancer.Platforms;
 
 namespace LibreLancer;
@@ -6,6 +7,7 @@ namespace LibreLancer;
 public class GameConfiguration
 {
     public bool IsSDL { get; private set; }
+    public GraphicsBackend Backend { get; private set; } = GraphicsBackend.OpenGL;
     private Action? onTick;
     private int maxIterations;
 
@@ -13,7 +15,8 @@ public class GameConfiguration
     {
     }
 
-    public static GameConfiguration SDL() => new GameConfiguration() { IsSDL = true };
+    public static GameConfiguration SDL(GraphicsBackend graphicsBackend = GraphicsBackend.OpenGL) =>
+        new GameConfiguration() { IsSDL = true, Backend = graphicsBackend };
     public static GameConfiguration HeadlessTest() => new GameConfiguration() { IsSDL = false };
 
     public GameConfiguration WithTick(Action tick)
@@ -37,9 +40,11 @@ public class GameConfiguration
             return new NullGame() { OnTick = onTick, MaxIterations = maxIterations };
         }
 
-        return SDL3.Supported
-            ? new SDL3Game(width, height, allowScreensaver)
-            : new SDL2Game(width, height, allowScreensaver);
+        if (SDL3.Supported)
+            return new SDL3Game(width, height, allowScreensaver, Backend);
+        if (Backend != GraphicsBackend.OpenGL)
+            FLLog.Warning("Graphics", "SDL_GPU Vulkan requires SDL3; this installation only provides SDL2, falling back to OpenGL.");
+        return new SDL2Game(width, height, allowScreensaver);
 
     }
 }

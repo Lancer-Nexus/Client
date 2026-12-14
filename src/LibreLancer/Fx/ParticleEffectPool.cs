@@ -43,6 +43,7 @@ namespace LibreLancer.Fx
             public Color4 Color;
         }
 
+        internal const float MinimumVisibleAlpha = 0.0001f;
         public const int MaxParticles = 30_000;
 
         private VertexBuffer vbo;
@@ -94,9 +95,9 @@ namespace LibreLancer.Fx
             bool flipV,
             bool motionBlurEnabled = false)
         {
-            if (color.A <= 0.0001f) //won't render
+            if (color.A <= MinimumVisibleAlpha) //won't render
                 return;
-            if (nextParticle == MaxParticles)
+            if (!TryReserveParticle(ref nextParticle, MaxParticles, out var particleIndex))
                 return;
             var frameNo = (int) Math.Floor((texture.FrameCount - 1) * frame);
             var texCoords = texture.GetCoordinates(frameNo);
@@ -104,7 +105,7 @@ namespace LibreLancer.Fx
             float bottom = flipV ? texCoords.Y : texCoords.Y + texCoords.W;
             float left = flipU ? texCoords.X + texCoords.Z : texCoords.X;
             float right = flipU ? texCoords.X : texCoords.X + texCoords.Z;
-            sbo.Data<ParticleData>(nextParticle++) = new()
+            sbo.Data<ParticleData>(particleIndex) = new()
             {
                 Position = pos,
                 Color = (VertexDiffuse)color,
@@ -114,6 +115,18 @@ namespace LibreLancer.Fx
                 HalfSize = size * 0.5f,
                 MotionBlurEnabled = motionBlurEnabled ? 1 : 0
             };
+        }
+
+        internal static bool TryReserveParticle(ref int nextParticle, int capacity, out int index)
+        {
+            if (nextParticle < 0 || nextParticle >= capacity)
+            {
+                index = -1;
+                return false;
+            }
+
+            index = nextParticle++;
+            return true;
         }
 
         ref BeamData Beam(int index) => ref Unsafe.As<ParticleData, BeamData>(ref sbo.Data<ParticleData>(index));
@@ -126,7 +139,9 @@ namespace LibreLancer.Fx
             Color4 color
         )
         {
-            Beam(nextParticle++) = new()
+            if (!TryReserveParticle(ref nextParticle, MaxParticles, out var particleIndex))
+                return;
+            Beam(particleIndex) = new()
             {
                 Position = position,
                 Normal = forward,
@@ -141,21 +156,20 @@ namespace LibreLancer.Fx
             int start = lastDrawCommand;
             int count = nextParticle - lastDrawCommand;
 
+            if (count < 2)
+            {
+                if (nextParticle != MaxParticles)
+                    nextParticle = sbo.GetAlignedIndex(nextParticle);
+                lastDrawCommand = nextParticle;
+                return;
+            }
+
             if (count > 256)
             {
                 throw new InvalidOperationException("256-limit for FLBeamAppearance exceeded (should never happen)");
             }
 
             var triCount = (count - 1) * 2;
-            if (triCount == 0)
-            {
-                if (nextParticle != MaxParticles)
-                {
-                    nextParticle = sbo.GetAlignedIndex(nextParticle);
-                }
-                lastDrawCommand = nextParticle;
-                return;
-            }
             // Section one
             cmd.AddCommand(
                 beamMaterial, null,

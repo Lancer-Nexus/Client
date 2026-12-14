@@ -8,6 +8,7 @@ namespace LibreLancer.Data.Schema.Universe.Rooms;
 public partial class RoomSound
 {
     public string? Music;
+    public List<string> MusicTracks = [];
     public bool MusicOneShot;
     [Entry("ambient")]
     public string? Ambient;
@@ -15,7 +16,20 @@ public partial class RoomSound
     [EntryHandler("music", MinComponents = 1)]
     private void MusicEntry(Entry e)
     {
-        Music = e[0].ToString();
-        MusicOneShot = e.Count > 1 && e[1].ToString().Equals("oneshot", StringComparison.OrdinalIgnoreCase);
+        foreach (var component in e)
+        {
+            var value = component.ToString();
+            if (value.Equals("oneshot", StringComparison.OrdinalIgnoreCase))
+            {
+                MusicOneShot = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(value))
+            {
+                MusicTracks.Add(value);
+            }
+        }
+
+        if (Music == null && MusicTracks.Count > 0)
+            Music = MusicTracks[0];
     }
 }

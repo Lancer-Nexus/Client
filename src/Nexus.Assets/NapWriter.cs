@@ -50,6 +50,8 @@ public static class NapWriter
             {
                 if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
                     throw new InvalidDataException($"Symbolic links and reparse points are not packable: {file}");
+                if (string.Equals(Path.GetFileName(file), ".gitkeep", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 var relative = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
                 yield return new NapSourceEntry(NapPath.Normalize(relative), file);
             }

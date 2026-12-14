@@ -1,0 +1,92 @@
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -177,4 +177,4 @@
+ 
+ ## Sampler-unit metadata update (2026-11-01)
+ 
+-Shader bytecode format version 6 appends the reflected sampler slot to each SDL_GPU binding remap. This preserves the engine's separate texture (`tN`) and sampler (`sN`) numbering: texture resources are still selected by their original texture binding, while filtering and addressing state come from the matching sampler slot. The compiler derives that pairing from the OpenGL shader's texture metadata. A missing or ambiguous pair is marked unavailable and the SDL_GPU texture-slot resolver reports it rather than silently applying the texture-unit state. The full Release build succeeded and regenerated shader bundles; the `Basic_FVF` bundle header was inspected and contained version 6. This is still a building block: it does not establish live SDL_GPU rendering through `IRenderContext`.
++Shader bytecode format version 6 appends the reflected sampler slot to each SDL_GPU binding remap. This preserves the engine's separate texture (`tN`) and sampler (`sN`) numbering: texture resources are still selected by their original texture binding, while filtering and addressing state come from the matching sampler slot. The compiler derives that pairing from the OpenGL shader's texture metadata. Conflicting reflected pairs are marked unavailable and the SDL_GPU texture-slot resolver reports them rather than silently applying the texture-unit state. When the GL translator emits no pair metadata for an already-combined stage, the compiler uses the sampled-image binding as the sampler binding. A source scan found 64 literal HLSL `Texture.Sample*` sites, with no differing `tN`/`sN` registers or unresolved sampler references. The production bundle audit parsed 3,496 variants across 27 bundles and validated sampler-slot and uniform-block metadata with zero legacy or empty variants; `Basic_FVF` uses bytecode version 6. This is still a building block: it does not establish live SDL_GPU rendering through `IRenderContext`.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -722,6 +722,14 @@
+    erfasst. Details:
+    [SDL_GPU window-binding smoke]
+    (evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md).
++   Patch 2786 carries the engine sampler slot separately from the SDL descriptor
++   slot in shader-bytecode version 6. Patch 2787 validates every sampled-image
++   sampler slot while reading production bundles; for already-combined stages
++   with no GL pair list it uses the shader's same-numbered `tN`/`sN` binding.
++   The refreshed audit parsed 3,496 variants in 27 bundles and validated their
++   sampler slots and uniform-block maps. This is compiled-metadata evidence; it
++   does not establish live SDL_GPU game rendering or forwarding from
++   `RenderContext`.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -721,3 +721,4 @@
+ | 2784 | Resolve SDL_GPU engine texture slots |
+ | 2785 | Provide SDL_GPU texture slots to frame sessions |
+ | 2786 | Preserve SDL_GPU sampler-unit metadata in shader bundles |
++| 2787 | Validate SDL_GPU sampler-slot metadata in shader bundles |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -629,3 +629,4 @@
+ client 2784-resolve-sdl-gpu-engine-texture-slots.patch
+ client 2785-provide-sdl-gpu-texture-slots-to-frame-sessions.patch
+ client 2786-preserve-sdl-gpu-sampler-unit-metadata.patch
++client 2787-validate-sdl-gpu-sampler-slot-metadata.patch
+diff --git a/src/LLShaderCompiler/ShaderBundleWriter.cs b/src/LLShaderCompiler/ShaderBundleWriter.cs
+--- a/src/LLShaderCompiler/ShaderBundleWriter.cs
++++ b/src/LLShaderCompiler/ShaderBundleWriter.cs
+@@ -180,7 +180,11 @@
+             {
+                 var matches = glTextures.Where(x => x.Unit == remap.OriginalBinding)
+                     .Select(x => x.Sampler).Distinct().ToArray();
+-                samplerSlot = matches.Length == 1 ? checked((uint)matches[0]) : uint.MaxValue;
++                samplerSlot = matches.Length == 1
++                    ? checked((uint)matches[0])
++                    : matches.Length == 0 && glTextures.Count == 0
++                        ? remap.OriginalBinding
++                        : uint.MaxValue;
+             }
+             WriteVarUInt32(writer, samplerSlot);
+         }
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShaderProgram.cs
+@@ -54,8 +54,8 @@
+ 
+         if (hasBindingMap)
+         {
+-            ValidateBindingRemaps(vertex, hasResourceKinds);
+-            ValidateBindingRemaps(fragment, hasResourceKinds);
++            ValidateBindingRemaps(vertex, hasResourceKinds, hasSamplerSlots);
++            ValidateBindingRemaps(fragment, hasResourceKinds, hasSamplerSlots);
+         }
+         if (hasUniformBlocks)
+         {
+@@ -144,7 +144,7 @@
+         }
+     }
+ 
+-    private static void ValidateBindingRemaps(SDL3GpuCompiledStage stage, bool hasResourceKinds)
++    private static void ValidateBindingRemaps(SDL3GpuCompiledStage stage, bool hasResourceKinds, bool hasSamplerSlots)
+     {
+         if (stage.Code.Length < 20 || (stage.Code.Length & 3) != 0 ||
+             BinaryPrimitives.ReadUInt32LittleEndian(stage.Code) != 0x07230203)
+@@ -199,6 +199,9 @@
+                     throw new InvalidDataException("SDL_GPU shader binding map contains a duplicate original binding.");
+                 if (hasResourceKinds && remap.Kind == SDL3GpuResourceKind.Unknown)
+                     throw new InvalidDataException("SDL_GPU shader binding map omits a descriptor resource kind.");
++                if (hasSamplerSlots && remap.Kind == SDL3GpuResourceKind.SampledImage &&
++                    remap.SamplerSlot >= TextureSlots.Capacity)
++                    throw new InvalidDataException($"SDL_GPU sampled-image binding {remap.OriginalBinding} has no valid engine sampler-slot mapping.");
+             }
+             if (hasResourceKinds)
+             {

@@ -23,13 +23,18 @@ public class CndTetherBreak : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source Ship", undoBuffer, () => ref Data.SourceShip);
-        Controls.InputTextIdUndo("Dest Ship", undoBuffer, () => ref Data.DestShip);
+        if (Controls.BeginEditorTable("OnTetherBreakFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source Ship", undoBuffer, () => ref Data.SourceShip, lookups.Ships);
+            nodePopups.StringCombo("Dest Ship", undoBuffer, () => ref Data.DestShip, lookups.Ships);
 
-        Controls.InputFloatUndo("Distance", undoBuffer, () => ref Data.Distance);
-        Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count, 1, 10, default, new(1, 300));
+            Controls.InputFloatUndo("Distance", undoBuffer, () => ref Data.Distance);
+            Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count, 1, 10, default, new(1, 300));
 
-        Controls.InputFloatUndo("Unknown", undoBuffer, () => ref Data.Unknown);
+            Controls.InputFloatUndo("Unknown", undoBuffer, () => ref Data.Unknown);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

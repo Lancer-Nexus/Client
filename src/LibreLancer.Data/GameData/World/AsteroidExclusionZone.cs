@@ -9,6 +9,7 @@ public class AsteroidExclusionZone : IDataEquatable<AsteroidExclusionZone>
     public bool ExcludeDynamicAsteroids;
     public float? EmptyCubeFrequency;
     public int? BillboardCount;
+    public float BillboardDensity = -1;
 
     public AsteroidExclusionZone Clone(Dictionary<string, Zone> newZones)
     {
@@ -25,5 +26,6 @@ public class AsteroidExclusionZone : IDataEquatable<AsteroidExclusionZone>
         ExcludeDynamicAsteroids == other.ExcludeDynamicAsteroids &&
         // ReSharper disable once CompareOfFloatsByEqualityOperator
         EmptyCubeFrequency == other.EmptyCubeFrequency &&
-        BillboardCount == other.BillboardCount;
+        BillboardCount == other.BillboardCount &&
+        BillboardDensity == other.BillboardDensity;
 }

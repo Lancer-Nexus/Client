@@ -1,0 +1,293 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs
+@@ -24,5 +24,76 @@
+         SizeInBytes = sizeInBytes;
+     }
+ 
++    /// <summary>
++    /// Creates a GPU buffer and records its initial data in an existing upload batch.
++    /// The caller must keep the returned transfer buffer alive until that batch has
++    /// been submitted and its copy has completed.
++    /// </summary>
++    public static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateUploaded(
++        IntPtr device, SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue,
++        ReadOnlySpan<byte> data, SDL3.SDL_GPUBufferUsageFlags usage, string label)
++    {
++        ArgumentNullException.ThrowIfNull(uploads);
++        ArgumentNullException.ThrowIfNull(workQueue);
++        ArgumentException.ThrowIfNullOrWhiteSpace(label);
++        if (data.IsEmpty)
++            throw new ArgumentException("SDL_GPU buffer upload data cannot be empty.", nameof(data));
++        if ((uint)usage == 0)
++            throw new ArgumentOutOfRangeException(nameof(usage));
++
++        var byteSize = checked((uint)data.Length);
++        var buffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
++        {
++            usage = usage,
++            size = byteSize
++        });
++        if (buffer == IntPtr.Zero)
++            throw Failure($"Creating the SDL_GPU {label} buffer failed");
++
++        var transfer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
++        {
++            usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
++            size = byteSize
++        });
++        if (transfer == IntPtr.Zero)
++        {
++            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
++            throw Failure($"Creating the SDL_GPU {label} upload buffer failed");
++        }
++
++        var mapped = SDL3.SDL_MapGPUTransferBuffer(device, transfer, false);
++        if (mapped == IntPtr.Zero)
++        {
++            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
++            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
++            throw Failure($"Mapping the SDL_GPU {label} upload buffer failed");
++        }
++
++        fixed (byte* source = data)
++            Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
++        SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
++
++        var ownedBuffer = new SDL3GpuBuffer(device, buffer, workQueue, usage, byteSize);
++        try
++        {
++            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
++                { transfer_buffer = transfer, offset = 0 };
++            var destination = new SDL3.SDL_GPUBufferRegion
++                { buffer = buffer, offset = 0, size = byteSize };
++            uploads.UploadBuffer(sourceLocation, destination);
++        }
++        catch
++        {
++            ownedBuffer.Dispose();
++            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
++            throw;
++        }
++
++        return (ownedBuffer, transfer);
++    }
++
+     public void Dispose() => resource.Dispose();
++
++    private static InvalidOperationException Failure(string operation) =>
++        new($"{operation}: {SDL3.SDL_GetError()}");
+ }
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -2318,60 +2318,15 @@
+         return CreateVertexBuffer(device, uploads, workQueue, vertices.ToArray());
+     }
+ 
+-    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++    private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+         SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue,
+         float[] vertices, int strideFloats = 8)
+     {
+         if (strideFloats <= 0 || vertices.Length < strideFloats * 6 || vertices.Length % strideFloats != 0)
+             throw new ArgumentException("The SDL_GPU probe expects at least six complete interleaved vertices.", nameof(vertices));
+-        var byteSize = checked((uint)(vertices.Length * sizeof(float)));
+-        var vertexBuffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
+-        {
+-            usage = SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
+-            size = byteSize
+-        });
+-        if (vertexBuffer == IntPtr.Zero)
+-            throw Failure("Creating the SDL_GPU vertex buffer failed");
+-
+-        var transferBuffer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+-        {
+-            usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+-            size = byteSize
+-        });
+-        if (transferBuffer == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+-            throw Failure("Creating the SDL_GPU vertex upload buffer failed");
+-        }
+-
+-        var mapped = SDL3.SDL_MapGPUTransferBuffer(device, transferBuffer, false);
+-        if (mapped == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Mapping the SDL_GPU vertex upload buffer failed");
+-        }
+-
+-        fixed (float* source = vertices)
+-            Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+-        SDL3.SDL_UnmapGPUTransferBuffer(device, transferBuffer);
+-
+-        try
+-        {
+-            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
+-                { transfer_buffer = transferBuffer, offset = 0 };
+-            var destination = new SDL3.SDL_GPUBufferRegion
+-                { buffer = vertexBuffer, offset = 0, size = byteSize };
+-            uploads.UploadBuffer(sourceLocation, destination);
+-        }
+-        catch
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw;
+-        }
+-        return (new SDL3GpuBuffer(device, vertexBuffer, workQueue,
+-            SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX, byteSize), transferBuffer);
++        return SDL3GpuBuffer.CreateUploaded(device, uploads, workQueue,
++            MemoryMarshal.AsBytes(vertices.AsSpan()), SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
++            "vertex");
+     }
+ 
+     private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+@@ -2392,57 +2347,15 @@
+             "bone storage");
+     }
+ 
+-    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateUploadedBuffer(IntPtr device,
++    private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateUploadedBuffer(IntPtr device,
+         SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, byte[] bytes,
+         SDL3.SDL_GPUBufferUsageFlags usage, string label)
+     {
+-        var byteSize = checked((uint)bytes.Length);
+-        var buffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
+-        {
+-            usage = usage,
+-            size = byteSize
+-        });
+-        if (buffer == IntPtr.Zero) throw Failure($"Creating the SDL_GPU {label} buffer failed");
+-        var transfer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+-        {
+-            usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+-            size = byteSize
+-        });
+-        if (transfer == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+-            throw Failure($"Creating the SDL_GPU {label} upload buffer failed");
+-        }
+-        var mapped = SDL3.SDL_MapGPUTransferBuffer(device, transfer, false);
+-        if (mapped == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw Failure($"Mapping the SDL_GPU {label} upload buffer failed");
+-        }
+-        fixed (byte* source = bytes)
+-            Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+-        SDL3.SDL_UnmapGPUTransferBuffer(device, transfer);
+-
+-        try
+-        {
+-            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
+-                { transfer_buffer = transfer, offset = 0 };
+-            var destination = new SDL3.SDL_GPUBufferRegion
+-                { buffer = buffer, offset = 0, size = byteSize };
+-            uploads.UploadBuffer(sourceLocation, destination);
+-        }
+-        catch
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, buffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+-            throw;
+-        }
+-        return (new SDL3GpuBuffer(device, buffer, workQueue, usage, byteSize), transfer);
++        return SDL3GpuBuffer.CreateUploaded(device, uploads, workQueue, bytes, usage, label);
+     }
+ 
+ 
+-    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateIndexBuffer(IntPtr device,
++    private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateIndexBuffer(IntPtr device,
+         SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, ushort[]? realIndices = null)
+     {
+         // The unused leading index exercises firstIndex. For real meshes, vertex_offset
+@@ -2451,51 +2364,9 @@
+         if (indices.Length < 4 || indices[0] != 0)
+             throw new ArgumentException("The SDL_GPU index probe requires a leading zero sentinel and at least one triangle.",
+                 nameof(realIndices));
+-        var byteSize = checked((uint)(indices.Length * sizeof(ushort)));
+-        var indexBuffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
+-        {
+-            usage = SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_INDEX,
+-            size = byteSize
+-        });
+-        if (indexBuffer == IntPtr.Zero)
+-            throw Failure("Creating the SDL_GPU index buffer failed");
+-        var transferBuffer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+-        {
+-            usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+-            size = byteSize
+-        });
+-        if (transferBuffer == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+-            throw Failure("Creating the SDL_GPU index upload buffer failed");
+-        }
+-        var mapped = SDL3.SDL_MapGPUTransferBuffer(device, transferBuffer, false);
+-        if (mapped == IntPtr.Zero)
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw Failure("Mapping the SDL_GPU index upload buffer failed");
+-        }
+-        fixed (ushort* source = indices)
+-            Buffer.MemoryCopy(source, (void*)mapped, byteSize, byteSize);
+-        SDL3.SDL_UnmapGPUTransferBuffer(device, transferBuffer);
+-
+-        try
+-        {
+-            var sourceLocation = new SDL3.SDL_GPUTransferBufferLocation
+-                { transfer_buffer = transferBuffer, offset = 0 };
+-            var destination = new SDL3.SDL_GPUBufferRegion
+-                { buffer = indexBuffer, offset = 0, size = byteSize };
+-            uploads.UploadBuffer(sourceLocation, destination);
+-        }
+-        catch
+-        {
+-            SDL3.SDL_ReleaseGPUBuffer(device, indexBuffer);
+-            SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+-            throw;
+-        }
+-        return (new SDL3GpuBuffer(device, indexBuffer, workQueue,
+-            SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_INDEX, byteSize), transferBuffer);
++        return SDL3GpuBuffer.CreateUploaded(device, uploads, workQueue,
++            MemoryMarshal.AsBytes(indices.AsSpan()), SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_INDEX,
++            "index");
+     }
+ 
+ 
+diff --git a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+@@ -16,6 +16,9 @@
+ 
+ - `python3 scripts/verify-lancer-nexus-overlay.py`: passed, 1,360 overlay files
+   reconstructed from the patch series.
++- Release `lancer` build after patch 2772: passed with 0 errors. The SDL_GPU
++  upload smoke passed after vertex, index, and storage-buffer initialization
++  was routed through the reusable `SDL3GpuBuffer.CreateUploaded` path.
+ - Release client build with `EnableClusterIntegration=true`: passed, 22 projects,
+   no errors.
+ - Vulkan smoke under the SteamRT4 SDL3 runtime: passed with
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -614,3 +614,4 @@
+ client 2769-document-sdl-gpu-pipeline-audit.patch
+ client 2770-audit-base-renderer-shader-pipelines.patch
+ client 2771-bind-smaa-textures-with-per-resource-samplers.patch
++client 2772-share-sdl-gpu-buffer-upload-path.patch
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -706,3 +706,4 @@
+ | 2769 | Record SDL_GPU Vulkan pipeline audit and remaining gaps |
+ | 2770 | Audit SDL_GPU pipelines in Base postprocessing shaders |
+ | 2771 | Bind SMAA textures with per-resource SDL_GPU samplers |
++| 2772 | Share SDL_GPU buffer creation and staging uploads |

@@ -1,0 +1,77 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuShader.cs
+@@ -28,8 +28,11 @@
+     public int FragmentSamplerCount => checked((int)FragmentStage.Samplers);
+ 
+     public bool HasFragmentSamplerBinding(uint originalBinding) =>
+-        FragmentStage.BindingRemaps.Any(x => x.DescriptorSet == 2 && x.Kind == SDL3GpuResourceKind.SampledImage &&
++        FragmentStage.BindingRemaps.Any(x => x.DescriptorSet == 2 && IsSamplerKind(x.Kind) &&
+                                              x.OriginalBinding == originalBinding);
++
++    private static bool IsSamplerKind(SDL3GpuResourceKind kind) =>
++        kind is SDL3GpuResourceKind.SampledImage or SDL3GpuResourceKind.SeparateSampler;
+ 
+     public SDL3GpuShader(IntPtr device, SDL3GpuShaderProgram program, SDL3GpuWorkQueue workQueue)
+     {
+@@ -102,8 +105,7 @@
+         ReadOnlySpan<SDL3GpuSamplerResource> resources)
+     {
+         ArgumentNullException.ThrowIfNull(pass);
+-        var remaps = stage.BindingRemaps.Where(x => x.DescriptorSet == descriptorSet &&
+-                                                     x.Kind == SDL3GpuResourceKind.SampledImage)
++        var remaps = stage.BindingRemaps.Where(x => x.DescriptorSet == descriptorSet && IsSamplerKind(x.Kind))
+             .OrderBy(x => x.SdlBinding).ToArray();
+         if ((uint)remaps.Length != stage.Samplers)
+             throw new NotSupportedException("SDL_GPU sampler count does not match typed sampled-image bindings; separate image/sampler descriptors are not supported.");
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -1685,7 +1685,7 @@
+                               $"fragment uniform blocks={string.Join(',', fragment.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.FragmentUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+                               $"fragment binding map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}"))}.");
+             var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2 &&
+-                                                                     x.Kind == SDL3GpuResourceKind.SampledImage).ToArray();
++                x.Kind is SDL3GpuResourceKind.SampledImage or SDL3GpuResourceKind.SeparateSampler).ToArray();
+             if (samplerBindings.Length != fragment.Samplers)
+                 throw new InvalidDataException("Production PBR fragment sampler binding map has an unexpected size.");
+             var boneSlots = skinned
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Patch 2756 records each descriptor resource kind in shader bundle format 4, compacts colliding source bindings by type, and resolves sampled-image and storage resource bindings from reflection. A clean Release build regenerated 3,519 shader programs, and the all-bundle audit confirmed compact descriptor bindings and category-local slots for every v5 payload. Patch 2757 also keys immutable pipelines by primitive topology and translates triangle lists/strips, line lists/strips and points. Patch 2758 owns swapchain-image and command-buffer acquisition through submit or cancellation in `SDL3GpuFrame`. Patch 2759 keeps the compact SPIR-V descriptor binding separate from the SDL bind-function slot, so storage buffers and textures bind from their own slot zero; a missing image on a minimized window cancels the acquired command buffer cleanly. Separate image/sampler resources are represented in metadata; direct binding for those resource forms and live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Patch 2756 records each descriptor resource kind in shader bundle format 4, compacts colliding source bindings by type, and resolves sampled-image and storage resource bindings from reflection. A clean Release build regenerated 3,519 shader programs, and the all-bundle audit confirmed compact descriptor bindings and category-local slots for every v5 payload. Patch 2757 also keys immutable pipelines by primitive topology and translates triangle lists/strips, line lists/strips and points. Patch 2758 owns swapchain-image and command-buffer acquisition through submit or cancellation in `SDL3GpuFrame`. Patch 2759 keeps the compact SPIR-V descriptor binding separate from the SDL bind-function slot, so storage buffers and textures bind from their own slot zero. Patch 2760 resolves paired separate-sampler resources as SDL sampler bindings and includes them in the production PBR map; a missing image on a minimized window cancels the acquired command buffer cleanly. Unpaired separate-image resources still need explicit binding support; live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -26,7 +26,7 @@
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; version 4 carries resource kinds and version 5 carries category-local bind slots, and a clean Release build regenerated 3,519 v5 shader programs whose global descriptors and category-local slots passed a full bundle audit; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. `SDL3GpuRenderPass` caches dynamic viewport/scissor values and pipeline binds. Stencil, target transitions and full `IRenderContext.ApplyState` remain. |
+-| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. The binding map includes resource kinds, global compact descriptor bindings and category-local SDL bind slots, and supports resolving sampled-image and storage bindings within mixed descriptor sets; generic resource application remains. Uniform data is pushed before pass begin. `SDL3GpuFrame` now owns one acquired swapchain image and command buffer through submit/fence or cancellation; missing images cancel cleanly for minimized windows. General frame command-buffer integration, target resolve/copy and presentation in the live renderer remain. |
++| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. The binding map includes resource kinds, global compact descriptor bindings and category-local SDL bind slots, and supports resolving sampled-image and storage bindings within mixed descriptor sets; paired separate-sampler resources now bind through `SDL_GPUTextureSamplerBinding`; unpaired separate images and generic resource application remain. Uniform data is pushed before pass begin. `SDL3GpuFrame` now owns one acquired swapchain image and command buffer through submit/fence or cancellation; missing images cancel cleanly for minimized windows. General frame command-buffer integration, target resolve/copy and presentation in the live renderer remain. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+ 
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -36,3 +36,5 @@
+ descriptor sets and rejects mixed sets until typed resource metadata exists.
+ The Vulkan readback smoke has not been rerun after these changes; the Release
+ build and clean overlay reconstruction passed.
++
++Patch 2760 recognizes `SeparateSampler` resources as SDL sampler slots. The production PBR diagnostic now accepts the reflected sampler map for paired separate-image/sampler SPIR-V; unpaired separate images remain outside the sampler binding contract.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -694,3 +694,4 @@
+ | 2757 | Translate SDL_GPU primitive topology |
+ | 2758 | Own SDL_GPU frame acquisition and submission |
+ | 2759 | Separate SDL_GPU descriptor and resource slots |
++| 2760 | Bind paired SDL_GPU separate samplers by reflection |
+--- a/patches/series
++++ b/patches/series
+@@ -602,3 +602,4 @@
+ client 2757-translate-sdl-gpu-primitive-topology.patch
+ client 2758-own-sdl-gpu-frame-lifecycle.patch
+ client 2759-separate-sdl-gpu-descriptor-and-resource-slots.patch
++client 2760-bind-sdl-gpu-separate-samplers.patch

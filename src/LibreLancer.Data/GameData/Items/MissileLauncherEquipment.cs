@@ -4,4 +4,6 @@ public class MissileLauncherEquipment : Equipment
 {
     public required Data.Schema.Equipment.Gun Def;
     public required MissileEquip Munition;
+    public Data.Schema.LightAnim? FlashLightAnimation;
+    public float FlashRadius;
 }

@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,8 +25,12 @@ public sealed class ActSetShipAndLoadout : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Ship, lookups.Ships);
-        nodePopups.StringCombo("Loadout", undoBuffer, () => ref Data.Loadout, gameData.LoadoutsByName);
+        if (Controls.BeginEditorTable("ActSetShipAndLoadoutFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Ship, lookups.Ships);
+            nodePopups.StringCombo("Loadout", undoBuffer, () => ref Data.Loadout, gameData.LoadoutsByName);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

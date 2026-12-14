@@ -42,6 +42,15 @@ public static class DDS
         public uint dwCaps4;
         public uint dwReserved2;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DDS_HEADER_DXT10
+    {
+        public uint dxgiFormat;
+        public uint resourceDimension;
+        public uint miscFlag;
+        public uint arraySize;
+        public uint miscFlags2;
+    }
 
     private const uint DDSD_CAPS = 0x1;
     private const uint DDSD_HEIGHT = 0x2;
@@ -64,6 +73,9 @@ public static class DDS
 
     private const uint DDSCAPS2_CUBEMAP = 0x200;
     private const uint DDSCAPS2_VOLUME = 0x200000;
+    private const uint DDS_RESOURCE_MISC_TEXTURECUBE = 0x4;
+    private const uint D3D10_RESOURCE_DIMENSION_TEXTURE2D = 3;
+    private const uint DXGI_FORMAT_R16G16B16A16_FLOAT = 10;
 
     private const uint DX10 = 0x30315844;
     //FourCCs
@@ -130,8 +142,20 @@ public static class DDS
             throw new Exception("Not a DDS file");
         }
         var header = reader.ReadStruct<DDS_HEADER>();
+        SurfaceFormat? dx10Format = null;
         if (header.ddspf.dwFourCC == (FourCC)DX10)
-            throw new Exception("DX10+ DDS not supported");
+        {
+            var dx10 = reader.ReadStruct<DDS_HEADER_DXT10>();
+            if (dx10.dxgiFormat != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                dx10.resourceDimension != D3D10_RESOURCE_DIMENSION_TEXTURE2D ||
+                dx10.arraySize != 1 ||
+                (dx10.miscFlag & DDS_RESOURCE_MISC_TEXTURECUBE) == 0)
+                throw new NotSupportedException("Only single-layer DX10 RGBA16F cubemaps are supported");
+            if (header.dwWidth != header.dwHeight)
+                throw new InvalidDataException("DDS cubemap faces must be square");
+            header.dwCaps2 |= DDSCAPS2_CUBEMAP;
+            dx10Format = SurfaceFormat.HalfVector4;
+        }
         if (header.dwSize != HEADER_SIZE ||
             header.ddspf.dwSize != PFORMAT_SIZE)
             FLLog.Warning("DDS", "Bad DDS header, loading may fail.");
@@ -140,7 +164,7 @@ public static class DDS
             throw new Exception("3D textures not supported");
 
         if (CheckFlag(header.dwCaps2, DDSCAPS2_CUBEMAP))
-            return GetTextureCube(context, ref header, reader);
+            return GetTextureCube(context, ref header, reader, dx10Format);
 
         return GetTexture2D(context, ref header, reader);
     }
@@ -151,46 +175,51 @@ public static class DDS
         int w, h;
         var surface = LoadSurface(ref header, reader, out fmt, out w, out h);
         var tex = new Texture2D(context, w, h, surface.Length > 1, fmt);
+        try {
         for (var i = 0; i < surface.Length; i++)
             tex.SetData(i, null, surface[i], 0, surface[i].Length);
         return tex;
+        } catch { tex.Dispose(); throw; }
     }
 
-    private static TextureCube GetTextureCube(RenderContext context, ref DDS_HEADER header, BinaryReader reader)
+    private static TextureCube GetTextureCube(RenderContext context, ref DDS_HEADER header, BinaryReader reader,
+        SurfaceFormat? formatOverride = null)
     {
         SurfaceFormat fmt;
         int w, h;
-        var sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        var sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         var tex = new TextureCube(context, w, sfc.Length > 1, fmt);
+        try {
         //Positive X
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.PositiveX, i, null, sfc[i], 0, sfc[i].Length);
         //Negative
-        sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.NegativeX, i, null, sfc[i], 0, sfc[i].Length);
         //Positive Y
-        sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.PositiveY, i, null, sfc[i], 0, sfc[i].Length);
         //Negative Y
-        sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.NegativeY, i, null, sfc[i], 0, sfc[i].Length);
         //Positive Z
-        sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.PositiveZ, i, null, sfc[i], 0, sfc[i].Length);
         //Negative Z
-        sfc = LoadSurface(ref header, reader, out fmt, out w, out h);
+        sfc = LoadSurface(ref header, reader, out fmt, out w, out h, formatOverride);
         for (var i = 0; i < sfc.Length; i++)
             tex.SetData(CubeMapFace.NegativeZ, i, null, sfc[i], 0, sfc[i].Length);
         return tex;
+        } catch { tex.Dispose(); throw; }
     }
 
-    private static int GetSurfaceBytes(ref DDS_HEADER header, int width, int height)
+    private static int GetSurfaceBytes(ref DDS_HEADER header, int width, int height, SurfaceFormat format)
     {
-        switch (GetSurfaceFormat(ref header))
+        switch (format)
         {
             case SurfaceFormat.Rgtc1:
             case SurfaceFormat.Dxt1:
@@ -205,6 +234,8 @@ public static class DDS
                 return width * height * 2;
             case SurfaceFormat.Bgra8:
                 return width * height * 4;
+            case SurfaceFormat.HalfVector4:
+                return width * height * 8;
             case SurfaceFormat.R8:
                 return width * height;
             default:
@@ -276,7 +307,8 @@ public static class DDS
         throw new NotSupportedException("Pixel Format (FourCC " + header.ddspf.dwFourCC + ")");
     }
 
-    private static byte[][] LoadSurface(ref DDS_HEADER header, BinaryReader reader, out SurfaceFormat fmt, out int width, out int height)
+    private static byte[][] LoadSurface(ref DDS_HEADER header, BinaryReader reader, out SurfaceFormat fmt,
+        out int width, out int height, SurfaceFormat? formatOverride = null)
     {
         width = (int)header.dwWidth;
         height = (int)header.dwHeight;
@@ -285,11 +317,11 @@ public static class DDS
             CheckFlag(header.dwFlags, DDSD_MIPMAPCOUNT))
             mipMapCount = (int)header.dwMipMapCount;
         var sfc = new List<byte[]>();
-        fmt = GetSurfaceFormat(ref header);
+        fmt = formatOverride ?? GetSurfaceFormat(ref header);
         int w = width, h = height;
         for (var i = 0; i < mipMapCount; i++)
         {
-            var bytes = GetSurfaceBytes(ref header, w, h);
+            var bytes = GetSurfaceBytes(ref header, w, h, fmt);
             byte[] data;
             if (fmt == SurfaceFormat.Bgra8 && header.ddspf.dwRGBBitCount == 24)
             {
@@ -302,7 +334,11 @@ public static class DDS
                 }
             }
             else
+            {
                 data = reader.ReadBytes(bytes);
+                if (data.Length != bytes)
+                    throw new EndOfStreamException("DDS mip level is truncated");
+            }
             //If no alpha
             if (fmt == SurfaceFormat.Bgra8 && header.ddspf.dwABitMask == 0)
             {
@@ -311,19 +347,12 @@ public static class DDS
                     data[px + 3] = 255;
                 }
             }
-            //Swap channels if needed
-            // Bgra8 format should have dwRBitMask == 0xff0000. Implement other swaps
-            // if found.
-            /*if (fmt == SurfaceFormat.Bgra8 && header.ddspf.dwRBitMask == 0xff0000)
+            // Normalize standard RGBA/RGB source masks to the BGRA upload format.
+            if (fmt == SurfaceFormat.Bgra8 && header.ddspf.dwRBitMask == 0xff && header.ddspf.dwBBitMask == 0xff0000)
             {
                 for (var px = 0; px < bytes; px += 4)
-                {
-                    var g = data[px];
-                    var b = data[px + 2];
-                    data[px] = b;
-                    data[px + 2] = g;
-                }
-            }*/
+                    (data[px], data[px + 2]) = (data[px + 2], data[px]);
+            }
             sfc.Add(data);
 
             w /= 2;

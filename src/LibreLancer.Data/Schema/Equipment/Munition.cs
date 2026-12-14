@@ -12,6 +12,9 @@ public partial class Munition : AbstractEquipment
 {
     [Entry("const_effect")]
     public string? ConstEffect;
+    // Discovery keeps projectiles from arming inside the firing ship.
+    [Entry("owner_safe_time")]
+    public float OwnerSafeTime;
     [Entry("requires_ammo")]
     public bool RequiresAmmo;
     [Entry("hull_damage")]

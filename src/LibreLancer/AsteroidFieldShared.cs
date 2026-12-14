@@ -3,8 +3,10 @@
 // LICENSE, which is part of this source code package
 
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using LibreLancer.Data.GameData.World;
 
 namespace LibreLancer
 {
@@ -54,6 +56,120 @@ namespace LibreLancer
                 return true;
             }
             return false;
+        }
+
+        // A zone-level empty-cube frequency replaces the field value. Retail
+        // walks exclusion zones in load order: a matching unset frequency
+        // excludes the cube, while each later matching frequency replaces
+        // the prior value.
+        public static bool TryGetEmptyCubeFrequency(
+            Vector3 cubePos,
+            float fieldFrequency,
+            IReadOnlyList<AsteroidExclusionZone> exclusionZones,
+            out float emptyFrequency)
+        {
+            emptyFrequency = fieldFrequency;
+            foreach (var exclusion in exclusionZones)
+            {
+                if (!(exclusion.Zone?.ContainsPoint(cubePos) ?? false))
+                    continue;
+
+                if (exclusion.EmptyCubeFrequency is not float frequency || frequency < 0)
+                    return false;
+
+                emptyFrequency = frequency;
+            }
+            return true;
+        }
+
+        // Retail's asteroid-field loader sets the dynamic-exclusion distance
+        // limit to 10000. The manager compares it with the squared inward
+        // distance from a sphere/ellipsoid boundary.
+        public static bool IsDynamicAsteroidExcluded(
+            Vector3 position,
+            IReadOnlyList<AsteroidExclusionZone> exclusionZones)
+        {
+            const float MaxDynamicExclusionDistanceSquared = 10000f;
+            foreach (var exclusion in exclusionZones)
+            {
+                var zone = exclusion.Zone;
+                if (!exclusion.ExcludeDynamicAsteroids || zone == null ||
+                    zone.Shape is not (ShapeKind.Sphere or ShapeKind.Ellipsoid) ||
+                    !zone.ContainsPoint(position))
+                    continue;
+
+                var centerDistance = Vector3.Distance(position, zone.Position);
+                float boundaryDistance;
+                if (zone.Shape == ShapeKind.Sphere)
+                {
+                    boundaryDistance = zone.Size.X - centerDistance;
+                }
+                else
+                {
+                    var normalizedRadius = MathF.Sqrt(zone.ScaledDistance(position));
+                    if (normalizedRadius <= float.Epsilon)
+                        continue;
+                    var radialBoundary = centerDistance / normalizedRadius;
+                    boundaryDistance = radialBoundary - centerDistance;
+                }
+
+                if (boundaryDistance < 0)
+                    boundaryDistance = 0;
+                if (boundaryDistance * boundaryDistance <= MaxDynamicExclusionDistanceSquared)
+                    return true;
+            }
+
+            return false;
+        }
+
+        public static bool TryGetBillboardDensity(
+            Vector3 position,
+            float fieldDensity,
+            IReadOnlyList<AsteroidExclusionZone> exclusionZones,
+            out float density)
+        {
+            bool foundDensity = false;
+            density = fieldDensity;
+            foreach (var exclusion in exclusionZones)
+            {
+                if (!(exclusion.Zone?.ContainsPoint(position) ?? false))
+                    continue;
+
+                if (exclusion.ExcludeBillboards)
+                    return false;
+
+                if (!foundDensity && exclusion.BillboardDensity > 0)
+                {
+                    density = exclusion.BillboardDensity;
+                    foundDensity = true;
+                }
+            }
+
+            return true;
+        }
+
+        // Common asteroid cubes use the last matching nonnegative zone density.
+        // A negative density excludes the cube immediately, matching Retail's
+        // common-asteroid query. No matching zone keeps the field density.
+        public static bool TryGetCommonAsteroidDensity(
+            Vector3 position,
+            float fieldDensity,
+            IReadOnlyList<AsteroidExclusionZone> exclusionZones,
+            out float density)
+        {
+            density = fieldDensity;
+            foreach (var exclusion in exclusionZones)
+            {
+                if (!(exclusion.Zone?.ContainsPoint(position) ?? false))
+                    continue;
+
+                if (exclusion.BillboardDensity < 0)
+                    return false;
+
+                density = exclusion.BillboardDensity;
+            }
+
+            return true;
         }
 
         public static unsafe float PositionHash(Vector3 cubePos)

@@ -116,6 +116,25 @@ public sealed class NexusPackageFileProviderTests
     }
 
     [Fact]
+    public void ActiveSnapshotVersionMismatchReportsManifestAndResolvedPaths()
+    {
+        using var fixture = new Fixture();
+        fixture.WritePackage("asset.dat", [1, 2, 3]);
+        _ = fixture.Pack();
+        fixture.Activate(version: 2, manifestId: "renderer-qa");
+
+        var error = Assert.Throws<InvalidDataException>(
+            () => NexusPackageFileProvider.LoadActive(fixture.ApplicationDirectory));
+
+        Assert.Contains("manifest 'renderer-qa'", error.Message, StringComparison.Ordinal);
+        Assert.Contains("expected 2, archive 1", error.Message, StringComparison.Ordinal);
+        Assert.Contains(Path.Combine(fixture.ApplicationDirectory, "packages", "active.json"),
+            error.Message, StringComparison.Ordinal);
+        Assert.Contains(Path.Combine(fixture.ApplicationDirectory, "packages", "core.nap"),
+            error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ActiveSnapshotRejectsPackageHashMismatchAndPathTraversal()
     {
         using var fixture = new Fixture();
@@ -180,7 +199,8 @@ public sealed class NexusPackageFileProviderTests
             return output;
         }
 
-        public void Activate(string relativePackagePath = "core.nap")
+        public void Activate(string relativePackagePath = "core.nap", ulong? version = null,
+            string? manifestId = "test-manifest")
         {
             Directory.CreateDirectory(PackagesDirectory);
             var packagePath = Path.Combine(PackagesDirectory, relativePackagePath);
@@ -191,6 +211,7 @@ public sealed class NexusPackageFileProviderTests
             var active = new
             {
                 schemaVersion = 1,
+                manifestId,
                 packages = new[]
                 {
                     new
@@ -199,6 +220,7 @@ public sealed class NexusPackageFileProviderTests
                         path = relativePackagePath,
                         size = metadata.Exists ? metadata.Length : 1,
                         sha256 = hash,
+                        version,
                         required = true,
                         priority = 100,
                         mountOrder = 1,

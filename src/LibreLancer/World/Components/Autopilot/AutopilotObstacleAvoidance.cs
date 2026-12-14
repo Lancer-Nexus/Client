@@ -15,9 +15,17 @@ namespace LibreLancer.World.Components
 {
     internal sealed class AutopilotObstacleAvoidance
     {
+        internal const double RecheckInterval = 0.05;
+        internal const float TargetPointRecheckDistanceSquared = 100f * 100f;
+
         private StrafeControls avoidanceStrafe = StrafeControls.None;
         private Vector2 avoidanceVector = Vector2.Zero;
         private float avoidanceClearTimer = 0;
+        private double updateAccumulator;
+        private GameObject? cachedTargetObject;
+        private Vector3 cachedTargetPoint;
+        private bool hasCachedPlan;
+        private AvoidancePlan cachedPlan = AvoidancePlan.None;
         internal const float AvoidanceClearDelay = 1.0f;
 
         internal AutopilotAvoidanceTransferState CaptureTransferState() => new()
@@ -33,6 +41,11 @@ namespace LibreLancer.World.Components
             avoidanceStrafe = state.Strafe;
             avoidanceVector = state.Vector;
             avoidanceClearTimer = state.ClearTimer;
+            updateAccumulator = 0;
+            cachedTargetObject = null;
+            cachedTargetPoint = Vector3.Zero;
+            hasCachedPlan = false;
+            cachedPlan = AvoidancePlan.None;
         }
 
         internal readonly struct AvoidancePlan(bool active, StrafeControls strafe, Vector2 strafeVector)
@@ -45,6 +58,39 @@ namespace LibreLancer.World.Components
         }
 
         public AvoidancePlan GetPlan(
+            GameWorld world,
+            GameObject parent,
+            GameObject? targetObject,
+            Vector3 targetPoint,
+            float destinationRadius,
+            double time)
+        {
+            updateAccumulator += Math.Max(0, time);
+            var targetChanged = !ReferenceEquals(targetObject, cachedTargetObject);
+            var targetDistanceSquared = Vector3.DistanceSquared(targetPoint, cachedTargetPoint);
+            if (ShouldReusePlan(hasCachedPlan, targetChanged, targetDistanceSquared, updateAccumulator))
+            {
+                return cachedPlan;
+            }
+
+            var elapsed = updateAccumulator;
+            updateAccumulator = 0;
+            cachedTargetObject = targetObject;
+            cachedTargetPoint = targetPoint;
+            cachedPlan = ComputePlan(world, parent, targetObject, targetPoint, destinationRadius, elapsed);
+            hasCachedPlan = true;
+            return cachedPlan;
+        }
+
+        internal static bool ShouldReusePlan(
+            bool hasPlan,
+            bool targetChanged,
+            float targetDistanceSquared,
+            double elapsed) =>
+            hasPlan && !targetChanged && targetDistanceSquared <= TargetPointRecheckDistanceSquared &&
+            elapsed < RecheckInterval;
+
+        private AvoidancePlan ComputePlan(
             GameWorld world,
             GameObject parent,
             GameObject? targetObject,

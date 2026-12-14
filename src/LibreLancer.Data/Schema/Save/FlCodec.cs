@@ -4,6 +4,7 @@
 
 using System;
 using System.IO;
+using LibreLancer;
 
 namespace LibreLancer.Data.Schema.Save;
 
@@ -20,11 +21,17 @@ public static class FlCodec
         return input;
     }
 
-    public static byte[] ReadFile(string file) => DecodeBytes(File.ReadAllBytes(file));
+    public static byte[] ReadFile(string file)
+    {
+        using var input = SDLIOStream.OpenRead(file);
+        using var output = new MemoryStream();
+        input.CopyTo(output);
+        return DecodeBytes(output.ToArray());
+    }
 
     public static void WriteFile(byte[] bytes, string file)
     {
-        using var writer = new BinaryWriter(File.Create(file));
+        using var writer = new BinaryWriter(SDLIOStream.OpenWrite(file));
 
         writer.Write(FLS1);
         writer.Write(Crypt(bytes, 0, bytes.Length));

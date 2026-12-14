@@ -1,5 +1,5 @@
 import bpy
-
+from bpy.app.handlers import persistent
 
 class HardpointPanel(bpy.types.Panel):
     """Creates a Panel in the Object properties window"""
@@ -38,14 +38,73 @@ class HardpointPanel(bpy.types.Panel):
             row = layout.row()
             row.prop(obj, "axis")
 
+def get_hardpoint(self):
+    return bool(self.get("hardpoint", False))
+
+def set_hardpoint(self, value):
+    self["hardpoint"] = bool(value)
+
 def get_hptype(self):
-    if 'hptype' in self:
-        return 1 if self['hptype'] == 'rev' else 0
-    else:
-        return 0
+    value = self.get("hptype", "fix")
+    return 1 if value == "rev" else 0
 
 def set_hptype(self, value):
-    self['hptype'] = 'rev' if value == 1 else 'fix'
+    self["hptype"] = "rev" if value == 1 else "fix"
+
+def get_min(self):
+    return float(self.get("min", 0.0))
+
+def set_min(self, value):
+    self["min"] = float(value)
+
+def get_max(self):
+    return float(self.get("max", 0.0))
+
+def set_max(self, value):
+    self["max"] = float(value)
+
+def get_axis(self):
+    value = self.get("axis", (0.0, 1.0, 0.0))
+    return tuple(value)
+
+def set_axis(self, value):
+    self["axis"] = list(value)
+
+def register_hp_props():
+    bpy.types.Object.min = bpy.props.FloatProperty(name="Minimum", get=get_min, set=set_min)
+    bpy.types.Object.max = bpy.props.FloatProperty(name="Maximum", get=get_max, set=set_max)
+    bpy.types.Object.hardpoint = bpy.props.BoolProperty(name="Hardpoint", get=get_hardpoint, set=set_hardpoint)
+    bpy.types.Object.axis = bpy.props.FloatVectorProperty(name="Axis", default=(0.0, 1.0, 0.0), get=get_axis, set=set_axis)
+
+def register_and_correct_hardpoint_props():
+    names = ("hardpoint", "min", "max", "axis")
+
+    def remove_property(name):
+        if hasattr(bpy.types.Object, name):
+            bpy.props.RemoveProperty(bpy.types.Object, attr=name)
+
+    for name in names:
+        remove_property(name)
+
+    # Create properties with default system container storage
+    bpy.types.Object.min = bpy.props.FloatProperty(name="Minimum")
+    bpy.types.Object.max = bpy.props.FloatProperty(name="Maximum")
+    bpy.types.Object.hardpoint = bpy.props.BoolProperty(name="Hardpoint")
+    bpy.types.Object.axis = bpy.props.FloatVectorProperty(name="Axis")
+    # Clear them out
+    for obj in bpy.data.objects:
+        for name in names:
+            obj.property_unset(name)
+
+    for name in names:
+       remove_property(name)
+
+    # Setup correct properties
+    register_hp_props()
+
+@persistent
+def hardpoint_load_handler(_dummy):
+    register_and_correct_hardpoint_props()
 
 def register():
     bpy.types.Scene.hardpoint_prefix = bpy.props.StringProperty(name="Hardpoint Prefix", default="Hp")
@@ -63,10 +122,7 @@ def register():
     bpy.types.Scene.has_floor_pending = bpy.props.BoolProperty(default=False)
     bpy.types.Scene.place_done = bpy.props.BoolProperty(default=False)
     bpy.types.Scene.last_snap_type = bpy.props.StringProperty(default="none")
-    bpy.types.Object.min = bpy.props.FloatProperty(name="Minimum")
-    bpy.types.Object.max = bpy.props.FloatProperty(name="Maximum")
-    bpy.types.Object.hardpoint = bpy.props.BoolProperty(name="Hardpoint")
-    bpy.types.Object.axis = bpy.props.FloatVectorProperty(name="Axis", default=(0.0, 1.0, 0.0))
+    register_hp_props()
     bpy.types.Object.hptype = bpy.props.EnumProperty(
         items = [('fix', 'Fixed', '', '', 0),
                  ('rev', 'Revolute', '', '', 1)],
@@ -75,7 +131,8 @@ def register():
         set = set_hptype,
         get = get_hptype)
     bpy.utils.register_class(HardpointPanel)
-
+    if hardpoint_load_handler not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(hardpoint_load_handler)
 def unregister():
     bpy.utils.unregister_class(HardpointPanel)
 

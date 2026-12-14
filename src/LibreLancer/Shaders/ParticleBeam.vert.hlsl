@@ -25,6 +25,7 @@ struct Output
 {
     float2 texCoord : TEXCOORD0;
     float4 color : TEXCOORD1;
+    float viewDepth : TEXCOORD2;
     float4 position : SV_Position;
 };
 
@@ -58,6 +59,7 @@ Output main(int vertexID: SV_VertexID)
 
     Output output;
     output.position = mul(float4(position, 1.0), ViewProjection);
+    output.viewDepth = abs(mul(float4(position, 1.0), View).z);
     output.texCoord = uvs[uvIndex];
     output.color = particle.color;
     return output;

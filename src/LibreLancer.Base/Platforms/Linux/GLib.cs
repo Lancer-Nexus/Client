@@ -78,21 +78,16 @@ internal static unsafe class GLib
     [DllImport("libgio-2.0.so.0")]
     private static extern IntPtr g_file_get_uri(IntPtr file);
 
-    [DllImport("libgtk-3.so.0")]
-    public static extern bool gtk_events_pending();
-
-    [DllImport("libgtk-3.so.0")]
-    public static extern void gtk_main_iteration();
+    [DllImport("libglib-2.0.so.0")]
+    private static extern bool g_main_context_iteration(IntPtr context, bool mayBlock);
 
     public static MountInfo[] GetMounts()
     {
         var paths = new List<MountInfo>();
         paths.Add(new MountInfo("/", "/"));
-        //Fill mount information (need to run main loop)
-        //Get mount information
-        while (gtk_events_pending())
+        // Drain pending callbacks on the default GLib context without requiring GTK.
+        while (g_main_context_iteration(IntPtr.Zero, false))
         {
-            gtk_main_iteration();
         }
 
         var monitor = g_volume_monitor_get();
@@ -140,8 +135,7 @@ internal static unsafe class GLib
 
         public override void Poll()
         {
-            if(gtk_events_pending())
-                gtk_main_iteration();
+            g_main_context_iteration(IntPtr.Zero, false);
         }
 
         public override void Dispose()

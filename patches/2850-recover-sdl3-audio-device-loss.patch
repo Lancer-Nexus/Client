@@ -1,0 +1,309 @@
+diff --git a/docs/data-client-plan.md b/docs/data-client-plan.md
+index 03f6444..f0c13d6 100644
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -650,4 +650,7 @@ die Diagnose bestätigte in beiden Läufen die SDL3-Route.
+ `libasound.so.2` vorhanden sind. Der Systemausgang war beim Gerätelauf stumm,
+ deshalb fehlt der hörende Vergleich. Für vollständige Parität fehlen
+ Abnahme der räumlichen Abmischung und Playlistwechsel im echten Spiel,
+-Quellenpriorisierung, Gerätewechsel und Fehlerbehandlung. Siehe [SDL3 TODO](data-client-todo.md#sdl3-für-datenzugriffe-und-audio).
++Quellenpriorisierung sowie die Laufzeitabnahme von Gerätewechsel und
++Fehlerbehandlung. SDL3 versucht bei erkanntem Geräte- oder Streamverlust das
++Standardgerät wieder zu öffnen und aktive Streams neu zu binden. Siehe
++[SDL3 TODO](data-client-todo.md#sdl3-für-datenzugriffe-und-audio).
+diff --git a/docs/data-client-todo.md b/docs/data-client-todo.md
+index 0b30c2c..d94ca49 100644
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -523,9 +523,13 @@ dupliziert:
+   Looping, Crossfade, Stop und natürliches Streamende verwenden denselben
+   Lebenszyklus wie der OpenAL-Pfad. SDL3 wird in `auto` bevorzugt; OpenAL bleibt
+   bei verfügbaren Quellen Fallback.
++- [x] SDL3 prüft regelmäßig das Wiedergabegerät und die gebundenen Streams.
++  Bei erkanntem Verlust wird das Standardgerät erneut geöffnet und die aktiven
++  Streams werden daran gebunden; der aktuelle Build ist erfolgreich. Ein echter
++  Gerätewechsel im laufenden Spiel muss noch abgenommen werden.
+ - [ ] SDL3 schrittweise als vollständiges produktives Backend für `AudioManager`
+   integrieren. Für Playlistwechsel im echten Spiel, Quellenpriorisierung und
+-  Gerätewechsel/Verlust fehlt weiterhin Abnahme; die partielle Integration ist
++  Gerätewechsel/Verlust fehlt weiterhin Laufzeitabnahme; die partielle Integration ist
+   mit synthetischem PCM auf SDL-Dummy und SDL-ALSA/PipeWire ausgeführt. Der
+   Systemausgang war beim Hardwarelauf stummgeschaltet, daher steht der hörende
+   Vergleich weiter aus.
+diff --git a/patches/README.md b/patches/README.md
+index 48a8c6f..5eec0fd 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -784,3 +784,4 @@ jump-gate route.
+ | 2847 | Spatialize stereo one-shot effects through SDL3 |
+ | 2848 | Stream looping SFX through SDL3 in bounded chunks |
+ | 2849 | Stream music through SDL3 with decoder and crossfade support |
++| 2850 | Recover SDL3 audio playback after device loss |
+diff --git a/patches/series b/patches/series
+index c31f741..5f72296 100644
+--- a/patches/series
++++ b/patches/series
+@@ -692,3 +692,4 @@ client 2846-route-mono-spatial-one-shots-through-sdl3.patch
+ client 2847-spatialize-stereo-one-shots-through-sdl3.patch
+ client 2848-stream-looping-sfx-through-sdl3.patch
+ client 2849-stream-music-through-sdl3.patch
++client 2850-recover-sdl3-audio-device-loss.patch
+diff --git a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+index c2b3070..84d8854 100644
+--- a/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
++++ b/src/LibreLancer.Base/SDL/SDL3AudioSmoke.cs
+@@ -38,6 +38,15 @@ internal static unsafe partial class SDL3
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+     internal static partial IntPtr SDL3Audio_GetAudioDriver(int index);
+ 
++    [LibraryImport(nativeLibName, EntryPoint = "SDL_GetAudioDeviceFormat")]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial SDLBool SDL3Audio_GetAudioDeviceFormat(uint device, out SDL3AudioSpec spec,
++        out int sampleFrames);
++
++    [LibraryImport(nativeLibName, EntryPoint = "SDL_GetAudioStreamDevice")]
++    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
++    internal static partial uint SDL3Audio_GetAudioStreamDevice(IntPtr stream);
++
+     [LibraryImport(nativeLibName, EntryPoint = "SDL_ResumeAudioDevice")]
+     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+     internal static partial SDLBool SDL3Audio_ResumeAudioDevice(uint device);
+diff --git a/src/LibreLancer.Media/SDL3AudioDevice.cs b/src/LibreLancer.Media/SDL3AudioDevice.cs
+index 310fe66..eaa7df3 100644
+--- a/src/LibreLancer.Media/SDL3AudioDevice.cs
++++ b/src/LibreLancer.Media/SDL3AudioDevice.cs
+@@ -39,9 +39,12 @@ internal sealed class SDL3AudioDevice : IDisposable
+     private const int MinimumLoopQueuedBytes = 16384;
+     private const int MaximumLoopQueuedBytes = 262144;
+     private readonly Dictionary<SoundInstance, Voice> voices = new();
++    private readonly HashSet<IntPtr> streams = new();
+     private uint device;
+     private bool ownsAudioSubsystem;
+     private bool disposed;
++    private long nextDeviceHealthCheck;
++    private bool deviceWarningLogged;
+ 
+     private static string AudioDrivers()
+     {
+@@ -89,6 +92,20 @@ internal sealed class SDL3AudioDevice : IDisposable
+     public bool HasVoice(SoundInstance instance) => voices.ContainsKey(instance);
+     public uint DeviceId => device;
+ 
++    public bool BindStream(IntPtr stream)
++    {
++        if (device == 0 || disposed || !SDL3.SDL_BindAudioStream(device, stream))
++            return false;
++        streams.Add(stream);
++        return true;
++    }
++
++    public void UnbindStream(IntPtr stream)
++    {
++        if (streams.Remove(stream))
++            SDL3.SDL_UnbindAudioStream(stream);
++    }
++
+     public bool HasSpatialVoice(SoundInstance instance) =>
+         voices.TryGetValue(instance, out var voice) && voice.Spatial;
+ 
+@@ -154,12 +171,12 @@ internal sealed class SDL3AudioDevice : IDisposable
+         var rightBound = false;
+         try
+         {
+-            if (!SDL3.SDL_BindAudioStream(device, leftStream))
++            if (!BindStream(leftStream))
+                 throw new InvalidOperationException($"SDL3 left sound stream bind failed: {SDL3.SDL_GetError()}");
+             leftBound = true;
+             if (spatial)
+             {
+-                if (!SDL3.SDL_BindAudioStream(device, rightStream))
++                if (!BindStream(rightStream))
+                     throw new InvalidOperationException($"SDL3 right sound stream bind failed: {SDL3.SDL_GetError()}");
+                 rightBound = true;
+             }
+@@ -223,9 +240,9 @@ internal sealed class SDL3AudioDevice : IDisposable
+         {
+             FLLog.Warning("Audio", $"SDL3 sound playback setup failed: {exception.Message}");
+             if (rightBound)
+-                SDL3.SDL_UnbindAudioStream(rightStream);
++                UnbindStream(rightStream);
+             if (leftBound)
+-                SDL3.SDL_UnbindAudioStream(leftStream);
++                UnbindStream(leftStream);
+             if (rightStream != IntPtr.Zero)
+                 SDL3.SDL_DestroyAudioStream(rightStream);
+             SDL3.SDL_DestroyAudioStream(leftStream);
+@@ -240,6 +257,7 @@ internal sealed class SDL3AudioDevice : IDisposable
+ 
+     public unsafe void Update()
+     {
++        CheckDeviceHealth();
+         foreach (var pair in voices)
+         {
+             var voice = pair.Value;
+@@ -263,6 +281,99 @@ internal sealed class SDL3AudioDevice : IDisposable
+         }
+     }
+ 
++    private void CheckDeviceHealth()
++    {
++        var now = Environment.TickCount64;
++        if (now < nextDeviceHealthCheck || device == 0 || disposed)
++            return;
++        nextDeviceHealthCheck = now + 2000;
++
++        var healthy = SDL3.SDL3Audio_GetAudioDeviceFormat(device, out _, out _);
++        if (healthy)
++        {
++            foreach (var stream in streams)
++            {
++                if (SDL3.SDL3Audio_GetAudioStreamDevice(stream) != device)
++                {
++                    healthy = false;
++                    break;
++                }
++            }
++        }
++        if (healthy)
++        {
++            deviceWarningLogged = false;
++            return;
++        }
++
++        if (TryReopenDefaultDevice())
++        {
++            deviceWarningLogged = false;
++            return;
++        }
++        if (!deviceWarningLogged)
++            FLLog.Warning("Audio", $"SDL3 playback device is unavailable; retrying the system default: {SDL3.SDL_GetError()}");
++        deviceWarningLogged = true;
++    }
++
++    private bool TryReopenDefaultDevice()
++    {
++        var output = new SDL3AudioSpec
++        {
++            Format = SDL3AudioFormat.Float32,
++            Channels = 2,
++            Frequency = OutputFrequency
++        };
++        var replacement = SDL3.SDL_OpenAudioDevice(DefaultPlaybackDevice, ref output);
++        if (replacement == 0)
++            return false;
++
++        var previous = device;
++        foreach (var stream in streams)
++            SDL3.SDL_UnbindAudioStream(stream);
++
++        var rebound = new List<IntPtr>();
++        var success = true;
++        foreach (var stream in streams)
++        {
++            if (!SDL3.SDL_BindAudioStream(replacement, stream))
++            {
++                success = false;
++                break;
++            }
++            rebound.Add(stream);
++            if (!SDL3.SDL_ResumeAudioStreamDevice(stream))
++            {
++                success = false;
++                break;
++            }
++        }
++        if (success && SDL3.SDL3Audio_ResumeAudioDevice(replacement))
++        {
++            device = replacement;
++            SDL3.SDL3Audio_SetAudioDeviceGain(device, Math.Clamp(masterGain, 0, 1));
++            if (previous != 0)
++                SDL3.SDL_CloseAudioDevice(previous);
++            FLLog.Info("Audio", $"SDL3 playback recovered on the system default at {output.Frequency} Hz");
++            return true;
++        }
++
++        foreach (var stream in rebound)
++            SDL3.SDL_UnbindAudioStream(stream);
++        foreach (var stream in streams)
++        {
++            if (!SDL3.SDL_BindAudioStream(previous, stream))
++            {
++                FLLog.Error("Audio", "SDL3 failed to restore an audio stream to the previous device");
++                continue;
++            }
++            if (!SDL3.SDL_ResumeAudioStreamDevice(stream))
++                FLLog.Error("Audio", "SDL3 failed to resume an audio stream on the previous device");
++        }
++        SDL3.SDL_CloseAudioDevice(replacement);
++        return false;
++    }
++
+     private static int QueuedBytesForVoice(Voice voice)
+     {
+         var queued = SDL3.SDL_GetAudioStreamQueued(voice.LeftStream);
+@@ -403,18 +514,21 @@ internal sealed class SDL3AudioDevice : IDisposable
+ 
+     public void SetMasterGain(float gain)
+     {
+-        if (device != 0 && !SDL3.SDL3Audio_SetAudioDeviceGain(device, Math.Clamp(gain, 0, 1)))
++        masterGain = Math.Clamp(gain, 0, 1);
++        if (device != 0 && !SDL3.SDL3Audio_SetAudioDeviceGain(device, masterGain))
+             FLLog.Warning("Audio", $"SDL3 master gain update failed: {SDL3.SDL_GetError()}");
+     }
+ 
++    private float masterGain = 1;
++
+     public void Stop(SoundInstance instance)
+     {
+         if (!voices.Remove(instance, out var voice))
+             return;
+         instance.SDL3QueuedBytes = 0;
+-        SDL3.SDL_UnbindAudioStream(voice.LeftStream);
++        UnbindStream(voice.LeftStream);
+         if (voice.Spatial)
+-            SDL3.SDL_UnbindAudioStream(voice.RightStream);
++            UnbindStream(voice.RightStream);
+         SDL3.SDL_DestroyAudioStream(voice.LeftStream);
+         if (voice.Spatial)
+             SDL3.SDL_DestroyAudioStream(voice.RightStream);
+diff --git a/src/LibreLancer.Media/SDL3MusicStream.cs b/src/LibreLancer.Media/SDL3MusicStream.cs
+index dc62376..ea8c737 100644
+--- a/src/LibreLancer.Media/SDL3MusicStream.cs
++++ b/src/LibreLancer.Media/SDL3MusicStream.cs
+@@ -14,6 +14,7 @@ internal sealed class SDL3MusicStream : IMusicStream
+     private const int HighWaterBytes = 65536;
+     private const int LowWaterBytes = 32768;
+ 
++    private readonly SDL3AudioDevice owner;
+     private readonly StreamingSound sound;
+     private readonly byte[] buffer;
+     private readonly int blockAlign;
+@@ -39,6 +40,7 @@ internal sealed class SDL3MusicStream : IMusicStream
+ 
+     public SDL3MusicStream(SDL3AudioDevice device, StreamingSound sound)
+     {
++        owner = device;
+         this.sound = sound;
+         var (format, channels, sampleBytes) = sound.Format switch
+         {
+@@ -60,7 +62,7 @@ internal sealed class SDL3MusicStream : IMusicStream
+         stream = SDL3.SDL_CreateAudioStream(ref input, ref output);
+         if (stream == IntPtr.Zero)
+             throw new InvalidOperationException($"SDL3 music stream creation failed: {SDL3.SDL_GetError()}");
+-        if (!SDL3.SDL_BindAudioStream(device.DeviceId, stream))
++        if (!device.BindStream(stream))
+         {
+             var error = SDL3.SDL_GetError();
+             SDL3.SDL_DestroyAudioStream(stream);
+@@ -150,7 +152,10 @@ internal sealed class SDL3MusicStream : IMusicStream
+         playing = false;
+         if (stream != IntPtr.Zero)
+         {
+-            SDL3.SDL_UnbindAudioStream(stream);
++            // Device disposal may already have invalidated the binding.
++            // UnbindStream is idempotent and keeps the device's recovery list current.
++            // The device reference is retained for the whole track lifetime.
++            owner.UnbindStream(stream);
+             SDL3.SDL_DestroyAudioStream(stream);
+             stream = IntPtr.Zero;
+         }

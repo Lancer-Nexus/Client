@@ -1,0 +1,295 @@
+diff --git a/src/LibreLancer/Render/SunRenderer.cs b/src/LibreLancer/Render/SunRenderer.cs
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -38,6 +38,9 @@
+         private float lensGlowTargetAlpha;
+         private float lensFlareProbeVisibility = 1f;
+         private float lensFlareProbeTargetVisibility = 1f;
++        private readonly float[] lensFlareProbeHistory = new float[25];
++        private readonly bool[] lensFlareProbeTargets = new bool[25];
++        private readonly bool[] lensFlareProbeActive = new bool[25];
+         private float lensFlareZoneFade;
+         private float lensFlareZoneTargetFade;
+         private readonly Dictionary<string, SunLensFlareMaterial> lensFlareMaterials = new(StringComparer.OrdinalIgnoreCase);
+@@ -73,6 +76,7 @@
+ 		{
+ 			Sun = sun;
+             pos = Vector3.Zero;
++            Array.Fill(lensFlareProbeHistory, 1f);
+         }
+ 
+         private static void AddQuad(VertexBillboardColor2[] vx, ref int i, Vector3 pos, Vector2 size, float angle, Color4 c1, Color4 c2)
+@@ -128,12 +132,19 @@
+             return false;
+         }
+ 
+-        private static float GetProbeVisibility(ICamera camera, SystemRenderer sys,
+-            Vector4 sunClip, Vector2 sunNdc, float projectedSunRadius, int probeTier)
+-        {
++        private static void GetProbeVisibility(ICamera camera, SystemRenderer sys,
++            Vector4 sunClip, Vector2 sunNdc, float projectedSunRadius, int probeTier,
++            bool[] probeTargets, bool[] probeActive)
++        {
++            Array.Clear(probeTargets);
++            Array.Clear(probeActive);
+             var physics = sys.World.Physics;
+             if (physics == null || !Matrix4x4.Invert(camera.ViewProjection, out var inverseViewProjection))
+-                return 1f;
++            {
++                Array.Fill(probeTargets, true);
++                Array.Fill(probeActive, true);
++                return;
++            }
+ 
+             const int radialProbeCount = 12;
+             var detailTier = Math.Clamp(probeTier, 0, 5);
+@@ -154,6 +165,7 @@
+                              secondaryProbeCount;
+             var rays = new QuickList<RayQuery>(probeCount, physics.BufferPool);
+             var hitObjects = ArrayPool<PhysicsObject?>.Shared.Rent(probeCount);
++            Span<int> rayProbeIndices = stackalloc int[25];
+             try
+             {
+                 var probeRadiusNdc = new Vector2(
+@@ -196,11 +208,18 @@
+                     if (!float.IsFinite(distance) || distance <= 0.001f)
+                         continue;
+ 
++                    var rayIndex = rays.Count;
++                    rayProbeIndices[rayIndex] = probeIndex;
+                     rays.AllocateUnsafely() = new RayQuery(camera.Position, toSample / distance, distance);
++                    probeActive[probeIndex] = true;
+                 }
+ 
+                 if (rays.Count == 0)
+-                    return 1f;
++                {
++                    Array.Fill(probeTargets, true);
++                    Array.Fill(probeActive, true);
++                    return;
++                }
+ 
+                 PhysicsObject? ignoredBody = null;
+                 foreach (var obj in sys.World.Objects)
+@@ -213,13 +232,11 @@
+                 }
+ 
+                 physics.BatchedRaycast(ignoredBody, false, rays, hitObjects);
+-                var visible = 0;
+                 for (var i = 0; i < rays.Count; i++)
+                 {
+-                    if (!rays[i].Hit)
+-                        visible++;
+-                }
+-                return (float)visible / rays.Count;
++                    var probeIndex = rayProbeIndices[i];
++                    probeTargets[probeIndex] = !rays[i].Hit;
++                }
+             }
+             finally
+             {
+@@ -231,6 +248,41 @@
+         public override void Update(double elapsed, Transform3D transform)
+         {
+             pos = transform.Position;
++
++            var elapsedSecondsForProbes = double.IsFinite(elapsed) ? Math.Max(0, elapsed) : 0;
++            for (var i = 0; i < lensFlareProbeHistory.Length; i++)
++            {
++                if (!lensFlareProbeActive[i])
++                    continue;
++
++                var target = lensFlareProbeTargets[i] ? 1f : 0f;
++                var sampleFadeSeconds = target > lensFlareProbeHistory[i]
++                    ? Sun.LensGlowFadeInSeconds
++                    : Sun.LensGlowFadeOutSeconds;
++                if (!float.IsFinite(sampleFadeSeconds) || sampleFadeSeconds <= 0)
++                {
++                    lensFlareProbeHistory[i] = target;
++                    continue;
++                }
++
++                var step = (float)(elapsedSecondsForProbes / sampleFadeSeconds);
++                lensFlareProbeHistory[i] = target > lensFlareProbeHistory[i]
++                    ? Math.Min(lensFlareProbeHistory[i] + step, target)
++                    : Math.Max(lensFlareProbeHistory[i] - step, target);
++            }
++
++            var activeProbeCount = 0;
++            var probeVisibility = 0f;
++            for (var i = 0; i < lensFlareProbeHistory.Length; i++)
++            {
++                if (!lensFlareProbeActive[i])
++                    continue;
++                probeVisibility += lensFlareProbeHistory[i];
++                activeProbeCount++;
++            }
++            lensFlareProbeTargetVisibility = activeProbeCount > 0
++                ? probeVisibility / activeProbeCount
++                : 1f;
+ 
+             var fadeSeconds = lensGlowTargetAlpha > lensGlowAlpha
+                 ? Sun.LensGlowFadeInSeconds
+@@ -382,7 +434,8 @@
+             bufferIndex = vertices != null ? sys.QuadBuffer.DoVertices(vertices) : -1;
+             lensFlareDrawCalls.Clear();
+             lensFlareZoneTargetFade = 0;
+-            lensFlareProbeTargetVisibility = 1;
++            Array.Fill(lensFlareProbeTargets, true);
++            Array.Fill(lensFlareProbeActive, true);
+             if (bufferIndex != -1 && sys.Settings.RenderSunLensFlare &&
+                 Sun.LensFlareBeads.Count > 0 &&
+                 sys.FrameRenderWidth > 0 && sys.FrameRenderHeight > 0 &&
+@@ -402,8 +455,9 @@
+                 var detailMeasure = projectedSunRadius * 4f;
+                 var probeTier = detailMeasure >= 60 ? 5 : detailMeasure >= 40 ? 4 :
+                     detailMeasure >= 25 ? 3 : detailMeasure >= 15 ? 2 : detailMeasure >= 8 ? 1 : 0;
+-                lensFlareProbeTargetVisibility = GetProbeVisibility(
+-                    camera, sys, sunClip, sunNdc, projectedSunRadius, probeTier);
++                GetProbeVisibility(
++                    camera, sys, sunClip, sunNdc, projectedSunRadius, probeTier,
++                    lensFlareProbeTargets, lensFlareProbeActive);
+                 var worldPerPixelX = 2 * clipW /
+                                      (Math.Abs(projection.M11) * sys.FrameRenderWidth);
+                 var worldPerPixelY = 2 * clipW /
+diff --git a/src/LibreLancer.Data/GameData/Archetypes/Sun.cs b/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
+--- a/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
++++ b/src/LibreLancer.Data/GameData/Archetypes/Sun.cs
+@@ -22,8 +22,8 @@
+     public Color3f LensGlowColorInner;
+     public Color3f LensGlowColorOuter;
+     public float LensGlowRadiusScale;
+-    public float LensGlowFadeInSeconds;
+-    public float LensGlowFadeOutSeconds;
++    public float LensGlowFadeInSeconds = 0.25f;
++    public float LensGlowFadeOutSeconds = 0.25f;
+     public float LensFlareZoneFadeInSeconds = 2f;
+     public float LensFlareZoneFadeOutSeconds = 2f;
+     public float LensFlareVisibilityFadeInSeconds = 1f;
+diff --git a/src/LibreLancer.Data/GameItemDb.cs b/src/LibreLancer.Data/GameItemDb.cs
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -2550,14 +2550,17 @@
+             }
+ 
+             var lensGlow = GetLensGlow(star.LensGlow);
+-            if (lensGlow is not null && lensGlow.RadiusScale > 0)
+-            {
+-                s.LensGlowSprite = lensGlow.Shape;
+-                s.LensGlowColorInner = lensGlow.InnerColor;
+-                s.LensGlowColorOuter = lensGlow.OuterColor;
+-                s.LensGlowRadiusScale = lensGlow.RadiusScale;
++            if (lensGlow is not null)
++            {
+                 s.LensGlowFadeInSeconds = lensGlow.GlowFadeInSeconds;
+                 s.LensGlowFadeOutSeconds = lensGlow.GlowFadeOutSeconds;
++                if (lensGlow.RadiusScale > 0)
++                {
++                    s.LensGlowSprite = lensGlow.Shape;
++                    s.LensGlowColorInner = lensGlow.InnerColor;
++                    s.LensGlowColorOuter = lensGlow.OuterColor;
++                    s.LensGlowRadiusScale = lensGlow.RadiusScale;
++                }
+             }
+ 
+             var lensFlare = GetLensFlare(star.LensFlare);
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -13,7 +13,7 @@
+ | Metallic/Roughness | Ergänzende Karten sind in Materialauflösung und PBR-Shader eingebunden; DFM besitzt einen skinned PBR-Pfad. PBR berücksichtigt lineare Vertex-Tints und `Oc`-Materialopazität. Ein SDL_GPU-Pixeltest prüft jetzt zusätzlich die Alpha-Ausgabe des Produktions-PBR-Shaders mit Source-over-Blending. | Kartenwirkung ist asset- und materialabhängig. Transparenzsortierung, getönte/transparente Spielmaterialien, vollständige Asset-Abdeckung und systematische Spielabnahme fehlen noch. |
+ | Cubemaps / Reflexion | PBR bindet GGX-vorgefilterte Specular-Cubes und cosine-konvolvierte diffuse Irradiance. DDS-Cubemaps unterstützen zusätzlich lineare DX10-RGBA16F-Daten für HDR-Werte über 1. Die drei erzeugten Umwelt-Cubes und Metadaten liegen in `Data/NAP/Surface/` und `Data/SDK/fx/SurfaceMaps.ini`. | Ein NAP-only-LancerEdit-A/B lädt `envcube_sun` als `TextureCube`; im LI-Elite-Modellcrop ändern sich 13.492/99.000 Pixel, der Hintergrund bleibt pixelidentisch. Der Effekt ist subtil. Retail-Orientierung, Materialkalibrierung und Ingame-/Hardwareabnahme bleiben offen. Siehe [HDR-Cubemap-Laufzeittest](evidence/renderer/hdr-cubemap-live-ab-20261018/README.md). |
+ | Legacy-Environment-Maps | Bestehende Freelancer-Cubemap-Reflexionen lassen sich unabhängig vom PBR-IBL per Einstellung oder `--render-legacy-environment-maps=on|off` umschalten. Der Standard bleibt `on`, damit ältere Materialien ihr bisheriges Verhalten behalten. | Beide Startwerte laden bis ins Intro. Der gleiche Kamera-A/B-Bildvergleich fehlt noch; externe Bildschirmaufnahmen waren in der letzten Sitzung schwarz. |
+-| Sonnen-Lens-Flare | Retail-`[LensFlare]`-Profile werden in `Sun` übernommen und als bildschirmorientierte Beads mit Atlas-UVs und eigenem `render_sun_lens_flare`-Schalter gerendert. Die Bead-Reihenfolge, Radiusbegrenzung, Screen-Center-Positionierung und Center-Fade stammen aus `FUN_0050f850` der Retail-EXE. StarArch-`tex_shape`-Einträge werden jetzt im Renderer registriert, damit die Flare-Atlasformen auflösbar sind. | EW06 Sun2 zeigt im NAP-only Release-A/B den Flare bei eingeschaltetem Schalter und entfernt ihn bei ausgeschaltetem Schalter. Das bestätigt Daten- und Draw-Pfad, aber keine Retail-Pixelparität. Retail-Bildabgleich, Atlas-Ausrichtung, Blend-/Visibility-Kalibrierung und Geometrie-Occlusion bleiben offen. Siehe [Lens-Flare-Audit](evidence/renderer/lens-flare-retail-audit-20261020.md) und [Runtime-Toggle](evidence/renderer/lens-flare-runtime-toggle-20261025.md). |
++| Sonnen-Lens-Flare | Retail-`[LensFlare]`-Profile werden in `Sun` übernommen und als bildschirmorientierte Beads mit Atlas-UVs und eigenem `render_sun_lens_flare`-Schalter gerendert. Die Bead-Reihenfolge, Radiusbegrenzung, Screen-Center-Positionierung und Center-Fade stammen aus `FUN_0050f850` der Retail-EXE. StarArch-`tex_shape`-Einträge werden jetzt im Renderer registriert, damit die Flare-Atlasformen auflösbar sind. Die Sichtbarkeitshistorie wird pro Probe mit den konfigurierten Glow-Fade-Zeiten geglättet und danach separat mit den Stern-Intensitätszeiten aggregiert. | EW06 Sun2 zeigt im NAP-only Release-A/B den Flare bei eingeschaltetem Schalter und entfernt ihn bei ausgeschaltetem Schalter. Das bestätigt Daten- und Draw-Pfad, aber keine Retail-Pixelparität. Retail-Bildabgleich, Atlas-Ausrichtung, qualifizierte Mehrfach-Treffer, die exakte sekundäre Ringhistorie und die unbekannte Kameradetail-Einheit bleiben offen. Siehe [Lens-Flare-Audit](evidence/renderer/lens-flare-retail-audit-20261020.md), [Runtime-Toggle](evidence/renderer/lens-flare-runtime-toggle-20261025.md) und [Per-Probe-Sichtbarkeitshistorie](evidence/renderer/sun-lens-flare-per-probe-history-20261025.md). |
+ | HDR und Tonemapping | Linearisiertes Scene-Target, ACES-Tonemapping, linearisierte PBR-Albedo-/Licht-/Emissionswerte und exakte sRGB-Ausgabe im PBR-LDR-Pfad. System- und Nebel-Clearfarben werden ebenfalls vor dem HDR-Clear linearisiert; LDR bleibt unverändert. Ein Source-Audit hat alle 19 Ingame-Fragmentshader und den Postprocess-Ausgang geprüft; 2 Farbraum- und 21 Ambientlicht-Regressionstests bestehen. | Retail-Farbannahmen, visuelle Gleichheit zwischen Legacy/PBR, transparente Effekte, Fog und zusammengesetzte Ingame-Szenen brauchen weiterhin feste Bildvergleiche, Original-Client-Referenz und Hardware-GPU-Abnahme. HDR/LDR-Vergleiche: `docs/evidence/renderer/postprocess-four-mode-ab-20261017/` und der same-session-Hi02-Lauf `docs/evidence/renderer/hdr-ldr-hi02-live-ab-20261018/`; letzterer zeigt in dieser Legacy-Szene nur geringe Pixelabweichung und ersetzt keine Material-/Emissions-Referenz. Shaderaudit: `docs/evidence/renderer/hdr-shader-color-contract-audit-20261018.md`; Clear-Farbvertrag: `docs/evidence/renderer/hdr-clear-color-contract-20261018.md`. |
+ | Bloom | HDR-Extraktion mittelt jetzt ein vollständiges 4×4-Quellfenster in Viertelauflösung; aufrundende Zielmaße behalten Randpixel bei ungeraden Fenstergrößen. Basis-, mittlere und breite Blur-Stufen sowie Schwelle, Radius, Auflösung und Kernel sind konfigurierbar. | Die Extraktion beseitigt das bisherige Unterabtasten der zentralen vier Texel. Der Code führt alle drei Stufen aus. NAP-only M01A-Läufe am 19.10. vergleichen Bloom ein/aus und schalten in einem dritten Lauf zusätzlich Partikeleffekte aus. Der große Ring verschwindet mit den Explosionspartikeln; NAP-Fuse- und ALE-Daten verknüpfen ihn mit dem `planetflare`-Flashbang der Freeport-7-Explosion und grenzen ihn von Bloom ab. Die bewegten Frames sind nicht pixelgenau, die einzelne Flashbang-Instanz bleibt offen. Siehe [`NAP M01A Bloom-/Partikelmatrix`](evidence/renderer/nap-full-runtime-20261019/README.md). GPU-Kosten bleiben offen. |
+ | Partikelpfad | `ParticleBuffer.RemoveAt` verschiebt beim Entfernen die kürzere Seite des Ringpuffers und bewahrt dabei die Reihenfolge. Basic-, orientierte, rechteckige und Perp-Partikel überspringen jetzt CPU-Arbeit für Alpha-Werte bis `ParticleEffectPool.MinimumVisibleAlpha`; bei Perp-Partikeln wird zuerst die akkumulierte Orientierung aktualisiert. | `AddParticle` verwirft dieselben Alpha-Werte, daher ändern sich weder sichtbare Geometrie noch Blend-Reihenfolge. Wie häufig der Fall auftritt und welchen Framezeitgewinn er bringt, ist noch nicht gemessen. Beam-Punkte bleiben unverändert, da ihr Entfernen die Beam-Topologie verändern könnte. |
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 572 Client patches and two native patches. Each
++The active series contains 574 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -508,3 +508,4 @@
+ | 2590 | Register StarArch flare texture shapes and verify the EW06 lens-flare toggle at runtime |
+ | 2591 | Document Retail sun-probe projection cutoff and shared detail input |
+ | 2592 | Correct renderer plan to mark UI, depth-of-field and cutscene blur as unimplemented |
++| 2593 | Smooth sun lens-flare visibility with per-probe Retail fade state |
+diff --git a/docs/evidence/renderer/sun-lens-flare-per-probe-history-20261025.md b/docs/evidence/renderer/sun-lens-flare-per-probe-history-20261025.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sun-lens-flare-per-probe-history-20261025.md
+@@ -0,0 +1,61 @@
++# Sun lens flare per-probe visibility history — 2026-10-25
++
++## Retail evidence
++
++The existing Retail `Freelancer.exe` exports show separate visibility state for
++13 primary probes and 12 secondary probes in `FUN_0050d300` and
++`FUN_00511ca0`. The constructor initializes those sample values to `1.0` and
++sets the two glow-fade fields at offsets `+0x2e8` and `+0x2ec` to `0.25`.
++The Retail loader maps those fields to `glow_fade_in_seconds` and
++`glow_fade_out_seconds`. The caller advances sample values using elapsed time
++divided by those respective profile fields, separately from the final
++`intensity_fade_in/out` scalar stage.
++
++The sample arrays use a different profile path from the final scalar fade. The
++previous Client path queried the currently selected probes and averaged their
++immediate hit results, then applied only the star's intensity fade to that
++aggregate. It could not retain distinct visibility histories for individual
++probes.
++
++## Client reconstruction
++
++`SunRenderer` now retains 25 visibility values, matching the Retail's maximum
++sample count: center, 12 primary-ring samples, and 12 secondary-ring samples.
++Each ray result becomes that sample's visibility target. On the next renderer
++update, the sample moves toward its target using the parsed
++`glow_fade_in_seconds` or `glow_fade_out_seconds`; absent values use the Retail
++constructor default of 0.25 seconds. The current tier's active sample histories
++are averaged after each history update and feed the existing star
++`intensity_fade_in/out` stage, preserving the separate aggregate smoothing
++stage. If no probe query runs for a frame, the samples target visible so stale
++occlusion state does not persist while the sun is offscreen or the query is
++unavailable. LensGlow fade values are copied even when that profile has no
++visible sprite radius, because the probe history also uses them.
++
++## Limits
++
++This reconstructs the per-sample temporal state shape and its observed profile
++inputs. The Client still approximates Retail's camera detail field with a
++projected-sun-radius proxy and treats every allowed nearest ray hit as an
++occluder; Retail qualifies multiple collision candidates using projected
++object bounds. The Client also raycasts selected secondary-ring positions
++directly; the exact Retail relationship between secondary-ring history and
++primary samples is not fully established. No Retail runtime comparison was
++performed because the isolated Retail profile remains at its EULA dialog.
++These remaining differences prevent a claim of full lens-flare parity.
++
++Static evidence is the existing local Ghidra export of `FUN_0050d300`,
++`FUN_0050da20`, and `FUN_00511ca0` for the unchanged shipped Retail executable,
++under `/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-25-sun-probe-callback/`.
++No new binary analysis was performed for this change.
++
++## NAP Release smoke
++
++The updated Release `lancer.dll`, `LibreLancer.dll`, and `LibreLancer.Data.dll`
++were run against the verified NAP EW06 Sun2 save with the flare setting on and
++off. Both launches reached the space scene and completed 1280×720 readback;
++the cropped on/off comparison retained 8,127 pixels above RGB magnitude 2 and
++1,019 above magnitude 12. The capture has no nearby occluders, so it confirms
++build/data integration and the draw toggle but does not exercise per-probe
++occlusion transitions. Package manifests, hashes, and limits are recorded in
++[`NAP per-probe history smoke`](../../../../Data/NAP/QA/lens-flare-per-probe-history-20261025/README.md).
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -576,1 +576,2 @@
+ client 2592-document-unimplemented-non-bloom-blur-paths.patch
++client 2593-smooth-sun-lens-flare-visibility-per-probe.patch

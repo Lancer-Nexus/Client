@@ -22,7 +22,12 @@ public class CndLaunchComplete : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Ship", undoBuffer, () => ref Data.Ship);
+        if (Controls.BeginEditorTable("OnLaunchCompleteFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Ship, lookups.Ships);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

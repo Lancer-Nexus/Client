@@ -1,0 +1,163 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
+@@ -0,0 +1,56 @@
++using System;
++using System.Collections.Generic;
++using System.Linq;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Maps a shader's original uniform-buffer bindings to SDL_GPU push slots.</summary>
++internal sealed class SDL3GpuUniformBindingMap
++{
++    public const uint VertexUniformSet = 1;
++    public const uint FragmentUniformSet = 3;
++    private const uint MaxUniformSlotsPerStage = 4;
++    private readonly Dictionary<uint, uint> bindingToSlot;
++
++    private SDL3GpuUniformBindingMap(Dictionary<uint, uint> bindingToSlot) =>
++        this.bindingToSlot = bindingToSlot;
++
++    public static SDL3GpuUniformBindingMap Create(SDL3GpuCompiledStage stage, uint descriptorSet)
++    {
++        if (stage.BindingRemaps == null)
++            throw new ArgumentException("Shader binding map is null.", nameof(stage));
++        if (descriptorSet is not (VertexUniformSet or FragmentUniformSet))
++            throw new ArgumentOutOfRangeException(nameof(descriptorSet), descriptorSet,
++                "SDL_GPU uniform buffers must use the vertex or fragment uniform descriptor set.");
++
++        var bindings = stage.BindingRemaps
++            .Where(x => x.DescriptorSet == descriptorSet)
++            .ToArray();
++        if ((uint)bindings.Length != stage.UniformBuffers)
++            throw new InvalidOperationException(
++                $"Shader declares {stage.UniformBuffers} uniform buffers but has {bindings.Length} bindings in descriptor set {descriptorSet}.");
++        if (bindings.Length > MaxUniformSlotsPerStage)
++            throw new InvalidOperationException(
++                $"Shader requires {bindings.Length} uniform slots; SDL_GPU supports at most {MaxUniformSlotsPerStage} per stage.");
++
++        var map = new Dictionary<uint, uint>(bindings.Length);
++        var slots = new HashSet<uint>();
++        foreach (var binding in bindings)
++        {
++            if (binding.SdlBinding >= MaxUniformSlotsPerStage || !slots.Add(binding.SdlBinding))
++                throw new InvalidOperationException("Shader uniform bindings do not map to unique SDL_GPU push slots.");
++            if (!map.TryAdd(binding.OriginalBinding, binding.SdlBinding))
++                throw new InvalidOperationException("Shader contains duplicate original uniform-buffer bindings.");
++        }
++
++        for (uint slot = 0; slot < (uint)bindings.Length; slot++)
++            if (!slots.Contains(slot))
++                throw new InvalidOperationException("Shader uniform push slots are not compact from zero.");
++
++        return new SDL3GpuUniformBindingMap(map);
++    }
++
++    public uint GetSlot(uint originalBinding) => bindingToSlot.TryGetValue(originalBinding, out var slot)
++        ? slot
++        : throw new KeyNotFoundException($"Shader has no uniform buffer with original binding {originalBinding}.");
++}
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-uniform-binding-map-smoke-20261031.md
+@@ -0,0 +1,25 @@
++# SDL_GPU uniform binding map smoke (2026-10-31)
++
++Patch 2746 maps original HLSL uniform-buffer bindings to compact SDL_GPU push
++slots for the supported production PBR shader variants. The PBR diagnostic
++prints the resolved maps while creating the shaders, then performs its normal
++draw and readback checks.
++
++Command:
++
++```sh
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++```
++
++Mesa/Vulkan resolved the vertex bindings `0->0, 1->1, 4->2`. The standard
++fragment variant resolved `2->0, 3->1, 6->2`; the shadow variant added
++`7->3`. The SDL_GPU smoke passed its synthetic FVF3 draw, production PBR HDR
++and LDR readbacks, shadow checks, and deferred resource-retirement fence.
++
++The Release build succeeded across 22 projects with 0 errors and 169 warnings.
++The binding map rejects noncompact or duplicate slots and shader stages that
++require more than SDL_GPU's four push-uniform slots. Other shaders can still be
++parsed for catalog audits; shaders above that limit need block aggregation or
++another upload design before they can run in the SDL_GPU backend. This smoke
++does not route the live game renderer through SDL_GPU or validate NAP assets.
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -1666,6 +1666,10 @@
+         var program = SDL3GpuShaderProgramReader.Parse(bundle.GetShader(index));
+         var vertex = program.Vertex;
+         var fragment = program.Fragment;
++        var vertexUniformBindings = SDL3GpuUniformBindingMap.Create(vertex,
++            SDL3GpuUniformBindingMap.VertexUniformSet);
++        var fragmentUniformBindings = SDL3GpuUniformBindingMap.Create(fragment,
++            SDL3GpuUniformBindingMap.FragmentUniformSet);
+         var expectedSamplers = (features & (1u << 7)) != 0
+             ? 1
+             : 3 + BitOperations.PopCount(features & 7) + ((features & (1u << 8)) != 0 ? 1 : 0);
+@@ -1681,6 +1685,8 @@
+             var fragmentHandle = CreateSpirvShader(device, fragment, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_FRAGMENT);
+             Console.WriteLine($"Loaded production PBR variant {features}: vertex UBOs={vertex.UniformBuffers}, " +
+                               $"fragment UBOs={fragment.UniformBuffers}, fragment samplers={fragment.Samplers}; " +
++                              $"vertex uniform slots={string.Join(',', vertex.BindingRemaps.Where(x => x.DescriptorSet == SDL3GpuUniformBindingMap.VertexUniformSet).Select(x => $"{x.OriginalBinding}->{vertexUniformBindings.GetSlot(x.OriginalBinding)}"))}; " +
++                              $"fragment uniform slots={string.Join(',', fragment.BindingRemaps.Where(x => x.DescriptorSet == SDL3GpuUniformBindingMap.FragmentUniformSet).Select(x => $"{x.OriginalBinding}->{fragmentUniformBindings.GetSlot(x.OriginalBinding)}"))}; " +
+                               $"fragment binding map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}"))}.");
+             var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2).ToArray();
+             if (samplerBindings.Length != fragment.Samplers)
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1702,3 +1702,8 @@
+ Hardware-GPU-Abnahme oder Retail-Bildparität. Die gepackten Eingaben lagen
+ ausschließlich unter `Data/NAP/`; der große Staging-Baum wurde nach dem Packen
+ entfernt. Details und Hashes: [Retail-NAP-Renderer-Laufzeitsmoke](evidence/renderer/retail-nap-renderer-runtime-smoke-20261031.md).
++
++
++## SDL_GPU uniform binding bridge (2026-10-31)
++
++Patch 2746 adds a resolver from each shader stage’s original uniform-buffer binding to its compact SDL_GPU push slot. The production PBR probe uses it to validate the vertex/fragment descriptor-set contract, slot uniqueness and contiguity, and SDL_GPU’s four-slot limit. Shader catalog parsing remains available for shaders that exceed this backend limit. This makes the metadata usable by a future live adapter; the current game renderer remains OpenGL and the SDL_GPU smoke still packs diagnostic payloads explicitly. See [SDL_GPU render-context contract audit](evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -24,8 +24,8 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Uniform payload packing, storage-buffer updates, render targets and public backend interfaces remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` now validates push-slot indices against reflected stage counts and the SDL limit. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Uniform payload packing and reflected binding resolution are mapped; storage-buffer updates, render targets and public backend interfaces remain. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings to compact push slots in the production PBR probe and rejects gaps, duplicates, or unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+@@ -55,5 +55,7 @@
+ 
+ The upload, swapchain, production PBR diagnostic and synthetic Vulkan results
+ are recorded in [the SDL_GPU window-binding smoke](sdl-gpu-window-binding-smoke-20261031.md).
++The reflected uniform-binding resolver is exercised by the [uniform binding
++map smoke](sdl-gpu-uniform-binding-map-smoke-20261031.md).
+ This audit is a source-contract review, not evidence of live-client SDL_GPU
+ rendering or a complete backend implementation.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 582 Client entries, five Protocol patches and two
++The active series contains 583 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -680,3 +680,4 @@
+ | 2743 | Own typed SDL_GPU buffers through their queue completion fences |
+ | 2744 | Track compressed DDS mip chains as owned SDL_GPU textures |
+ | 2745 | Validate SDL_GPU uniform pushes against reflected shader slots |
++| 2746 | Map reflected SDL_GPU uniform bindings to push slots |
+--- a/patches/series
++++ b/patches/series
+@@ -588,3 +588,4 @@
+ client 2743-own-sdl-gpu-buffers.patch
+ client 2744-track-sdl-gpu-dds-textures.patch
+ client 2745-validate-sdl-gpu-uniform-pushes.patch
++client 2746-map-sdl-gpu-uniform-bindings.patch

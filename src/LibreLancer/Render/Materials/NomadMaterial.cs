@@ -44,6 +44,16 @@ namespace LibreLancer.Render.Materials
 
         public override bool DisableCull => true;
 
+        internal static (string Sampler, SamplerFlags Flags) ResolveGradientSampler(
+            string? btSampler, SamplerFlags btFlags, string? ntSampler, SamplerFlags ntFlags)
+        {
+            if (!string.IsNullOrWhiteSpace(btSampler))
+                return (btSampler, btFlags);
+            if (!string.IsNullOrWhiteSpace(ntSampler))
+                return (ntSampler, ntFlags);
+            return ("NomadRGB1_NomadAlpha1", ntFlags);
+        }
+
         public override void Use(RenderContext rstate, IVertexType vertextype, ref Lighting lights, int userData)
 		{
 			rstate.BlendMode = BlendMode.Normal;
@@ -55,10 +65,9 @@ namespace LibreLancer.Render.Materials
             // Dc unused in shader rn (investigate)
 			// Dt
 			BindTexture(rstate, 0, DtSampler, 0, DtFlags);
-			// Nt
-			BindTexture(rstate, 1, NtSampler ?? "NomadRGB1_NomadAlpha1", 1, NtFlags);
-			// Bt
-            // not implemented
+			// The legacy Nomad shader samples its facing gradient from BT.
+			var gradient = ResolveGradientSampler(BtSampler, BtFlags, NtSampler, NtFlags);
+			BindTexture(rstate, 1, gradient.Sampler, 1, gradient.Flags);
             // materialanim needs check for impl?
             rstate.Shader = shader;
         }

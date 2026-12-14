@@ -319,6 +319,7 @@ namespace LibreLancer.Render
         private void DrawCommands(RenderContext rs, int start, int count)
         {
             rs.Shader = shaderBasic;
+            var cullEnabled = rs.Cull;
             rs.Cull = false;
 
             rs.BlendMode = rendat[datindex].BlendMode;
@@ -332,12 +333,18 @@ namespace LibreLancer.Render
             rs.Textures[0] = rendat[datindex].Texture;
             rs.Samplers[0] = new SamplerState(rs.PreferredFilterLevel, WrapMode.ClampToEdge, WrapMode.ClampToEdge);
             var depthEnabled = rs.DepthEnabled;
-            if (!rendat[datindex].DepthTest)
-                rs.DepthEnabled = false;
-            vboBasic.Draw(PrimitiveTypes.TriangleList, 0, start, count / 3);
-            rs.DepthEnabled = depthEnabled;
-            rs.Cull = true;
-            lastDatHash = -1;
+            try
+            {
+                if (!rendat[datindex].DepthTest)
+                    rs.DepthEnabled = false;
+                vboBasic.Draw(PrimitiveTypes.TriangleList, 0, start, count / 3);
+            }
+            finally
+            {
+                rs.DepthEnabled = depthEnabled;
+                rs.Cull = cullEnabled;
+                lastDatHash = -1;
+            }
         }
 
         private bool _frameStart = true;

@@ -126,7 +126,7 @@ namespace LibreLancer.Interface
                     return textureFile;
                 }
 
-                var f = ImageLib.Generic.TextureFromStream(ResourceManager.GLWindow.RenderContext,
+                var f = ImageLib.Generic.TextureFromStream(ResourceManager.RenderWindow.RenderContext,
                     FileSystem.Open(file));
 
                 if (f is Texture2D t2d)

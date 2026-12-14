@@ -9,6 +9,7 @@ namespace LibreLancer.Render
 {
 	public class DynamicLight
 	{
+		public string? SourceNickname;
 		public int LightGroup = 0;
 		public bool Active = true;
 		public RenderLight Light;

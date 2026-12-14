@@ -25,8 +25,13 @@ public sealed class ActCloak : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Target, lookups.Ships);
-        Controls.CheckboxUndo("Cloak", undoBuffer, () => ref Data.Cloaked);
+        if (Controls.BeginEditorTable("", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Target, lookups.Ships);
+            Controls.CheckboxUndo("Cloak", undoBuffer, () => ref Data.Cloaked);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

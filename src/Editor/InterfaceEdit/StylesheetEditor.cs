@@ -29,7 +29,7 @@ public class StylesheetEditor : SaveableTab
         textEditor = new ColorTextEdit();
         uiContext = context;
         path = Path.Combine(xmlFolder, "stylesheet.xml");
-        textEditor.SetText(File.ReadAllText(path));
+        textEditor.SetText(SDLIOStream.ReadAllText(path));
         this.xml = xml;
         TextChanged();
     }
@@ -38,7 +38,7 @@ public class StylesheetEditor : SaveableTab
     {
         if (validXml)
         {
-            File.WriteAllText(path, textEditor.GetText());
+            SDLIOStream.WriteAllText(path, textEditor.GetText());
             uiContext.Stylesheet = currentStylesheet;
         }
         else

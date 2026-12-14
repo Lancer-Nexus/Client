@@ -1,9 +1,11 @@
-// MIT License - Copyright (c) Callum McGing
+﻿// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
 using System;
 using System.Collections.Generic;
+using LibreLancer.Data.GameData;
+using LibreLancer.Fx;
 using LibreLancer.Net.Protocol;
 using LibreLancer.Render;
 using LibreLancer.Resources;
@@ -35,7 +37,7 @@ namespace LibreLancer.Client.Components
             if (fx.Sound is not null && world.Sounds is not null)
             {
                 var sound = world.Sounds.GetInstance(fx.Sound.Nickname, 0, -1, -1,
-                    Parent?.WorldTransform.Position);
+                    Parent?.Transform.Position);
                 sound?.Play();
             }
 
@@ -48,7 +50,7 @@ namespace LibreLancer.Client.Components
 
             if (effect.Hardpoints.Length == 0)
             {
-                var fxobj = new ParticleEffectRenderer(pfx) { Index = renIndex++ };
+                var fxobj = CreateEffectRenderer(pfx, fx);
                 Parent?.ExtraRenderers.Add(fxobj);
                 spawned.Add(effect.ID, [fxobj]);
                 return;
@@ -64,11 +66,21 @@ namespace LibreLancer.Client.Components
                     continue;
                 }
 
-                var fxobj = new ParticleEffectRenderer(pfx) {Index = renIndex++, Attachment = hp};
+                var fxobj = CreateEffectRenderer(pfx, fx);
+                fxobj.Attachment = hp;
                 Parent?.ExtraRenderers.Add(fxobj);
                 attachedRenderers.Add(fxobj);
             }
             spawned[effect.ID] = attachedRenderers;
+        }
+
+        private ParticleEffectRenderer CreateEffectRenderer(ParticleEffect effect, ResolvedFx resolved)
+        {
+            var renderer = new ParticleEffectRenderer(effect) { Index = renIndex++ };
+            renderer.LightGroup = Parent?.RenderComponent?.LightGroup ?? 0;
+            renderer.SetEffectLight(resolved.DynamicLightAnimation, resolved.LightRadius,
+                resolved.LightTimeScale);
+            return renderer;
         }
 
         public void UpdateEffects(SpawnedEffect[] fx, GameWorld world)

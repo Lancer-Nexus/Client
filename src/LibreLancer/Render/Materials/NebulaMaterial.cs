@@ -35,7 +35,9 @@ namespace LibreLancer.Render.Materials
             // fragment shader you multiply tex sampler rgb by vertex color and alpha the same (that is should texture have alpha of its own, sometimes they may as well)
 			rstate.BlendMode = BlendMode.Additive;
 			var shader = GetShader(vertextype);
-            shader.SetUniformBlock(3, ref Dc);
+			var diffuse = new Color4(Dc.R * OpacityMultiplier, Dc.G * OpacityMultiplier,
+				Dc.B * OpacityMultiplier, Dc.A * OpacityMultiplier);
+			shader.SetUniformBlock(3, ref diffuse);
 			SetWorld(shader);
 			// Dt
 			BindTexture (rstate, 0, DtSampler, 0, DtFlags);

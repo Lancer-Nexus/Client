@@ -25,12 +25,14 @@ public class AsteroidField : IDataEquatable<AsteroidField>
     public List<StaticAsteroid>? Cube;
     //Billboards
     public int BillboardCount;
+    public float BillboardDensity = 1.0f;
     public float BillboardDistance;
     public float BillboardFadePercentage;
     public string? BillboardShape;
     public Vector2 BillboardSize;
     public Color3f BillboardTint;
     public AsteroidBand? Band;
+    public List<AsteroidBand> ExclusionBands = [];
 
     public List<DynamicAsteroids> DynamicAsteroids = [];
     public List<AsteroidExclusionZone> ExclusionZones = [];
@@ -52,7 +54,8 @@ public class AsteroidField : IDataEquatable<AsteroidField>
         o.Zone = Zone == null
             ? null
             : newZones!.GetValueOrDefault(Zone.Nickname);
-        o.Band = Band?.Clone();
+        o.Band = Band?.Clone(newZones);
+        o.ExclusionBands = ExclusionBands.Select(x => x.Clone(newZones)).ToList();
         o.CubeRotation = CubeRotation?.Clone();
         o.Cube = Cube.CloneCopy();
         o.ExclusionZones = ExclusionZones.Select(x => x.Clone(newZones)).ToList();
@@ -74,12 +77,14 @@ public class AsteroidField : IDataEquatable<AsteroidField>
         CubeRotation == other.CubeRotation &&
         DataEquality.ListEquals(Cube, other.Cube) &&
         BillboardCount == other.BillboardCount &&
+        BillboardDensity == other.BillboardDensity &&
         BillboardDistance == other.BillboardDistance &&
         BillboardFadePercentage == other.BillboardFadePercentage &&
         DataEquality.IdEquals(BillboardShape, other.BillboardShape) &&
         BillboardSize == other.BillboardSize &&
         BillboardTint == other.BillboardTint &&
         DataEquality.ObjectEquals(Band, other.Band) &&
+        DataEquality.ListEquals(ExclusionBands, other.ExclusionBands) &&
         DataEquality.ListEquals(DynamicAsteroids, other.DynamicAsteroids) &&
         DataEquality.ListEquals(ExclusionZones, other.ExclusionZones) &&
         DataEquality.ObjectEquals(FieldLoot, other.FieldLoot) &&

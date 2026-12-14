@@ -8,6 +8,11 @@ struct VSInput
     [[vk::location(3)]] float2 uv: TEXCOORD0;
 };
 
+cbuffer SmaaOrientation : register(b4, UNIFORM_SPACE)
+{
+    float4 Orientation;
+}
+
 struct VSOutput
 {
     float4 svPosition : SV_POSITION;
@@ -18,7 +23,7 @@ struct VSOutput
 VSOutput main(VSInput input) {
     VSOutput output;
     output.svPosition = float4(input.position, 1);
-    output.texcoord = input.uv;
+    output.texcoord = float2(input.uv.x, Orientation.x > 0.5 ? 1.0 - input.uv.y : input.uv.y);
     SMAAEdgeDetectionVS(output.texcoord, output.offset);
     return output;
 }

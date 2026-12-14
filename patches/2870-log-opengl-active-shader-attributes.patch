@@ -1,0 +1,92 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GL.Functions.cs
+@@ -18,6 +18,8 @@
+     private static delegate* unmanaged<int,int,int*,void> _glGetBufferParameteriv;
+     private static delegate* unmanaged<int,IntPtr,IntPtr,IntPtr,void> _glGetBufferSubData;
+     private static delegate* unmanaged<uint,int,int*,void> _glGetVertexAttribiv;
++    private static delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void> _glGetActiveAttrib;
++    private static delegate* unmanaged<uint,byte*,int> _glGetAttribLocation;
+     private static delegate* unmanaged<uint,uint,int,byte*,void> _glPushDebugGroup;
+     private static delegate* unmanaged<void> _glPopDebugGroup;
+     public static bool RenderDocMaterialMarkersEnabled { get; private set; }
+@@ -132,6 +134,8 @@
+         _glGetBufferParameteriv = (delegate* unmanaged<int,int,int*,void>)getProcAddress("glGetBufferParameteriv");
+         _glGetBufferSubData = (delegate* unmanaged<int,IntPtr,IntPtr,IntPtr,void>)getProcAddress("glGetBufferSubData");
+         _glGetVertexAttribiv = (delegate* unmanaged<uint,int,int*,void>)getProcAddress("glGetVertexAttribiv");
++        _glGetActiveAttrib = (delegate* unmanaged<uint,uint,int,int*,int*,int*,byte*,void>)getProcAddress("glGetActiveAttrib");
++        _glGetAttribLocation = (delegate* unmanaged<uint,byte*,int>)getProcAddress("glGetAttribLocation");
+         var pushDebugGroup = getProcAddress("glPushDebugGroup");
+         if (pushDebugGroup == IntPtr.Zero) pushDebugGroup = getProcAddress("glPushDebugGroupKHR");
+         var popDebugGroup = getProcAddress("glPopDebugGroup");
+@@ -177,6 +181,23 @@
+         ErrorCheck();
+     }
+ 
++    public static (string Name, int Size, int Type, int Location) GetActiveAttrib(uint program, uint index)
++    {
++        int length, size, type;
++        byte* name = stackalloc byte[256];
++        _glGetActiveAttrib(program, index, 256, &length, &size, &type, name);
++        ErrorCheck();
++        var attributeName = Encoding.UTF8.GetString(new ReadOnlySpan<byte>(name, length));
++        Span<byte> nameBuffer = stackalloc byte[256];
++        using var utf8 = new UTF8ZHelper(nameBuffer, attributeName);
++        fixed (byte* namePtr = utf8.ToUTF8Z())
++        {
++            var location = _glGetAttribLocation(program, namePtr);
++            ErrorCheck();
++            return (attributeName, size, type, location);
++        }
++    }
++
+     private static GlDebugProcKHR DebugCallback = DebugCallbackHandler;
+ 
+     private static void DebugCallbackHandler(int source, int type, uint id, int severity, int length, IntPtr message,
+diff --git a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/OpenGL/GLVertexBuffer.cs
+@@ -132,10 +132,19 @@
+             GL.GetIntegerv(0x8B8D, out var currentProgram); // GL_CURRENT_PROGRAM
+             var currentProgramLinked = -1;
+             var currentProgramAttachedShaders = -1;
++            var shaderAttributes = new StringBuilder();
+             if (currentProgram > 0)
+             {
+                 GL.GetProgramiv((uint)currentProgram, GL.GL_LINK_STATUS, out currentProgramLinked);
+                 GL.GetProgramiv((uint)currentProgram, 0x8B85, out currentProgramAttachedShaders); // GL_ATTACHED_SHADERS
++                GL.GetProgramiv((uint)currentProgram, 0x8B89, out var activeAttributeCount); // GL_ACTIVE_ATTRIBUTES
++                for (uint i = 0; i < activeAttributeCount && i < 32; i++)
++                {
++                    var attribute = GL.GetActiveAttrib((uint)currentProgram, i);
++                    if (shaderAttributes.Length > 0) shaderAttributes.Append(';');
++                    shaderAttributes.Append(attribute.Name).Append('@').Append(attribute.Location)
++                        .Append(':').Append(attribute.Size).Append('x').Append(attribute.Type);
++                }
+             }
+             GL.GetIntegerv(0x8E24, out var transformFeedbackActive); // GL_TRANSFORM_FEEDBACK_ACTIVE
+             GL.GetIntegerv(0x8E23, out var transformFeedbackPaused); // GL_TRANSFORM_FEEDBACK_PAUSED
+@@ -205,6 +214,7 @@
+             FLLog.Error("GL", $"Indexed draw failed ({e.Message}); vao={VAO}, boundVao={boundVao}; " +
+                 $"elementBuffer={requestedElementBuffer}, boundElementBuffer={boundElementBuffer}; " +
+                 $"currentProgram={currentProgram}, linked={currentProgramLinked}, attachedShaders={currentProgramAttachedShaders}, " +
++                $"shaderAttributes=[{shaderAttributes}]; " +
+                 $"transformFeedbackActive={transformFeedbackActive}, transformFeedbackPaused={transformFeedbackPaused}; " +
+                 $"attributes=[{vertexAttributes}]; " +
+                 $"startIndex={startIndex}, indexCount={indexElementCount}, allocatedIndices={glElements?.IndexCount ?? 0}, " +
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -805,3 +805,4 @@
+ | 2867 | Log the render material when an OpenGL draw fails |
+ | 2868 | Allow a diagnostic OpenGL BaseVertex fallback run |
+ | 2869 | Log complete OpenGL vertex attributes and geometry mode on draw failure |
++| 2870 | Log active shader attributes on OpenGL draw failure |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -713,3 +713,4 @@
+ client 2867-log-failed-draw-material.patch
+ client 2868-opengl-basevertex-diagnostic-fallback.patch
+ client 2869-log-opengl-attribute-and-program-state.patch
++client 2870-log-opengl-active-shader-attributes.patch

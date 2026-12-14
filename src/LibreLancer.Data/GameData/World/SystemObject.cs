@@ -2,8 +2,12 @@
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
+using System;
 using System.Numerics;
+using System.Collections.Generic;
+using LibreLancer.Data;
 using LibreLancer.Data.GameData.Archetypes;
+using LibreLancer.Data.Schema.Effects;
 
 namespace LibreLancer.Data.GameData.World;
 
@@ -39,8 +43,33 @@ public class SystemObject : NicknameItem
     public string? Voice;
     public string[]? SpaceCostume;
     public string? JumpEffect;
+    public JumpGateEffect? JumpEffectData;
+    public GateTunnel? GateTunnelData;
     public string? RingZone;
     public string? RingFile;
+    public Zone? RingBounds;
+    public Color4 RingColor = Color4.White;
+    public float RingOpacity = 0.7f;
+    public float RingInnerEdge = 0.1f;
+    public float RingOuterEdge = 0.3f;
+    public int RingSegments = 64;
+    public TextureShape? RingTextureShape;
+    public TextureShape? RingDetailTextureShape;
+    public string[] RingTextureLibraries = [];
+    public Dictionary<string, TextureShape> RingTextureShapes = new(StringComparer.OrdinalIgnoreCase);
+    public Vector2 RingDetailTile = Vector2.One;
+    public Vector2? RingFadeRange;
+    public float RingTransitionDistance;
+    public int RingPuffCount;
+    public int RingPuffRadius;
+    public int RingPuffMaxDistance;
+    public Color3f RingPuffColorA;
+    public Color3f RingPuffColorB;
+    public float RingPuffMaxAlpha = 1;
+    public List<string> RingPuffShapes = [];
+    public int[] RingPuffWeights = [];
+    public float RingPuffDrift;
+    public Vector2 RingPuffNearFade;
 
     //Editor only
     public string? Comment;

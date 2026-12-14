@@ -22,19 +22,16 @@ namespace LibreLancer.Interface
 
         private ChatSource.DisplayMessage[] GetMessageIds()
         {
-            lock (Chat.Messages)
+            var messages = Chat.GetRecentMessages(16);
+            List<ChatSource.DisplayMessage> ids = [];
+
+            for (int i = messages.Length - 1; i >= 0; i--)
             {
-                List<ChatSource.DisplayMessage> ids = [];
-
-                for (int i = Chat.Messages.Count - 1; i >= 0 && (i >= Chat.Messages.Count - 16); i--)
-                {
-                    var msg = Chat.Messages[i];
-                    if (msg.TimeAlive <= 0) continue;
-                    ids.Add(msg);
-                }
-
-                return ids.ToArray();
+                var msg = messages[i];
+                ids.Add(msg);
             }
+
+            return ids.ToArray();
         }
 
         private bool IdChanged(ChatSource.DisplayMessage[] src)
@@ -52,10 +49,6 @@ namespace LibreLancer.Interface
         public override void Update(UiContext context, double delta)
         {
             base.Update(context, delta);
-            for (int i = Chat.Messages.Count - 1; i >= 0 && (i >= Chat.Messages.Count - 16); i--)
-            {
-                Chat.Messages[i].TimeAlive -= (float)delta;
-            }
         }
 
         public override void Render(UiContext context, double delta, DrawList2D drawList)

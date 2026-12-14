@@ -6,17 +6,28 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using LibreLancer.Thorn;
 
 namespace LibreLancer.Thn
 {
     /// <summary>
-    /// Constant speed path using Catmull-Rom interpolation between points
+    /// Constant speed path using Uniform Catmull-Rom interpolation between points, and Squad interpolation for Quaternions
     /// </summary>
     public class MotionPath
     {
         private const int OPEN = 1;
         private const int CLOSED = 0;
+
+        private const int LengthSamples = 17;
+        private const int LengthIntervals = LengthSamples - 1;
+
+        [InlineArray(LengthSamples)]
+        private struct ArcLengthTable
+        {
+            private float element0;
+        }
+
 
         private static Dictionary<string, object> env = new()
         {
@@ -49,6 +60,13 @@ namespace LibreLancer.Thn
         private Quaternion startQuat, endQuat;
         private Quaternion[] curveQuats = [];
         private bool curve = false;
+        private CubicPolynomial[] segments = [];
+        private float[] segmentLengths = [];
+
+
+
+        private ArcLengthTable[] arcLengths;
+        private float totalLength;
 
         public MotionPath(string pathdescriptor)
         {
@@ -94,9 +112,13 @@ namespace LibreLancer.Thn
             }
 
             startPoint = points[0];
-            endPoint = points[points.Count - 1];
-            startQuat = quaternions[0];
-            endQuat = quaternions[quaternions.Count - 1];
+            endPoint = loop ? startPoint : points[points.Count - 1];
+
+            if (HasOrientation)
+            {
+                startQuat = quaternions[0];
+                endQuat = quaternions[quaternions.Count - 1];
+            }
 
             //
             if (curve)
@@ -105,9 +127,7 @@ namespace LibreLancer.Thn
             }
         }
 
-        private CubicPolynomial[] segments = [];
-        private float[] segmentLengths = [];
-        private float[] lengthPercents = [];
+
 
         private void BuildSegments(List<Vector3> srcPoints)
         {
@@ -122,37 +142,93 @@ namespace LibreLancer.Thn
             }
             else
             {
-                var first = (2 * srcPoints[0]) - srcPoints[1];
-                var last = (2 * srcPoints[srcPoints.Count - 1]) - (srcPoints[srcPoints.Count - 2]);
-                ps.Add(first);
+                ps.Add(srcPoints[0]);
                 ps.AddRange(srcPoints);
-                ps.Add(last);
+                ps.Add(srcPoints[^1]);
             }
 
             var sg = new List<CubicPolynomial>();
 
             for (int i = 1; i < ps.Count - 2; i++)
             {
-                sg.Add(CRCentripedal(ps[i - 1], ps[i], ps[i + 1], ps[i + 2]));
+                sg.Add(UniformCatmullRom(ps[i - 1], ps[i], ps[i + 1], ps[i + 2]));
             }
 
             segments = sg.ToArray();
             segmentLengths = new float[segments.Length];
-            lengthPercents = new float[segments.Length];
-            float totalLength = 0;
+            arcLengths = new ArcLengthTable[segments.Length];
 
             for (int i = 0; i < segments.Length; i++)
             {
-                var len = segments[i].ApproximateLength(100);
-                segmentLengths[i] = len;
-                totalLength += len;
+                Vector3 prev = segments[i].ValueAt(0);
+
+                for (int j = 1; j < LengthSamples; j++)
+                {
+                    float t = (float)j / (LengthSamples - 1);
+                    Vector3 pos = segments[i].ValueAt(t);
+
+                    arcLengths[i][j] =
+                        arcLengths[i][j - 1] + Vector3.Distance(prev, pos);
+
+                    prev = pos;
+                }
+
+                segmentLengths[i] = arcLengths[i][LengthSamples - 1];
+                totalLength += segmentLengths[i];
             }
 
-            for (int i = 0; i < segments.Length; i++)
-            {
-                lengthPercents[i] = segmentLengths[i] / totalLength;
-            }
         }
+
+        private void GetSegmentParameter(
+            float t,
+            out int segmentIndex,
+            out float segmentT)
+        {
+            float distance = t * totalLength;
+            float segmentStart = 0;
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                float segmentEnd = segmentStart + segmentLengths[i];
+
+                if (distance <= segmentEnd || i == segments.Length - 1)
+                {
+                    float localDistance = distance - segmentStart;
+                    var lengths = arcLengths[i];
+                    int low = 0;
+                    int bit = LengthIntervals >> 1;
+
+                    while (bit > 0)
+                    {
+                        int mid = low + bit;
+
+                        if (mid < LengthIntervals && lengths[mid] < localDistance)
+                            low = mid;
+
+                        bit >>= 1;
+                    }
+
+                    int index = low;
+
+                    float d0 = lengths[index];
+                    float d1 = lengths[index + 1];
+
+                    float fraction = d1 > d0
+                        ? (localDistance - d0) / (d1 - d0)
+                        : 0;
+
+                    segmentIndex = i;
+                    segmentT = (index + fraction) / LengthIntervals;
+
+                    return;
+                }
+
+                segmentStart = segmentEnd;
+            }
+
+            throw new Exception("Something has gone horribly wrong in MotionPath");
+        }
+
 
         public Vector3 GetPosition(float t)
         {
@@ -161,126 +237,102 @@ namespace LibreLancer.Thn
 
             if (!curve)
             {
-                float dist = Vector3.Distance(startPoint, endPoint);
-                var direction = (endPoint - startPoint).Normalized();
-                return startPoint + (direction * (dist * t));
+                return Vector3.Lerp(startPoint, endPoint, t);
             }
-            else
-            {
-                float seg0 = 0;
 
-                for (int i = 0; i < segments.Length; i++)
-                {
-                    if (t <= seg0 + lengthPercents[i])
-                    {
-                        var t2 = (t - seg0) / lengthPercents[i];
-                        return segments[i].ValueAt(t2);
-                    }
-                    else
-                        seg0 += lengthPercents[i];
-                }
+            GetSegmentParameter(t, out int segment, out float segmentT);
 
-                throw new Exception("Something has gone horribly wrong in MotionPath");
-            }
+            return segments[segment].ValueAt(segmentT);
         }
 
         public Vector3 GetDirection(float t, bool reverse = false)
         {
             if (!curve)
             {
-                if (reverse)
-                    return (endPoint - startPoint).Normalized();
-                return (startPoint - endPoint).Normalized();
+                var direction = (endPoint - startPoint).Normalized();
+                return reverse ? direction : -direction;
             }
 
             t = MathHelper.Clamp(t, 0, 1);
 
-            if (reverse)
-            {
-                if (t <= 0.0025f)
-                {
-                    return (GetPosition(0.0025f) - GetPosition(0)).Normalized();
-                }
+            GetSegmentParameter(t, out int segment, out float segmentT);
 
-                return (GetPosition(t) - GetPosition(t - 0.0025f)).Normalized();
-            }
+            var tangent = segments[segment].TangentAt(segmentT).Normalized();
 
-            if (t >= 0.9925f)
-            {
-                return (GetPosition(0.9925f) - GetPosition(1)).Normalized();
-            }
-
-            return (GetPosition(t) - GetPosition(t + 0.0025f)).Normalized();
+            return reverse ? tangent : -tangent;
         }
 
         public Quaternion GetOrientation(float t)
         {
             if (!HasOrientation)
                 throw new NotSupportedException();
+
             if (t <= 0) return startQuat;
             if (t >= 1) return endQuat;
 
-            if (curve)
+            if (!curve)
+                return Quaternion.Slerp(startQuat, endQuat, t);
+
+            GetSegmentParameter(t, out int segment, out float segmentT);
+
+            int count = loop ? curveQuats.Length - 1 : curveQuats.Length;
+
+            Quaternion GetQuat(int index)
             {
-                float seg0 = 0;
-
-                for (int i = 0; i < segments.Length; i++)
+                if (loop)
                 {
-                    if (t <= seg0 + lengthPercents[i])
-                    {
-                        var t2 = (t - seg0) / lengthPercents[i];
-                        return Quaternion.Slerp(curveQuats[i], curveQuats[i + 1], t2);
-                    }
-
-                    seg0 += lengthPercents[i];
+                    index %= count;
+                    if (index < 0)
+                        index += count;
+                }
+                else
+                {
+                    index = Math.Clamp(index, 0, count - 1);
                 }
 
-                throw new Exception("Something has gone horribly wrong in MotionPath");
+                return curveQuats[index];
             }
-            else
-            {
-                return Quaternion.Slerp(startQuat, endQuat, t);
-            }
+
+            Quaternion q0 = GetQuat(segment - 1);
+            Quaternion q1 = GetQuat(segment);
+            Quaternion q2 = GetQuat(segment + 1);
+            Quaternion q3 = GetQuat(segment + 2);
+
+            QuaternionEx.SquadSetup(
+                q0, q1, q2, q3,
+                out var a,
+                out var b,
+                out var c
+            );
+
+            float samplePosition = segmentT * LengthIntervals;
+
+            int sampleIndex = Math.Min(
+                (int)samplePosition,
+                LengthIntervals - 1
+            );
+
+            float fraction = samplePosition - sampleIndex;
+
+            float t0 = (float)sampleIndex / LengthIntervals;
+            float t1 = (float)(sampleIndex + 1) / LengthIntervals;
+
+            var qa = QuaternionEx.Squad(q1, a, b, c, t0);
+            var qb = QuaternionEx.Squad(q1, a, b, c, t1);
+
+            return Quaternion.Slerp(qa, qb, fraction);
         }
 
-        private static CubicPolynomial CRCentripedal(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float tau = 0.5f)
+        private static CubicPolynomial UniformCatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3)
         {
-            float dt0 = (float) Math.Pow((p0 - p1).LengthSquared(), tau);
-            float dt1 = (float) Math.Pow((p1 - p2).LengthSquared(), tau);
-            float dt2 = (float) Math.Pow((p2 - p3).LengthSquared(), tau);
-
-            // safety check for repeated points
-            if (dt1 < 1e-4f)
-            {
-                dt1 = 1.0f;
-            }
-
-            if (dt0 < 1e-4f)
-            {
-                dt0 = dt1;
-            }
-
-            if (dt2 < 1e-4f)
-            {
-                dt2 = dt1;
-            }
-
-            return CreateNonUniformCatmullRom(p0, p1, p2, p3, dt0, dt1, dt2);
+            return CubicPolynomial.Create(
+                p1,
+                (p2 - p0) / 2.0f,
+                p2,
+                (p3 - p1) / 2.0f
+            );
         }
 
-        private static CubicPolynomial CreateNonUniformCatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3,
-            float dt0, float dt1, float dt2)
-        {
-            // compute tangents when parameterized in [t1,t2]
-            Vector3 t1 = (p1 - p0) / dt0 - (p2 - p1) / (dt0 + dt1) + (p2 - p1) / dt1;
-            Vector3 t2 = (p2 - p1) / dt1 - (p3 - p1) / (dt1 + dt2) + (p3 - p2) / dt2;
-
-            // rescale tangents for parametrization in [0,1]
-            t1 *= dt1;
-            t2 *= dt1;
-
-            return CubicPolynomial.Create(p1, t1, p2, t2);
-        }
 
         private struct CubicPolynomial
         {
@@ -304,24 +356,10 @@ namespace LibreLancer.Thn
                 return c0 + c1 * normalizedTime + c2 * t2 + c3 * t3;
             }
 
-            public float ApproximateLength(float distance, float sampleRate = 10f)
+            public Vector3 TangentAt(float normalizedTime)
             {
-                // we do 100 samples per unit of straight line distance:
-                float detail = distance * sampleRate;
-                float increment = 1.0f / detail;
-                float dist = 0f;
-                Vector3 prev = ValueAt(0);
-                float t = 0.0f;
-
-                for (int i = 0; i < detail; i++)
-                {
-                    t += increment;
-                    Vector3 to = ValueAt(t);
-                    dist += Vector3.Distance(prev, to);
-                    prev = to;
-                }
-
-                return dist;
+                float t2 = normalizedTime * normalizedTime;
+                return c1 + 2.0f * c2 * normalizedTime + 3.0f * c3 * t2;
             }
 
             public static CubicPolynomial Create(Vector3 x0, Vector3 t0, Vector3 x1, Vector3 t1)

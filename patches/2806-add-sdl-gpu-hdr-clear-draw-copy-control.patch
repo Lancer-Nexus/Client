@@ -1,0 +1,131 @@
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -563,6 +563,8 @@
+         var fvfPbrTextureControl = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_PBR_TEXTURE_CONTROL") == "1";
+         var copyFixtureTextureControl = !skinnedDfm &&
+                                         Environment.GetEnvironmentVariable("LANCER_SDL_GPU_COPY_TEXTURE_CONTROL") == "1";
++        var hdrClearSourceControl = !skinnedDfm && realVmeshVertices == null &&
++                                    Environment.GetEnvironmentVariable("LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL") == "1";
+         if (realVmeshVertices != null || skinnedDfm)
+             realVmeshCoverageTriangle = RequireCoverageTriangle(realVmeshCoverageTriangle);
+         if ((testPbrSpotlight || testPbrAlphaShadow) && (realVmeshVertices != null || skinnedDfm))
+@@ -998,7 +1000,9 @@
+             colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
+             {
+                 texture = hdrSceneTexture,
+-                clear_color = new SDL3.SDL_FColor { r = 0.08f, g = 0.32f, b = 0.62f, a = 1.0f },
++                clear_color = hdrClearSourceControl
++                    ? new SDL3.SDL_FColor { r = 1.6f, g = 1.2f, b = 1.774f, a = 1.0f }
++                    : new SDL3.SDL_FColor { r = 0.08f, g = 0.32f, b = 0.62f, a = 1.0f },
+                 load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
+                 store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
+             };
+@@ -1030,7 +1034,7 @@
+                 sampler = normalSampler
+             };
+             SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
+-            if (!skinnedDfm)
++            if (!skinnedDfm && !hdrClearSourceControl)
+             {
+                 SDL3.SDL_DrawGPUIndexedPrimitives(renderPass,
+                     realVmeshVertices == null ? 3u : realVmeshIndexCount, 1, 1,
+@@ -1049,6 +1053,8 @@
+             }
+             SDL3.SDL_EndGPURenderPass(renderPass);
+             renderPass = IntPtr.Zero;
++            if (hdrClearSourceControl)
++                Console.WriteLine("HDR clear-source control skipped geometry while retaining the RGBA16F clear, copy pass, and readback path.");
+ 
+             colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
+             {
+diff --git a/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+--- a/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md
+@@ -7,14 +7,18 @@
+ substantially brighter ACES-mapped result. A temporary raw-sample shader
+ diagnostic returned `(20,82,158,255)`, matching the HDR target's clear color
+ `(0.08,0.32,0.62)` instead of its rendered center. The production shader was
+-restored after this diagnostic.
++restored after this diagnostic. A subsequent clear-versus-geometry A/B narrows
++the issue: sampling a bright RGBA16F clear through the same copy pass succeeds,
++while the geometry-written source fails. See
++[HDR target clear/draw A/B](sdl-gpu-hdr-copy-ab-20261101.md).
+ 
+ The investigation also found overlapping CPU readback ranges: the 8-byte
+ RGBA16F sample occupied offsets 40–47 while the RGBA8 fixture probe started at
+ 44. The fixture probe now starts at offset 48, and the corrected HDR value above
+ was captured after that fix. This repaired the diagnostic data but did not fix
+ the render-target-to-sampler result. The remaining issue is isolated to the
+-HDR-target sampling transition or its source binding; no fix is claimed.
++HDR-target sampling transition, source draw, or sampling coordinates; no fix is
++claimed.
+ 
+ Commands:
+ 
+diff --git a/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md b/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md
+@@ -0,0 +1,31 @@
++# SDL_GPU HDR target clear/draw A/B (2026-11-01)
++
++The asset-free SDL_GPU/Vulkan smoke now has a clear-only source control. It
++keeps the same RGBA16F target, copy pipeline, sampler binding and readback, but
++clears the source to `(1.6,1.2,1.774,1.0)` and skips the source geometry draw.
++
++| Source mode | HDR source center | Copy output center | Result |
++|---|---:|---:|---|
++| Clear only (`LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL=1`) | `(1.600,1.199,1.773,1.000)` | `(226,214,230,255)` | Pass |
++| Production smoke geometry | `(1.600,1.199,1.774,1.000)` | `(23,118,174,255)` | Fails expected `(226,214,230,255)` |
++
++The clear-only run proves the RGBA16F sample, combined descriptor, copy shader,
++ACES conversion and readback work in this setup. The failure depends on the
++rendered source content or its interaction with the next sampling pass. This
++does not yet identify whether the source draw, render-pass transition, or
++sample coordinates cause it. The earlier raw-sample experiment read the low
++clear color instead of the drawn center; the production copy shader has been
++restored.
++
++Commands:
++
++```sh
++LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL=1 \
++  LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-smoke
++```
++
++The clear-only command exits successfully. The ordinary command reproduces the
++center mismatch. Both runs use synthetic data and no NAP archive.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1865,3 +1865,10 @@
+ remaining failure to the HDR render-target sampling transition or source
+ binding, without claiming a renderer fix. See
+ [SDL_GPU HDR copy probe](evidence/renderer/sdl-gpu-hdr-copy-probe-20261101.md).
++Patch 2806 adds a `LANCER_SDL_GPU_HDR_CLEAR_SOURCE_CONTROL` A/B branch to the
++synthetic smoke. A bright RGBA16F clear samples and tone-maps correctly through
++the existing copy pass; the same expected center fails when written by the
++source geometry. The finding narrows the outstanding defect to the source draw
++or its interaction with the next sample pass. It does not establish a Vulkan
++barrier defect or a renderer fix. See
++[HDR target clear/draw A/B](evidence/renderer/sdl-gpu-hdr-copy-ab-20261101.md).
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -740,3 +740,4 @@
+ | 2803 | Record Steam Runtime SDL_GPU MSAA and swapchain-blit smoke |
+ | 2804 | Validate live SDL_GPU context presentation and screenshot readback |
+ | 2805 | Fix SDL_GPU HDR copy smoke readback probe overlap |
++| 2806 | Add SDL_GPU HDR clear-versus-draw copy control |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -648,3 +648,4 @@
+ client 2803-record-steam-runtime-sdl-gpu-msaa-smoke.patch
+ client 2804-validate-live-sdl-gpu-context-presentation.patch
+ client 2805-fix-sdl-gpu-hdr-copy-probe-overlap.patch
++client 2806-add-sdl-gpu-hdr-clear-draw-copy-control.patch

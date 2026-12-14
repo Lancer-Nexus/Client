@@ -1,3 +1,4 @@
+using LibreLancer;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -165,8 +166,8 @@ public class LrpkPack
         Span<byte> buffer2 = stackalloc byte[8192];
         foreach (var kv in potentialDuplicates)
         {
-            using var s1 = File.OpenRead(kv.Value[0].SourcePath);
-            using var s2 = File.OpenRead(kv.Value[1].SourcePath);
+            using var s1 = SDLIOStream.OpenRead(kv.Value[0].SourcePath);
+            using var s2 = SDLIOStream.OpenRead(kv.Value[1].SourcePath);
 
             if (s1.Length != s2.Length)
                 continue;
@@ -213,7 +214,7 @@ public class LrpkPack
         }
         else
         {
-            using var f = File.OpenRead(item.SourcePath);
+            using var f = SDLIOStream.OpenRead(item.SourcePath);
             if (f.Length != 0)
             {
                 var hash = ComputeSHA256(f);
@@ -325,7 +326,7 @@ public class LrpkPack
             {
                 if(Verbose)
                     Log?.Invoke(toComp.FullPath);
-                using var src = File.OpenRead(toComp.SourcePath);
+                using var src = SDLIOStream.OpenRead(toComp.SourcePath);
                 toComp.Offset = fileOff;
                 toComp.Length = src.Length;
                 fileOff += src.Length;
@@ -391,7 +392,7 @@ public class LrpkPack
         int i = 0;
         foreach (var comp in compTasks) {
             comp.Offset = outputStream.Position;
-            using var src = File.OpenRead(comp.SourcePath);
+            using var src = SDLIOStream.OpenRead(comp.SourcePath);
             using (var dst = new CompressionStream(outputStream, compressor))
             {
                 src.CopyTo(dst);
@@ -447,7 +448,7 @@ public class LrpkPack
             while ((jobIndex = Interlocked.Increment(ref packItemIndex)) < compTasks.Length)
             {
                 var toComp = compTasks[jobIndex];
-                using var src = File.OpenRead(toComp.SourcePath);
+                using var src = SDLIOStream.OpenRead(toComp.SourcePath);
                 var mem = new UnmanagedWriteStream();
                 using (var comp = new CompressionStream(mem, compressor))
                     src.CopyTo(comp);
@@ -468,7 +469,7 @@ public class LrpkPack
             throw new Exception("No inputs added");
         }
         Log?.Invoke($"Creating {outputFile}");
-        using var outputStream = File.Create(outputFile);
+        using var outputStream = SDLIOStream.OpenWrite(outputFile);
         var outputWriter = new BinaryWriter(outputStream);
 
         outputWriter.Write((byte)'\b');
@@ -498,7 +499,7 @@ public class LrpkPack
         {
             if(Verbose)
                 Log?.Invoke($"Copying {toCopy.FullPath}");
-            using var src = File.OpenRead(toCopy.SourcePath);
+            using var src = SDLIOStream.OpenRead(toCopy.SourcePath);
             toCopy.Offset = outputStream.Position;
             toCopy.Length = src.Length;
             src.CopyTo(outputStream);

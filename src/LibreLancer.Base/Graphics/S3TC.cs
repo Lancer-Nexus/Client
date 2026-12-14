@@ -491,9 +491,13 @@ uint *image:				pointer to image where the decompressed pixel data should be sto
         return bgra;
     }
 
+    private static bool IsRgtc(int internalFormat) =>
+        internalFormat is GL.GL_COMPRESSED_RED_RGTC1_EXT or GL.GL_COMPRESSED_RED_GREEN_RGTC2_EXT;
+
     internal static void CompressedTexImage2D(int target, int level, int internalFormat, int width, int height, int border, int imageSize, IntPtr data)
     {
-        if (GLExtensions.S3TC)
+        var nativeCompression = IsRgtc(internalFormat) ? GLExtensions.RGTC : GLExtensions.S3TC;
+        if (nativeCompression)
         {
             GL.CompressedTexImage2D(target, level, internalFormat, width, height, border, imageSize, data);
         }
@@ -511,6 +515,13 @@ uint *image:				pointer to image where the decompressed pixel data should be sto
                     break;
                 case GL.GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
                     BlockDecompressImageDXT5(width, height, input, rgba);
+                    break;
+                case GL.GL_COMPRESSED_RED_RGTC1_EXT:
+                case GL.GL_COMPRESSED_RED_GREEN_RGTC2_EXT:
+                    var format = internalFormat == GL.GL_COMPRESSED_RED_RGTC1_EXT
+                        ? SurfaceFormat.Rgtc1
+                        : SurfaceFormat.Rgtc2;
+                    rgba = Rgtc.Decompress(format, width, height, input);
                     break;
                 default:
                     throw new NotImplementedException();

@@ -1,0 +1,593 @@
+diff --git a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+--- a/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
++++ b/src/LibreLancer.Base/Graphics/AntialiasTarget.cs
+@@ -41,16 +41,14 @@
+     public long EstimatedMemoryBytes => (msaa?.EstimatedMemoryBytes ?? 0) +
+         (postProcess?.EstimatedMemoryBytes ?? 0) +
+         (long)(smaa?.Texture.EstimatedTextureMemory ?? 0) +
+-        (smaaEdges?.Texture.EstimatedTextureMemory ?? 0) +
+-        (smaaBlend?.Texture.EstimatedTextureMemory ?? 0) +
++        (smaaResourceTargets?.EstimatedMemoryBytes ?? 0) +
+         (hdrScene?.EstimatedMemoryBytes ?? 0) +
+         (hdrResolve?.EstimatedMemoryBytes ?? 0) +
+         (ldrScene?.EstimatedMemoryBytes ?? 0) +
+         (ldrResolve?.EstimatedMemoryBytes ?? 0) +
+         (ssaoDepth?.EstimatedMemoryBytes ?? 0) +
+         (ldrToneMapped?.EstimatedMemoryBytes ?? 0) +
+-        (smaa?.DepthBuffer?.EstimatedMemoryBytes ?? 0) +
+-        (depthStencil?.EstimatedMemoryBytes ?? 0);
++        (smaa?.DepthBuffer?.EstimatedMemoryBytes ?? 0);
+     public long EstimatedBloomPassMemoryBytes => postProcess?.BloomMemoryBytes ?? 0;
+     public long EstimatedToneMapOutputMemoryBytes => ldrToneMapped?.EstimatedMemoryBytes ?? 0;
+ 
+@@ -65,6 +63,7 @@
+     private RenderTarget2D? ldrResolve;
+     private RenderTarget2D? ssaoDepth;
+     private PostProcessPipeline? postProcess;
++    private SystemRenderResourceTargetSet? smaaResourceTargets;
+     private DepthBuffer? depthStencil;
+     private RenderContext renderContext;
+     private readonly RenderResourceScope ownedResources = new();
+@@ -114,9 +113,11 @@
+                     hdrOutput ? SurfaceFormat.HdrBlendable : SurfaceFormat.Bgra8));
+                 if (hdrOutput)
+                     ldrToneMapped = ownedResources.Own(new RenderTarget2D(renderContext, width, height, null, false, SurfaceFormat.Bgra8));
+-                depthStencil = ownedResources.Own(new DepthBuffer(renderContext, width, height, true));
+-                smaaEdges = ownedResources.Own(new RenderTarget2D(renderContext, width, height, depthStencil, false));
+-                smaaBlend = ownedResources.Own(new RenderTarget2D(renderContext, width, height, depthStencil, false));
++                smaaResourceTargets = ownedResources.Own(
++                    CreateSmaaResourceTargets(renderContext, width, height));
++                smaaEdges = smaaResourceTargets.GetTarget(SystemRenderResourceId.SmaaEdges);
++                smaaBlend = smaaResourceTargets.GetTarget(SystemRenderResourceId.SmaaWeights);
++                depthStencil = smaaResourceTargets.GetDepthBuffer(SystemRenderResourceId.SmaaDepth);
+                 Target = smaa.Target;
+             }
+             ValidateAttachmentContracts();
+@@ -144,6 +145,29 @@
+             }
+             throw;
+         }
++    }
++
++    private static SystemRenderResourceTargetSet CreateSmaaResourceTargets(
++        RenderContext renderContext, int width, int height)
++    {
++        var graph = new SystemRenderPassGraph();
++        var passes = new[]
++        {
++            SystemRenderSubpass.SmaaEdgeDetection,
++            SystemRenderSubpass.SmaaBlendWeights,
++            SystemRenderSubpass.SmaaNeighborhoodBlend
++        };
++        for (var i = 0; i < passes.Length; i++)
++        {
++            var descriptor = SystemRenderPasses.GetSubpass(passes[i]);
++            graph.AddResourceAction(descriptor.Name, () => { }, descriptor.Reads, descriptor.Writes,
++                descriptor.OptionalReads, SystemRenderResource.None, i);
++        }
++        var external = SystemRenderResource.PostProcessColor | SystemRenderResource.SmaaLookupTextures |
++                       SystemRenderResource.PresentationColor;
++        var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes(external));
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(renderContext, allocations, extents);
+     }
+ 
+     private void ValidateAttachmentContracts()
+diff --git a/src/LibreLancer.Base/Graphics/Backends/Null/NullDepthBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/Null/NullDepthBuffer.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/Null/NullDepthBuffer.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/Null/NullDepthBuffer.cs
+@@ -2,7 +2,9 @@
+ 
+ internal class NullDepthBuffer : IDepthBuffer
+ {
+-    public bool HasStencil => false;
++    public bool HasStencil { get; }
++
++    public NullDepthBuffer(bool hasStencil = false) => HasStencil = hasStencil;
+ 
+     public void Dispose()
+     {
+diff --git a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderTarget2D.cs b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderTarget2D.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderTarget2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderTarget2D.cs
+@@ -4,12 +4,13 @@
+ 
+ internal class NullRenderTarget2D : IRenderTarget2D
+ {
+-    public NullRenderTarget2D(int width, int height, SurfaceFormat colorFormat, bool hasDepth)
++    public NullRenderTarget2D(int width, int height, SurfaceFormat colorFormat, bool hasDepth, bool hasStencil)
+     {
+         Width = width;
+         Height = height;
+         HasColor = colorFormat != SurfaceFormat.Depth;
+         HasDepth = hasDepth;
++        HasStencil = hasStencil;
+     }
+     public void Dispose()
+     {
+@@ -38,5 +39,5 @@
+     public SurfaceFormat? ColorFormat => null;
+     public bool HasDepth { get; }
+ 
+-    public bool HasStencil => false;
++    public bool HasStencil { get; }
+ }
+diff --git a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/Null/NullRenderContext.cs
+@@ -104,11 +104,11 @@
+         new NullTextureCube(size, format, 1, 256 * 256 * 6);
+ 
+     public IDepthBuffer CreateDepthBuffer(int width, int height, bool stencil) =>
+-        new NullDepthBuffer();
++        new NullDepthBuffer(stencil);
+ 
+     public IRenderTarget2D CreateRenderTarget2D(ITexture2D texture, IDepthBuffer? buffer) =>
+         new NullRenderTarget2D(texture.Width, texture.Height, texture.Format,
+-            texture.Format == SurfaceFormat.Depth || buffer != null);
++            texture.Format == SurfaceFormat.Depth || buffer != null, buffer?.HasStencil ?? false);
+ 
+     public IMultisampleTarget CreateMultisampleTarget(int width, int height, int samples,
+         SurfaceFormat colorFormat = SurfaceFormat.Bgra8) =>
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceLifetimePlan.cs
+@@ -56,12 +56,15 @@
+             return false;
+         if (!SameAllocationRequirements(a.Description, b.Description))
+             return false;
++        if (GetAuxiliaryAttachments(first) != GetAuxiliaryAttachments(second))
++            return false;
+         return a.LastUse < b.FirstUse || b.LastUse < a.FirstUse;
+     }
+ 
+     private static bool CanBeTransient(SystemRenderResourceDescription description) =>
+         description.Owner == SystemRenderResourceOwner.Renderer &&
+         description.Aspect == SystemRenderResourceAspect.Color &&
++        (description.Usage & SystemRenderResourceUsage.ColorAttachment) != 0 &&
+         description.Extent is SystemRenderResourceExtentKind.Framebuffer or
+             SystemRenderResourceExtentKind.BloomQuarter or SystemRenderResourceExtentKind.BloomScaled &&
+         description.Resolve == SystemRenderResourceResolveBehavior.None &&
+@@ -73,4 +76,21 @@
+         a.Usage == b.Usage && a.Format == b.Format && a.Samples == b.Samples &&
+         a.Resolve == b.Resolve && a.ScaleMultiplier == b.ScaleMultiplier &&
+         a.BackingCount == b.BackingCount;
++
++    private static (SystemRenderResource Depth, SystemRenderResource Stencil)
++        GetAuxiliaryAttachments(SystemRenderResourceId resource)
++    {
++        var colorMask = SystemRenderResourceCatalog.ToMask(resource);
++        var depth = SystemRenderResource.None;
++        var stencil = SystemRenderResource.None;
++        foreach (var pass in Enum.GetValues<SystemRenderSubpass>())
++        {
++            var descriptor = SystemRenderPasses.GetSubpass(pass);
++            if (descriptor.Color?.Resource != colorMask)
++                continue;
++            depth |= descriptor.Depth?.Resource ?? SystemRenderResource.None;
++            stencil |= descriptor.Stencil?.Resource ?? SystemRenderResource.None;
++        }
++        return (depth, stencil);
++    }
+ }
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -0,0 +1,264 @@
++using System;
++using System.Collections.Generic;
++
++namespace LibreLancer.Graphics;
++
++/// <summary>
++/// Backend-created targets for a resolved allocation plan. Each physical slot
++/// owns one color target; shared depth/stencil attachments are retained once
++/// and attached to every compatible target that declares them.
++/// </summary>
++public sealed class SystemRenderResourceTargetSet : IDisposable
++{
++    private readonly Dictionary<SystemRenderResourceId, RenderTarget2D> targets;
++    private readonly Dictionary<SystemRenderResourceId, DepthBuffer> depthBuffers;
++    private readonly RenderResourceScope ownedResources;
++    private bool disposed;
++
++    private SystemRenderResourceTargetSet(Dictionary<SystemRenderResourceId, RenderTarget2D> targets,
++        Dictionary<SystemRenderResourceId, DepthBuffer> depthBuffers, RenderResourceScope ownedResources)
++    {
++        this.targets = targets;
++        this.depthBuffers = depthBuffers;
++        this.ownedResources = ownedResources;
++    }
++
++    public long EstimatedMemoryBytes
++    {
++        get
++        {
++            ObjectDisposedException.ThrowIf(disposed, this);
++            long total = 0;
++            var countedTargets = new HashSet<RenderTarget2D>();
++            foreach (var target in targets.Values)
++                if (countedTargets.Add(target))
++                    total = checked(total + target.Texture.EstimatedTextureMemory);
++            var countedDepth = new HashSet<DepthBuffer>();
++            foreach (var depth in depthBuffers.Values)
++                if (countedDepth.Add(depth))
++                    total = checked(total + depth.EstimatedMemoryBytes);
++            return total;
++        }
++    }
++
++    public static SystemRenderResourceTargetSet Create(RenderContext context,
++        SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents)
++    {
++        ArgumentNullException.ThrowIfNull(context);
++        ArgumentNullException.ThrowIfNull(plan);
++        var scope = new RenderResourceScope();
++        var targets = new Dictionary<SystemRenderResourceId, RenderTarget2D>();
++        var depthBuffers = new Dictionary<SystemRenderResourceId, DepthBuffer>();
++        var sharedDepths = new Dictionary<(SystemRenderResource Depth, SystemRenderResource Stencil),
++            (DepthBuffer Buffer, int Width, int Height)>();
++        try
++        {
++            for (var slot = 0; slot < plan.SlotCount; slot++)
++            {
++                var description = plan.GetSlotDescription(slot);
++                ValidateColorDescription(description);
++                if (!SystemRenderResourceExtentResolver.TryResolve(description, extents, out var dimensions))
++                    throw new NotSupportedException(
++                        $"Render resource '{description.Id}' has no resolvable allocation extent.");
++                var format = ResolveColorFormat(description);
++                var members = GetSlotMembers(plan, slot);
++                if (members.Length == 0)
++                    throw new InvalidOperationException($"Allocation slot {slot} has no logical resources.");
++
++                var auxiliary = GetAuxiliaryAttachments(members[0]);
++                for (var i = 1; i < members.Length; i++)
++                    if (GetAuxiliaryAttachments(members[i]) != auxiliary)
++                        throw new InvalidOperationException(
++                            $"Allocation slot {slot} aliases resources with different depth/stencil attachments.");
++
++                DepthBuffer? depthBuffer = null;
++                if (auxiliary.Depth != SystemRenderResource.None || auxiliary.Stencil != SystemRenderResource.None)
++                {
++                    var key = auxiliary;
++                    if (sharedDepths.TryGetValue(key, out var existing))
++                    {
++                        if (existing.Width != dimensions.Width || existing.Height != dimensions.Height)
++                            throw new InvalidOperationException(
++                                $"Shared depth/stencil attachment for slot {slot} has incompatible dimensions.");
++                        depthBuffer = existing.Buffer;
++                    }
++                    else
++                    {
++                        var depthResource = FirstResource(auxiliary.Depth, auxiliary.Stencil);
++                        var depthDescription = SystemRenderResourceMetadata.Get(depthResource);
++                        if (!SystemRenderResourceExtentResolver.TryResolve(depthDescription, extents,
++                                out var depthDimensions) || depthDimensions != dimensions)
++                            throw new InvalidOperationException(
++                                $"Depth/stencil attachment '{depthResource}' does not match color target dimensions.");
++                        var stencil = auxiliary.Stencil != SystemRenderResource.None;
++                        ValidateDepthAttachment(auxiliary, stencil);
++                        depthBuffer = scope.Own(new DepthBuffer(context, dimensions.Width,
++                            dimensions.Height, stencil));
++                        sharedDepths.Add(key, (depthBuffer, dimensions.Width, dimensions.Height));
++                        AddDepthAliases(depthBuffers, auxiliary, depthBuffer);
++                    }
++                }
++
++                var target = scope.Own(new RenderTarget2D(context, dimensions.Width, dimensions.Height,
++                    depthBuffer, false, format));
++                foreach (var member in members)
++                    targets.Add(member, target);
++            }
++            return new SystemRenderResourceTargetSet(targets, depthBuffers, scope);
++        }
++        catch (Exception constructionError)
++        {
++            try
++            {
++                scope.Dispose();
++            }
++            catch (Exception disposalError)
++            {
++                throw new AggregateException(
++                    "Render-resource target creation failed and partial resources could not all be released.",
++                    constructionError, disposalError);
++            }
++            throw;
++        }
++    }
++
++    public RenderTarget2D GetTarget(SystemRenderResourceId resource)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        return targets.TryGetValue(resource, out var target)
++            ? target
++            : throw new KeyNotFoundException($"Render resource '{resource}' has no allocated color target.");
++    }
++
++    public DepthBuffer GetDepthBuffer(SystemRenderResourceId resource)
++    {
++        ObjectDisposedException.ThrowIf(disposed, this);
++        return depthBuffers.TryGetValue(resource, out var depth)
++            ? depth
++            : throw new KeyNotFoundException($"Render resource '{resource}' has no allocated depth/stencil buffer.");
++    }
++
++    public void Dispose()
++    {
++        if (disposed)
++            return;
++        disposed = true;
++        try
++        {
++            ownedResources.Dispose();
++        }
++        finally
++        {
++            targets.Clear();
++            depthBuffers.Clear();
++        }
++    }
++
++    private static SystemRenderResourceId[] GetSlotMembers(
++        SystemRenderResourceAllocationPlan plan, int slot)
++    {
++        var members = new List<SystemRenderResourceId>();
++        foreach (var allocation in plan.Allocations)
++            if (allocation.Slot == slot)
++                members.Add(allocation.Resource);
++        return members.ToArray();
++    }
++
++    private static void ValidateColorDescription(SystemRenderResourceDescription description)
++    {
++        if (description.Aspect != SystemRenderResourceAspect.Color ||
++            (description.Usage & SystemRenderResourceUsage.ColorAttachment) == 0)
++            throw new NotSupportedException(
++                $"Render resource '{description.Id}' is not a color attachment allocation.");
++        if (description.Samples != SystemRenderSampleCount.Single ||
++            description.Resolve != SystemRenderResourceResolveBehavior.None ||
++            description.BackingCount != 1)
++            throw new NotSupportedException(
++                $"Render resource '{description.Id}' requires unsupported sample or resolve behavior.");
++    }
++
++    private static SurfaceFormat ResolveColorFormat(SystemRenderResourceDescription description) =>
++        description.Format switch
++        {
++            SystemRenderAttachmentFormat.Bgra8 => SurfaceFormat.Bgra8,
++            SystemRenderAttachmentFormat.HdrBlendable => SurfaceFormat.HdrBlendable,
++            _ => throw new NotSupportedException(
++                $"Render resource '{description.Id}' format '{description.Format}' has no target mapping.")
++        };
++
++    private static (SystemRenderResource Depth, SystemRenderResource Stencil)
++        GetAuxiliaryAttachments(SystemRenderResourceId resource)
++    {
++        var colorMask = SystemRenderResourceCatalog.ToMask(resource);
++        var depth = SystemRenderResource.None;
++        var stencil = SystemRenderResource.None;
++        foreach (var pass in Enum.GetValues<SystemRenderSubpass>())
++        {
++            var descriptor = SystemRenderPasses.GetSubpass(pass);
++            if (descriptor.Color?.Resource != colorMask)
++                continue;
++            depth |= descriptor.Depth?.Resource ?? SystemRenderResource.None;
++            stencil |= descriptor.Stencil?.Resource ?? SystemRenderResource.None;
++        }
++        if (!IsSingleResourceOrNone(depth) || !IsSingleResourceOrNone(stencil))
++            throw new InvalidOperationException(
++                $"Resource '{resource}' is attached with conflicting depth/stencil resources.");
++        return (depth, stencil);
++    }
++
++    private static SystemRenderResourceId FirstResource(SystemRenderResource depth,
++        SystemRenderResource stencil)
++    {
++        var resources = depth != SystemRenderResource.None ? depth : stencil;
++        foreach (var id in SystemRenderResourceCatalog.Resources)
++            if ((SystemRenderResourceCatalog.ToMask(id) & resources) != SystemRenderResource.None)
++                return id;
++        throw new InvalidOperationException("A depth/stencil attachment has no logical resource ID.");
++    }
++
++    private static void ValidateDepthAttachment(
++        (SystemRenderResource Depth, SystemRenderResource Stencil) attachments, bool hasStencil)
++    {
++        if (attachments.Depth != SystemRenderResource.None && attachments.Stencil != SystemRenderResource.None &&
++            attachments.Depth != attachments.Stencil)
++        {
++            var depthDescription = GetDescriptionForMask(attachments.Depth);
++            var stencilDescription = GetDescriptionForMask(attachments.Stencil);
++            if (depthDescription.Format != SystemRenderAttachmentFormat.Depth24Stencil8 ||
++                stencilDescription.Format != SystemRenderAttachmentFormat.Depth24Stencil8)
++                throw new NotSupportedException("Separate depth/stencil IDs must declare a combined D24S8 backing.");
++        }
++        else
++        {
++            var description = GetDescriptionForMask(attachments.Depth | attachments.Stencil);
++            if (description.Format is not (SystemRenderAttachmentFormat.Depth24 or
++                SystemRenderAttachmentFormat.Depth24Stencil8))
++                throw new NotSupportedException(
++                    $"Depth attachment format '{description.Format}' has no renderbuffer mapping.");
++            if (hasStencil && description.Format != SystemRenderAttachmentFormat.Depth24Stencil8)
++                throw new NotSupportedException("Stencil attachment requires a D24S8 backing.");
++        }
++    }
++
++    private static bool IsSingleResourceOrNone(SystemRenderResource resources)
++    {
++        var bits = (uint)resources;
++        return bits == 0 || (bits & (bits - 1)) == 0;
++    }
++
++    private static SystemRenderResourceDescription GetDescriptionForMask(SystemRenderResource resource) =>
++        SystemRenderResourceMetadata.Get(FirstResource(resource, SystemRenderResource.None));
++
++    private static void AddDepthAliases(
++        Dictionary<SystemRenderResourceId, DepthBuffer> destination,
++        (SystemRenderResource Depth, SystemRenderResource Stencil) attachments,
++        DepthBuffer buffer)
++    {
++        foreach (var id in SystemRenderResourceCatalog.Resources)
++        {
++            var mask = SystemRenderResourceCatalog.ToMask(id);
++            if (((attachments.Depth | attachments.Stencil) & mask) != SystemRenderResource.None)
++                destination[id] = buffer;
++        }
++    }
++}
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -2,6 +2,7 @@
+ using System.Numerics;
+ using LibreLancer;
+ using LibreLancer.Graphics;
++using LibreLancer.Graphics.Backends.Null;
+ using LibreLancer.Render;
+ using Xunit;
+ 
+@@ -296,6 +297,50 @@
+         Assert.Equal(allocations.Allocations[0].Slot, allocations.Allocations[1].Slot);
+         Assert.DoesNotContain(allocations.Allocations.ToArray(), x =>
+             x.Resource == SystemRenderResourceId.SmaaDepth);
++    }
++
++    [Fact]
++    public void TargetSetCreatesAliasedColorSlotsAndSharedDepthStencilBacking()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("write edges", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaEdges, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        graph.AddResourceAction("read edges", () => { }, SystemRenderResource.SmaaEdges,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 1);
++        graph.AddResourceAction("write weights", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaWeights, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 2);
++        graph.AddResourceAction("read weights", () => { }, SystemRenderResource.SmaaWeights,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 3);
++        var allocationPlan = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes());
++        var extents = new SystemRenderResourceExtentContext(640, 360, 640, 360, 1024, 2);
++
++        using var targetSet = SystemRenderResourceTargetSet.Create(context, allocationPlan, extents);
++
++        var edgesTarget = targetSet.GetTarget(SystemRenderResourceId.SmaaEdges);
++        Assert.Same(edgesTarget, targetSet.GetTarget(SystemRenderResourceId.SmaaWeights));
++        Assert.Equal((640, 360), (edgesTarget.Width, edgesTarget.Height));
++        Assert.Equal(SurfaceFormat.Bgra8, edgesTarget.Texture.Format);
++        Assert.Same(edgesTarget.DepthBuffer, targetSet.GetDepthBuffer(SystemRenderResourceId.SmaaDepth));
++        Assert.Same(edgesTarget.DepthBuffer, targetSet.GetDepthBuffer(SystemRenderResourceId.SmaaStencil));
++        Assert.True(edgesTarget.DepthBuffer!.HasStencil);
++        Assert.True(targetSet.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void AntialiasTargetBuildsSmaaAttachmentsThroughTheAllocationPlan()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var target = new AntialiasTarget(context, 640, 360, AntialiasMode.SMAALow);
++
++        Assert.Equal(AntialiasMode.SMAALow, target.Mode);
++        Assert.Equal(640, target.Width);
++        Assert.Equal(360, target.Height);
++        Assert.NotNull(target.Target);
+     }
+ 
+     [Fact]
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -123,17 +123,27 @@
+ 
+ Patch 2705 turns eligible intervals into a backend-neutral slot plan. Resources
+ are assigned in first-use order and share a slot only if each existing member
+-has matching declared requirements and a disjoint interval. External,
+-conditional, imported, frame-target-owned, persistent atlas, and depth/stencil
+-aspect resources are excluded until their coupled backing and view relationship
+-is explicit. The plan still contains abstract extents and format constraints;
+-no backend target is created or rebound from it yet.
++has matching declared requirements, attachment relationships, and a disjoint
++interval. External, conditional, imported, frame-target-owned, and persistent
++atlas resources are excluded from color slots. Depth/stencil aspects are
++resolved as coupled attachments from subpass contracts.
++
++Patch 2706 consumes the slot plan in `SystemRenderResourceTargetSet`: it
++resolves extents, maps supported Bgra8/HDR formats, creates `RenderTarget2D`
++objects through the active RenderContext backend, and disposes slots and shared
++depth/stencil backings in ownership order. `AntialiasTarget` now builds its SMAA
++edge/weight attachments from this path. Their color lifetimes overlap during
++blend-weight generation, so they remain separate targets while sharing the
++declared D24S8 backing. The Null backend allocation and attachment contracts
++are covered; this is not evidence of native GPU rendering or memory savings.
+ 
+ This is an allocation contract inventory, not a resolved allocation plan.
+-Detailed mip/layer views, conditional lifetime bounds, synchronization,
+-backend format resolution, GPU retirement, and consuming the slot plan in a
+-backend allocator are still outstanding. The planner does not itself enable
+-resource aliasing.
++Detailed mip/layer views, unsupported backend format resolution, conditional
++failure recovery, synchronization, GPU retirement, and migrating the remaining
++renderer targets are still outstanding. No sharing occurs for current SMAA
++targets because their lifetimes overlap; production memory savings have not
++been demonstrated.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+-OpenGL. No resource aliasing or backend execution is claimed by this audit.
++OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
++or NAP visual check.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -584,13 +584,14 @@
+    angelegt. Patch 2704 erweitert den Graph um Bloom-Extraktion, die drei
+    horizontalen und vertikalen Blur-Paare sowie die Laufzeitveröffentlichung
+    ihrer Ausgaben. Die Abhängigkeitstests prüfen die Reihenfolge bis Tone Map.
+-   Patch 2705 weist nicht überlappenden Ressourcen mit gleichen deklarierten
+-   Anforderungen backendneutrale Allokations-Slots zu. Externe, optionale,
+-   persistente sowie Depth-/Stencil-Aspekte werden bis zur Beschreibung ihrer
+-   gekoppelten Backings ausgeschlossen. Extents und Formate sind noch abstrakt;
+-   der Slot-Plan wird noch von keinem Backend konsumiert.
+-   Mip-/Layerbereiche, Synchronisierung, Backend-Ausführung und GPU-Freigabe
+-   sind weiterhin offen; GPU-Aliasing wird noch nicht genutzt.
++   Patch 2705 weist nicht überlappenden Ressourcen mit passenden deklarierten
++   Anforderungen backendneutrale Slots zu. Patch 2706 lässt `AntialiasTarget`
++   daraus SMAA-Farbziele und ihr gemeinsames D24S8-Backing durch den aktiven
++   RenderContext anlegen. Die Farbziele bleiben wegen überlappender Lebenszeiten
++   getrennt. Null-Backend-Tests prüfen Allokation und Verträge; ein nativer
++   OpenGL-/NAP-Lauf sowie tatsächliche Speicherersparnis fehlen. Andere
++   Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
++   Synchronisierung und GPU-Freigabe sind offen.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung und Ressourcen-Fehlerwiederherstellung bleiben offen.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 542 Client entries, five Protocol patches and two
++The active series contains 543 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -640,3 +640,4 @@
+ | 2703 | Analyze conservative render-resource lifetimes and alias candidates |
+ | 2704 | Schedule Bloom extraction and blur subpasses in the frame graph |
+ | 2705 | Plan backend-neutral slots for compatible transient render resources |
++| 2706 | Allocate SMAA attachments from the render-resource target plan |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -548,3 +548,4 @@
+ client 2703-analyze-render-resource-lifetimes.patch
+ client 2704-schedule-bloom-subpasses-as-frame-graph-actions.patch
+ client 2705-plan-render-resource-allocation-slots.patch
++client 2706-allocate-smaa-attachments-from-resource-target-plan.patch

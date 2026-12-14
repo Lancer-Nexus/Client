@@ -22,7 +22,7 @@ public static unsafe class ImGuiExt
     static extern IntPtr igExtGetVersion();
 
     [DllImport("cimgui", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool igExtComboButton(IntPtr idstr, IntPtr preview_value);
+    static extern byte igExtComboButton(IntPtr idstr, IntPtr preview_value);
 
     [DllImport("cimgui", EntryPoint = "igExtUseTitlebar", CallingConvention = CallingConvention.Cdecl)]
     public static extern void UseTitlebar(out float restoreX, out float restoreY);
@@ -77,7 +77,7 @@ public static unsafe class ImGuiExt
         using var native_preview = new UTF8ZHelper(pbytes, preview);
 
         fixed (byte* ni = native_id.ToUTF8Z(), np = native_preview.ToUTF8Z())
-            return igExtComboButton((IntPtr) ni, (IntPtr) np);
+            return igExtComboButton((IntPtr) ni, (IntPtr) np) != 0;
     }
 
     public static unsafe bool InputIntPreview(string id, string preview, ref int value)

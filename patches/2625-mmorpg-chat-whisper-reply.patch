@@ -1,0 +1,144 @@
+diff --git a/src/LibreLancer/Client/CGameSession.cs b/src/LibreLancer/Client/CGameSession.cs
+--- a/src/LibreLancer/Client/CGameSession.cs
++++ b/src/LibreLancer/Client/CGameSession.cs
+@@ -53,6 +53,7 @@
+     private readonly ConcurrentDictionary<ChatChannelKindV1, ChatChannelCursorV1> chatCursors = new();
+     private Task? chatReadTask;
+     private int chatSendRunning;
++    private long lastWhisperCharacterId;
+     public long Credits;
+     public NetObjective CurrentObjective;
+     public int CurrentRank;
+@@ -522,7 +523,7 @@
+                 {
+                     foreach (var cursor in result.Cursors) chatCursors[cursor.Channel] = cursor;
+                     foreach (var message in result.Messages.OrderBy(message => message.CreatedAtUtc))
+-                        QueueGatewayChatMessage(message);
++                        QueueGatewayChatMessage(message, client.ClusterCharacterId);
+                     retryDelay = TimeSpan.FromSeconds(1);
+                 }
+                 else if (result.ReasonCode == "session_rejected")
+@@ -558,7 +559,7 @@
+         }
+     }
+ 
+-    private void QueueGatewayChatMessage(ChatMessageV1 message)
++    private void QueueGatewayChatMessage(ChatMessageV1 message, long recipientCharacterId)
+     {
+         var label = message.Channel switch
+         {
+@@ -571,8 +572,16 @@
+             _ => "CHAT"
+         };
+         var color = Chats.GetChannelColor(message.Channel);
+-        Game.QueueUIThread(() => Chats.Append(null,
+-            BinaryChatMessage.PlainText($"[{label}] {message.SenderName}: {message.Text}"), color, "Arial", message.Channel));
++        Game.QueueUIThread(() =>
++        {
++            if (message.Channel == ChatChannelKindV1.Whisper &&
++                message.RecipientCharacterId == recipientCharacterId && message.SenderCharacterId != recipientCharacterId)
++            {
++                lastWhisperCharacterId = message.SenderCharacterId;
++            }
++            Chats.Append(null,
++                BinaryChatMessage.PlainText($"[{label}] {message.SenderName}: {message.Text}"), color, "Arial", message.Channel);
++        });
+     }
+ 
+     private void SendGatewayChat(GameNetClient client, ChatCategory category, string input)
+@@ -599,22 +608,35 @@
+         var text = input.Trim();
+         if (category == ChatCategory.Whisper)
+         {
+-            if (!TryParseWhisperInput(text, out var selector, out var whisperText))
+-            {
+-                QueueGatewayChatNotice("Verwendung: /w <Charakter-ID|Figurenname> <Nachricht>; Namen mit Leerzeichen in Anführungszeichen setzen.");
++            if (TryParseWhisperReply(text, out var replyText))
++            {
++                if (lastWhisperCharacterId <= 0)
++                {
++                    QueueGatewayChatNotice("Es gibt noch keinen eingegangenen Whisper, auf den du antworten kannst.");
++                    return;
++                }
++                recipient = lastWhisperCharacterId;
++                text = replyText;
++            }
++            else if (!TryParseWhisperInput(text, out var selector, out var whisperText))
++            {
++                QueueGatewayChatNotice("Verwendung: /w <Charakter-ID|Figurenname> <Nachricht> oder /r <Antwort>; Namen mit Leerzeichen in Anführungszeichen setzen.");
+                 return;
+             }
+-            if (long.TryParse(selector, System.Globalization.NumberStyles.None,
+-                    System.Globalization.CultureInfo.InvariantCulture, out var target))
+-            {
+-                if (target <= 0 || target == client.ClusterCharacterId)
+-                { QueueGatewayChatNotice("Ungültiger Whisper-Empfänger."); return; }
+-                recipient = target;
+-            }
+-            else if (SocialContractValidation.ValidDisplayName(selector, 96)) recipientName = selector;
+             else
+-            { QueueGatewayChatNotice("Der Figurenname ist ungültig."); return; }
+-            text = whisperText;
++            {
++                if (long.TryParse(selector, System.Globalization.NumberStyles.None,
++                        System.Globalization.CultureInfo.InvariantCulture, out var target))
++                {
++                    if (target <= 0 || target == client.ClusterCharacterId)
++                    { QueueGatewayChatNotice("Ungültiger Whisper-Empfänger."); return; }
++                    recipient = target;
++                }
++                else if (SocialContractValidation.ValidDisplayName(selector, 96)) recipientName = selector;
++                else
++                { QueueGatewayChatNotice("Der Figurenname ist ungültig."); return; }
++                text = whisperText;
++            }
+         }
+         var channel = category switch
+         {
+@@ -700,6 +722,18 @@
+             message = remainder[(separator + 1)..].Trim();
+         }
+         return selector.Length > 0 && ChatContractValidation.ValidMessageText(message);
++    }
++
++    private static bool TryParseWhisperReply(string input, out string message)
++    {
++        const string shortCommand = "/r ";
++        const string longCommand = "/reply ";
++        message = "";
++        var prefixLength = input.StartsWith(shortCommand, StringComparison.OrdinalIgnoreCase) ? shortCommand.Length :
++            input.StartsWith(longCommand, StringComparison.OrdinalIgnoreCase) ? longCommand.Length : 0;
++        if (prefixLength == 0) return false;
++        message = input[prefixLength..].Trim();
++        return ChatContractValidation.ValidMessageText(message);
+     }
+ 
+     private void QueueGatewayChatNotice(string text) => Game.QueueUIThread(() =>
+diff --git a/src/LibreLancer/Interface/Widgets/ChatBox.cs b/src/LibreLancer/Interface/Widgets/ChatBox.cs
+--- a/src/LibreLancer/Interface/Widgets/ChatBox.cs
++++ b/src/LibreLancer/Interface/Widgets/ChatBox.cs
+@@ -36,7 +36,7 @@
+                     case ChatCategory.Guild: return "Guild->";
+                     case ChatCategory.Alliance: return "Alliance->";
+                     case ChatCategory.Party: return "Party->";
+-                    case ChatCategory.Whisper: return "Whisper (/w ID)->";
++                    case ChatCategory.Whisper: return "Whisper (/w or /r)->";
+                     default: return ">";
+                 }
+             }
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -542,3 +542,4 @@
+ | 2622 | Protocol contracts and membership summaries for durable parties |
+ | 2623 | Party management and chat, persistent channel/color settings, in-game RGBA color commands and exact-name whispers |
+ | 2624 | Register the Party Protocol and Client chat integration patches |
++| 2625 | Reply to the latest incoming Whisper with `/r` or `/reply` |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -606,3 +606,4 @@
+ protocol 2622-party-protocol-contracts.patch
+ client 2623-party-chat-client-management.patch
+ client 2624-register-party-foundation-and-chat.patch
++client 2625-mmorpg-chat-whisper-reply.patch

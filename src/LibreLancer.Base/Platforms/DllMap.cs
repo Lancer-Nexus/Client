@@ -26,14 +26,18 @@ internal static class DllMap
             {
                 foreach (var el in XElement.Load(xmlPath).Elements("dllmap"))
                 {
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                    var targetOs = el.Attribute("os")?.Value;
+                    if (!string.IsNullOrWhiteSpace(targetOs))
                     {
-                        if (!el.Attribute("os")!.ToString().Contains("osx", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                    }
-                    else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                    {
-                        if (!el.Attribute("os")!.ToString().Contains("linux", StringComparison.OrdinalIgnoreCase))
+                        var currentOs = RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+                            ? "osx"
+                            : RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
+                                ? "linux"
+                                : RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                                    ? "windows"
+                                    : string.Empty;
+                        if (currentOs.Length == 0 ||
+                            !targetOs.Contains(currentOs, StringComparison.OrdinalIgnoreCase))
                             continue;
                     }
 
@@ -59,6 +63,29 @@ internal static class DllMap
         lock (libs)
         {
             mappedName = libs.TryGetValue(libraryName, out mappedName) ? mappedName : libraryName;
+        }
+
+        // Prefer the SDL3 runtime shipped with the client. Linux packages put
+        // x64 beside the apphost; Windows packages put it beside the managed
+        // assemblies under lib/x64. Keep the platform loader fallback for
+        // development layouts that do not contain a bundled runtime.
+        if (libraryName == "SDL3" && (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ||
+                                      RuntimeInformation.IsOSPlatform(OSPlatform.Windows)))
+        {
+            var nativeName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? "SDL3.dll"
+                : "libSDL3.so.0";
+            var appNativePath = Path.Combine(AppContext.BaseDirectory, "x64", nativeName);
+            if (File.Exists(appNativePath))
+                return NativeLibrary.Load(appNativePath);
+
+            var assemblyDirectory = Path.GetDirectoryName(assembly.Location);
+            if (!string.IsNullOrEmpty(assemblyDirectory))
+            {
+                var assemblyNativePath = Path.Combine(assemblyDirectory, "x64", nativeName);
+                if (File.Exists(assemblyNativePath))
+                    return NativeLibrary.Load(assemblyNativePath);
+            }
         }
 
         return NativeLibrary.Load(mappedName, assembly, dllImportSearchPath);

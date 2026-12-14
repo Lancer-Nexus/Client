@@ -18,6 +18,7 @@ public class BaseRoom : IdentifiableItem
     public List<BaseHotspot> Hotspots = [];
     public List<string> ForSaleShipPlacements = [];
     public string? Music;
+    public List<string> MusicTracks = [];
     public bool MusicOneShot;
     public string? PlayerShipPlacement;
     public ResolvedThn? StartScript;

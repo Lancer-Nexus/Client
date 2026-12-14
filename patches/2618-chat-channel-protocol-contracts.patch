@@ -1,0 +1,298 @@
+diff --git a/src/LancerNexus.Protocol/ChatContracts.cs b/src/LancerNexus.Protocol/ChatContracts.cs
+new file mode 100644
+index 0000000..493ce6e
+--- /dev/null
++++ b/src/LancerNexus.Protocol/ChatContracts.cs
+@@ -0,0 +1,175 @@
++using MessagePack;
++
++namespace LancerNexus.Protocol;
++
++/// <summary>MMORPG chat scopes. Scope membership is always resolved by the authoritative service.</summary>
++public enum ChatChannelKindV1 : byte
++{
++    World = 1,
++    Region = 2,
++    Guild = 3,
++    Alliance = 4,
++    Party = 5,
++    Whisper = 6
++}
++
++public enum ChatSendStatusV1 : byte
++{
++    Sent = 1,
++    Duplicate = 2,
++    Rejected = 3,
++    SessionRejected = 4,
++    NotFound = 5,
++    MembershipRequired = 6,
++    Unavailable = 7
++}
++
++public static class ChatContractValidation
++{
++    public const int MaximumMessageLength = 512;
++
++    public static bool ValidMessageText(string? value) => value is { Length: > 0 and <= MaximumMessageLength } &&
++        !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl);
++
++    public static bool ValidCursor(string? value)
++    {
++        if (value is not { Length: > 2 and <= 41 }) return false;
++        var separator = value.IndexOf('-');
++        return separator is > 0 and <= 20 && separator == value.LastIndexOf('-') &&
++               separator < value.Length - 1 && value.AsSpan(0, separator).IndexOfAnyExceptInRange('0', '9') < 0 &&
++               value.AsSpan(separator + 1).IndexOfAnyExceptInRange('0', '9') < 0 &&
++               value.Length - separator - 1 <= 20;
++    }
++
++    public static bool ValidScopeId(string? value) => value is { Length: > 0 and <= 96 } &&
++        value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
++}
++
++/// <summary>
++/// Sends plain text to one channel. The server derives the sender name and every channel scope from
++/// the authenticated character's current placement and authoritative membership.
++/// </summary>
++[MessagePackObject]
++public sealed record ChatSendRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long CharacterId { get; init; }
++    [Key(6)] public ChatChannelKindV1 Channel { get; init; }
++    [Key(7)] public long? RecipientCharacterId { get; init; }
++    [Key(8)] public string Text { get; init; } = "";
++
++    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && OperationId != Guid.Empty &&
++        AccountId != Guid.Empty && SessionId != Guid.Empty && CharacterId > 0 && Enum.IsDefined(Channel) &&
++        ChatContractValidation.ValidMessageText(Text) &&
++        (Channel == ChatChannelKindV1.Whisper
++            ? RecipientCharacterId is > 0 && RecipientCharacterId != CharacterId
++            : RecipientCharacterId is null);
++}
++
++[MessagePackObject]
++public sealed record ChatSendResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public ChatSendStatusV1 Status { get; init; }
++    [Key(4)] public string ReasonCode { get; init; } = "";
++    [Key(5)] public string? MessageId { get; init; }
++
++    public bool IsValidFor(ChatSendRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is ChatSendStatusV1.Sent or ChatSendStatusV1.Duplicate
++            ? ChatContractValidation.ValidCursor(MessageId) &&
++              (Status == ChatSendStatusV1.Sent && ReasonCode == "sent" ||
++               Status == ChatSendStatusV1.Duplicate && ReasonCode == "duplicate")
++            : MessageId is null && ReasonCode is not "sent" and not "duplicate");
++}
++
++/// <summary>Cursor for one client-visible chat channel. Cursors are opaque and scoped to the character.</summary>
++[MessagePackObject]
++public sealed record ChatChannelCursorV1
++{
++    [Key(0)] public ChatChannelKindV1 Channel { get; init; }
++    [Key(1)] public string Cursor { get; init; } = "0-0";
++    [Key(2)] public string? ScopeId { get; init; }
++
++    public bool IsValid() => Enum.IsDefined(Channel) && Cursor is { Length: > 0 and <= 64 } &&
++        ChatContractValidation.ValidCursor(Cursor) &&
++        (ScopeId is null || ChatContractValidation.ValidScopeId(ScopeId)) &&
++        (Channel is not (ChatChannelKindV1.World or ChatChannelKindV1.Whisper) || ScopeId is null);
++}
++
++[MessagePackObject]
++public sealed record ChatReadRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid AccountId { get; init; }
++    [Key(3)] public Guid SessionId { get; init; }
++    [Key(4)] public long CharacterId { get; init; }
++    [Key(5)] public ChatChannelCursorV1[] Channels { get; init; } = [];
++
++    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && AccountId != Guid.Empty &&
++        SessionId != Guid.Empty && CharacterId > 0 && Channels is { Length: > 0 and <= 6 } &&
++        Channels.All(channel => channel is not null && channel.IsValid()) &&
++        Channels.Select(channel => channel.Channel).Distinct().Count() == Channels.Length;
++}
++
++[MessagePackObject]
++public sealed record ChatMessageV1
++{
++    [Key(0)] public ChatChannelKindV1 Channel { get; init; }
++    [Key(1)] public string MessageId { get; init; } = "";
++    [Key(2)] public long SenderCharacterId { get; init; }
++    [Key(3)] public string SenderName { get; init; } = "";
++    [Key(4)] public string Text { get; init; } = "";
++    [Key(5)] public DateTime CreatedAtUtc { get; init; }
++    [Key(6)] public string? ScopeId { get; init; }
++    [Key(7)] public long? RecipientCharacterId { get; init; }
++
++    public bool IsValid() => Enum.IsDefined(Channel) && ChatContractValidation.ValidCursor(MessageId) &&
++        SenderCharacterId > 0 && SocialContractValidation.ValidDisplayName(SenderName, 96) &&
++        ChatContractValidation.ValidMessageText(Text) && CreatedAtUtc.Kind == DateTimeKind.Utc &&
++        (ScopeId is null || ChatContractValidation.ValidScopeId(ScopeId)) &&
++        (Channel switch
++        {
++            ChatChannelKindV1.World => ScopeId is null && RecipientCharacterId is null,
++            ChatChannelKindV1.Region or ChatChannelKindV1.Guild or ChatChannelKindV1.Alliance or ChatChannelKindV1.Party =>
++                ScopeId is { Length: > 0 } && RecipientCharacterId is null,
++            ChatChannelKindV1.Whisper => ScopeId is null && RecipientCharacterId is > 0 &&
++                RecipientCharacterId != SenderCharacterId,
++            _ => false
++        });
++}
++
++[MessagePackObject]
++public sealed record ChatReadResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public bool Accepted { get; init; }
++    [Key(3)] public string ReasonCode { get; init; } = "";
++    [Key(4)] public ChatChannelCursorV1[] Cursors { get; init; } = [];
++    [Key(5)] public ChatMessageV1[] Messages { get; init; } = [];
++
++    public bool IsValidFor(ChatReadRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && AdminQuery.ValidIdentifier(ReasonCode) &&
++        Cursors is not null && Messages is not null &&
++        (Accepted
++            ? ReasonCode == "read" && Cursors is { Length: <= 6 } && Cursors.Length == request.Channels.Length &&
++              Cursors.All(cursor => cursor is not null && cursor.IsValid()) &&
++              Cursors.All(cursor => cursor.Channel is ChatChannelKindV1.World or ChatChannelKindV1.Whisper ||
++                  cursor.ScopeId is { Length: > 0 }) &&
++              Messages is { Length: <= 200 } && Messages.All(message => message is not null && message.IsValid()) &&
++              Cursors.Select(cursor => cursor.Channel).Distinct().Count() == Cursors.Length &&
++              Cursors.All(cursor => request.Channels.Any(requested => requested.Channel == cursor.Channel)) &&
++              Messages.All(message => request.Channels.Any(requested => requested.Channel == message.Channel) &&
++                  Cursors.Any(cursor => cursor.Channel == message.Channel && cursor.ScopeId == message.ScopeId))
++            : ReasonCode is "session_rejected" or "character_not_found" or "membership_required" or "unavailable" &&
++              Cursors.Length == 0 && Messages.Length == 0);
++}
+diff --git a/tests/LancerNexus.Protocol.Tests/ChatContractsTests.cs b/tests/LancerNexus.Protocol.Tests/ChatContractsTests.cs
+new file mode 100644
+index 0000000..ec4cf09
+--- /dev/null
++++ b/tests/LancerNexus.Protocol.Tests/ChatContractsTests.cs
+@@ -0,0 +1,111 @@
++using LancerNexus.Protocol;
++using MessagePack;
++using Xunit;
++
++namespace LancerNexus.Protocol.Tests;
++
++public sealed class ChatContractsTests
++{
++    private static readonly MessagePackSerializerOptions Untrusted =
++        MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
++
++    [Fact]
++    public void ChatChannelValuesAreStableAndCoverEveryRequestedScope()
++    {
++        Assert.Equal((byte)1, (byte)ChatChannelKindV1.World);
++        Assert.Equal((byte)2, (byte)ChatChannelKindV1.Region);
++        Assert.Equal((byte)3, (byte)ChatChannelKindV1.Guild);
++        Assert.Equal((byte)4, (byte)ChatChannelKindV1.Alliance);
++        Assert.Equal((byte)5, (byte)ChatChannelKindV1.Party);
++        Assert.Equal((byte)6, (byte)ChatChannelKindV1.Whisper);
++    }
++
++    [Fact]
++    public void ChatSendRequestContainsOnlyPlainTextAndWhisperRecipient()
++    {
++        var request = Send(ChatChannelKindV1.Guild);
++        var payload = MessagePackSerializer.Serialize(request);
++        var reader = new MessagePackReader(payload);
++
++        Assert.True(request.IsValid());
++        Assert.Equal(9, reader.ReadArrayHeader());
++        Assert.Equal(1, reader.ReadInt32());
++        Assert.Equal(request, MessagePackSerializer.Deserialize<ChatSendRequestV1>(payload, Untrusted));
++        Assert.False((request with { RecipientCharacterId = 42 }).IsValid());
++        Assert.True((request with { Text = "[color=red]literal text[/color]" }).IsValid());
++        Assert.False((request with { Text = "line 1\nline 2" }).IsValid());
++    }
++
++    [Fact]
++    public void WhisperMustNameAnotherCharacterAndOtherChannelsCannotSupplyRecipient()
++    {
++        Assert.True((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterId = 43 }).IsValid());
++        Assert.False((Send(ChatChannelKindV1.Whisper) with { RecipientCharacterId = 42 }).IsValid());
++        Assert.False((Send(ChatChannelKindV1.Whisper)).IsValid());
++        Assert.False((Send(ChatChannelKindV1.World) with { RecipientCharacterId = 43 }).IsValid());
++    }
++
++    [Fact]
++    public void ReadRequestRequiresUniqueBoundedCursorsForRequestedChannels()
++    {
++        var request = Read();
++        Assert.True(request.IsValid());
++        Assert.False((request with { Channels = [request.Channels[0], request.Channels[0]] }).IsValid());
++        Assert.False((request with { Channels = [] }).IsValid());
++        Assert.False((request with { Channels = [request.Channels[0] with { Cursor = "0-0\r\nDEL *" }] }).IsValid());
++        Assert.False((request with { Channels = [request.Channels[0] with { Cursor = "1-2-3" }] }).IsValid());
++        Assert.False((request with { Channels = [null!] }).IsValid());
++    }
++
++    [Fact]
++    public void ReadResultCannotReturnUnrequestedChannelsOrPartialAuthorization()
++    {
++        var request = Read();
++        var message = new ChatMessageV1
++        {
++            Channel = ChatChannelKindV1.World,
++            MessageId = "1730000000000-0",
++            SenderCharacterId = 42,
++            SenderName = "Pilot",
++            Text = "Hello, universe",
++            CreatedAtUtc = DateTime.UtcNow
++        };
++        var result = new ChatReadResultV1
++        {
++            CorrelationId = request.CorrelationId,
++            Accepted = true,
++            ReasonCode = "read",
++            Cursors = [request.Channels[0], request.Channels[1] with { ScopeId = "li-01" }],
++            Messages = [message]
++        };
++
++        Assert.True(result.IsValidFor(request));
++        Assert.False((result with { Messages = [message with { Channel = ChatChannelKindV1.Guild }] }).IsValidFor(request));
++        Assert.False((result with { Cursors = request.Channels[..1] }).IsValidFor(request));
++        Assert.False((result with { Cursors = request.Channels }).IsValidFor(request));
++        Assert.False((result with { Messages = [null!] }).IsValidFor(request));
++    }
++
++    private static ChatSendRequestV1 Send(ChatChannelKindV1 channel) => new()
++    {
++        CorrelationId = Guid.NewGuid(),
++        OperationId = Guid.NewGuid(),
++        AccountId = Guid.NewGuid(),
++        SessionId = Guid.NewGuid(),
++        CharacterId = 42,
++        Channel = channel,
++        Text = "Hello, universe"
++    };
++
++    private static ChatReadRequestV1 Read() => new()
++    {
++        CorrelationId = Guid.NewGuid(),
++        AccountId = Guid.NewGuid(),
++        SessionId = Guid.NewGuid(),
++        CharacterId = 42,
++        Channels = [
++            new ChatChannelCursorV1 { Channel = ChatChannelKindV1.World, Cursor = "0-0" },
++            new ChatChannelCursorV1 { Channel = ChatChannelKindV1.Region, Cursor = "1730000000000-0" }
++        ]
++    };
++}

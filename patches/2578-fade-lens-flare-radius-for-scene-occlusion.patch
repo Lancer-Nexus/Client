@@ -1,0 +1,190 @@
+--- a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
++++ b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+@@ -104,6 +104,35 @@
+ Retail-versus-Client capture; sampled partial visibility remains a separate
+ known gap.
+ 
++## Retail scene-query radius suppression (2026-10-25)
++
++The `SunEffect` constructor initializes `+0x34` to 0 and initializes the two
++transition durations at `+0x28` and `+0x2c` to 2 seconds. Render update
++`0x5124f0` multiplies its flare-radius scalar by `1 - [SunEffect+0x34]` before
++passing it to `FUN_0050f850`. Update `0x511ca0` moves `+0x34` toward the binary
++target returned by `0x511b90`, using `+0x60 / +0x2c` when increasing and
++`+0x60 / +0x28` when decreasing. The target helper first checks a manager
++override through vtable slot `+0x134`; if that does not activate, it scans
++candidates from two registries and calls virtual hit checks at slot `+0x4c`.
++The first successful check returns 1; otherwise the target is 0 (REA/Ghidra
++Evidence `ev_52b2762d4b4c828baf755a659cd811866baaa1f474fa129bc41a6a8209971a41`).
++The registries' concrete object types and hit-test semantics remain unresolved,
++so the Client physics ray is still an approximation. This second, smoothed
++scene-query signal affects flare radius, separately from sample-driven
++visibility at `+0x64`.
++
++Client `SunRenderer` now approximates this transition with a camera-to-sun
++physics raycast, ignores the local player's body, and fades the radius scale
++out and back over two seconds. `GameObject.InitWithModel` creates a
++`PhysicsComponent` with `SphereRadius` for `SphFile` models, so planetary sphere
++colliders participate in this path. The ray test can only cover objects
++represented in the Client physics world; Retail's virtual geometry query may
++cover different candidate types or partial intersections. This is a parity
++improvement for physical occluders, not a complete reconstruction of the Retail
++scene query.
++The existing Nebula `sun_burnthrough_scaler` mapping remains plausible but its
++Retail argument provenance is still unconfirmed.
++
+ ## Retail RGBA byte conversion (2026-10-24)
+ 
+ Retail helper FUN_00421bd0 converts all four incoming color channels with ftol
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 557 Client patches and two native patches. Each
++The active series contains 559 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -493,3 +493,4 @@
+ | 2575 | Quantize Retail lens-flare vertex colors to RGBA bytes |
+ | 2576 | Separate Retail sampled flare visibility from lens-glow frustum fade |
+ | 2577 | Confirm Retail lens-flare center-fade curve and qualify radius-factor inference |
++| 2578 | Fade lens-flare radius behind physics occluders using Retail scene-query timing |
+--- a/patches/series
++++ b/patches/series
+@@ -559,3 +559,4 @@
+ client 2575-quantize-retail-lens-flare-vertex-colors.patch
+ client 2576-separate-retail-flare-visibility-from-lens-glow-fade.patch
+ client 2577-confirm-retail-lens-flare-center-fade.patch
++client 2578-fade-lens-flare-radius-for-scene-occlusion.patch
+--- a/src/LibreLancer/Render/SunLensFlareMath.cs
++++ b/src/LibreLancer/Render/SunLensFlareMath.cs
+@@ -39,11 +39,11 @@
+     }
+ 
+     public static float GetRadiusPixels(float projectedSunRadius, int minRadius, int maxRadius,
+-        float visibility, float beadRadiusScale, float burnthroughScale = 1)
++        float visibility, float beadRadiusScale, float radiusScale = 1)
+     {
+         if (!float.IsFinite(projectedSunRadius) || !float.IsFinite(visibility) ||
+             !float.IsFinite(beadRadiusScale) || beadRadiusScale <= 0 ||
+-            !float.IsFinite(burnthroughScale)
++            !float.IsFinite(radiusScale))
+             return 0;
+ 
+         var min = Math.Max(0, minRadius);
+@@ -51,7 +51,7 @@
+         var clampedSunRadius = Math.Clamp(projectedSunRadius, min, max);
+         var fade = Math.Clamp(visibility, 0, 1);
+         var easedVisibility = 1 - (1 - fade) * (1 - fade);
+-        return clampedSunRadius * easedVisibility * burnthroughScale * beadRadiusScale;
++        return clampedSunRadius * easedVisibility * radiusScale * beadRadiusScale;
+     }
+ 
+     public static float QuantizeColorByte(float value)
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -5,12 +5,15 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Numerics;
++using LibreLancer.Client.Components;
+ using LibreLancer.Data;
+ using LibreLancer.Data.GameData.Archetypes;
+ using LibreLancer.Graphics;
+ using LibreLancer.Graphics.Vertices;
+ using LibreLancer.Render.Cameras;
+ using LibreLancer.Render.Materials;
++using LibreLancer.Physics;
++using LibreLancer.World;
+ 
+ namespace LibreLancer.Render
+ {
+@@ -31,6 +34,9 @@
+         private SunRadialMaterial? lensGlowMaterial;
+         private float lensGlowAlpha;
+         private float lensGlowTargetAlpha;
++        private float lensFlareOcclusionFade;
++        private float lensFlareOcclusionTargetFade;
++        private const float LensFlareOcclusionFadeSeconds = 2f;
+         private readonly Dictionary<string, SunLensFlareMaterial> lensFlareMaterials = new(StringComparer.OrdinalIgnoreCase);
+         private readonly List<LensFlareDrawCall> lensFlareDrawCalls = [];
+ 
+@@ -98,6 +104,35 @@
+             quad[3] = new VertexBillboardColor2(pos,  0.5f * size.X,  0.5f * size.Y, 0, color, color, new Vector2(uv.X + uv.Width, uv.Y + uv.Height));
+         }
+ 
++        private static bool IsSunOccluded(ICamera camera, Vector3 sunPosition, float sunRadius, SystemRenderer sys)
++        {
++            var physics = sys.World.Physics;
++            if (physics == null)
++                return false;
++
++            var toSun = sunPosition - camera.Position;
++            var distanceSquared = toSun.LengthSquared();
++            if (!float.IsFinite(distanceSquared) || distanceSquared <= 0.0001f)
++                return false;
++
++            var distance = MathF.Sqrt(distanceSquared);
++            var maxDistance = distance - Math.Max(0.1f, float.IsFinite(sunRadius) ? sunRadius : 0);
++            if (maxDistance <= 0)
++                return false;
++
++            PhysicsObject? ignoredBody = null;
++            foreach (var obj in sys.World.Objects)
++            {
++                if (!obj.TryGetComponent<CLocalPlayerComponent>(out _))
++                    continue;
++                ignoredBody = obj.PhysicsComponent?.Body;
++                break;
++            }
++
++            return physics.PointRaycast(ignoredBody, camera.Position, toSun / distance, maxDistance,
++                true, out _, out _, out _);
++        }
++
+         public override void Update(double elapsed, Transform3D transform)
+         {
+             pos = transform.Position;
+@@ -117,6 +152,12 @@
+                     ? Math.Min(lensGlowAlpha + step, lensGlowTargetAlpha)
+                     : Math.Max(lensGlowAlpha - step, lensGlowTargetAlpha);
+             }
++
++            var elapsedSecondsForOcclusion = double.IsFinite(elapsed) ? Math.Max(0, elapsed) : 0;
++            var occlusionStep = (float)(elapsedSecondsForOcclusion / LensFlareOcclusionFadeSeconds);
++            lensFlareOcclusionFade = lensFlareOcclusionTargetFade > lensFlareOcclusionFade
++                ? Math.Min(lensFlareOcclusionFade + occlusionStep, lensFlareOcclusionTargetFade)
++                : Math.Max(lensFlareOcclusionFade - occlusionStep, lensFlareOcclusionTargetFade);
+         }
+ 
+         public static int GetVertexCount(Sun sun)
+@@ -219,14 +260,17 @@
+ 
+             bufferIndex = vertices != null ? sys.QuadBuffer.DoVertices(vertices) : -1;
+             lensFlareDrawCalls.Clear();
++            lensFlareOcclusionTargetFade = 0;
+             if (bufferIndex != -1 && sys.Settings.RenderSunLensFlare &&
+                 Sun.LensFlareBeads.Count > 0 &&
+                 sys.FrameRenderWidth > 0 && sys.FrameRenderHeight > 0 &&
+                 SunLensFlareMath.TryProject(pos, camera, out var sunClip, out var sunNdc) &&
+                 sunNdc.X is >= -1 and <= 1 && sunNdc.Y is >= -1 and <= 1)
+             {
++                lensFlareOcclusionTargetFade = IsSunOccluded(camera, pos, Sun.Radius, sys) ? 1f : 0f;
+                 var clipW = Math.Abs(sunClip.W);
+-                var burnthroughScale = nr != null ? nr.Nebula.SunBurnthroughScale : 1f;
++                var radiusScale = (nr != null ? nr.Nebula.SunBurnthroughScale : 1f) *
++                                  (1f - lensFlareOcclusionFade);
+                 var projection = camera.Projection;
+                 var projectedSunRadius = Sun.Radius * Math.Abs(projection.M22) *
+                                          sys.FrameRenderHeight / (2 * clipW);
+@@ -258,7 +302,7 @@
+                             Sun.LensFlareMaxRadius,
+                             1f,
+                             bead.RadiusScale,
+-                            burnthroughScale);
++                            radiusScale);
+                         if (radiusPixels <= 0)
+                             continue;
+ 

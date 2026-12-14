@@ -25,7 +25,6 @@ namespace LibreLancer.World.Components
         public bool EngineKill;
 
         public bool PlayerInput;
-
         public Vector3? TumbleSteering;
         public float? TumbleThrottle;
 
@@ -103,9 +102,7 @@ namespace LibreLancer.World.Components
             // Set output parameters
             Vector3 steerControl;
             if (TumbleSteering.HasValue)
-            {
                 steerControl = TumbleSteering.Value;
-            }
             else if (!PlayerInput && Parent.TryGetComponent<AutopilotComponent>(out var autoPilot) &&
                 autoPilot.CurrentBehavior != AutopilotBehaviors.None)
             {
@@ -128,10 +125,10 @@ namespace LibreLancer.World.Components
 
             var strafe = CurrentStrafe;
             if (strafe == StrafeControls.None &&
-                Parent.TryGetComponent<AutopilotComponent>(out var strafeAutopilot) &&
-                strafeAutopilot.CurrentBehavior != AutopilotBehaviors.None)
+                Parent.TryGetComponent<AutopilotComponent>(out var strafeAutoPilot) &&
+                strafeAutoPilot.CurrentBehavior != AutopilotBehaviors.None)
             {
-                strafe = strafeAutopilot.AutopilotStrafe;
+                strafe = strafeAutoPilot.AutopilotStrafe;
             }
 
             physics!.Steering = OutputSteering;
@@ -143,11 +140,11 @@ namespace LibreLancer.World.Components
             physics.CruiseSpeedOffset = Cruise ? CruiseSpeedOffset : 0;
             if (Cruise && escortSpeedFactor < 1)
             {
-                var cruiseSpeed = Parent.GetComponent<SEngineComponent>()?.Engine.CruiseSpeed ?? 300;
+                var cruiseSpeed = Parent.CoreEquipment.Engine?.Equipment.CruiseSpeed ?? 300;
                 physics.CruiseSpeedOffset = MathF.Min(physics.CruiseSpeedOffset,
                     -cruiseSpeed * (1 - escortSpeedFactor));
             }
-            physics.EngineKillEnabled = !TumbleSteering.HasValue && EngineKill;
+            physics.EngineKillEnabled = EngineKill;
         }
 
         // Specific decomposition for roll

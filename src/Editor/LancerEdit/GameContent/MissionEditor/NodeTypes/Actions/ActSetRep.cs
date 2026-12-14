@@ -27,14 +27,17 @@ public sealed class ActSetRep : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.Object);
+        if (Controls.BeginEditorTable("ActSetRepFields", ImGui.GetContentRegionAvail().X))
+        {
+        nodePopups.StringCombo("Object", undoBuffer, () => ref Data.Object, lookups.ShipsSolarsWithPlayer);
         nodePopups.StringCombo("Faction", undoBuffer, () => ref Data.Faction, gameData.FactionsByName);
         nodePopups.Combo("Vibe", undoBuffer, () => ref Data.VibeSet);
 
         ImGui.BeginDisabled(Data.VibeSet != VibeSet.None);
         Controls.SliderFloatUndo("Value", undoBuffer, () => ref Data.NewValue, -1, 1, "%.2f");
         ImGui.EndDisabled();
+            Controls.EndEditorTable();
+        }
     }
 
 

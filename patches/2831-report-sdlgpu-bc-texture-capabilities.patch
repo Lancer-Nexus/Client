@@ -1,0 +1,142 @@
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderContext.cs
+@@ -39,6 +39,8 @@
+     private ulong cameraTag;
+     private ulong nextCameraTag;
+     private int anisotropy = 1;
++    private readonly bool supportsS3tc;
++    private readonly bool supportsRgtc;
+     private bool disposed;
+ 
+     public AntialiasMode MaxAntialias => AntialiasMode.SMAAUltra;
+@@ -70,6 +72,13 @@
+         this.clearPass = clearPass;
+         this.windowBinding = windowBinding;
+         this.window = window;
++        supportsS3tc = SupportsSampledFormats(deviceOwner.Handle,
++            SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM,
++            SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM,
++            SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM);
++        supportsRgtc = SupportsSampledFormats(deviceOwner.Handle,
++            SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC4_R_UNORM,
++            SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_BC5_RG_UNORM);
+     }
+ 
+     public static SDL3GpuRenderContext Create(IntPtr window, bool debugMode = false, string? driver = null)
+@@ -260,9 +269,23 @@
+         GraphicsFeature.ZeroToOneClipDepth => false,
+         GraphicsFeature.LargeStorageBuffers => true,
+         GraphicsFeature.GLES => false,
+-        GraphicsFeature.Anisotropy or GraphicsFeature.DebugInfo or GraphicsFeature.S3TC or GraphicsFeature.RGTC => false,
++        GraphicsFeature.S3TC => supportsS3tc,
++        GraphicsFeature.RGTC => supportsRgtc,
++        GraphicsFeature.Anisotropy or GraphicsFeature.DebugInfo => false,
+         _ => false
+     };
++
++    private static bool SupportsSampledFormats(IntPtr device, params SDL3.SDL_GPUTextureFormat[] formats)
++    {
++        foreach (var format in formats)
++        {
++            if (!SDL3.SDL_GPUTextureSupportsFormat(device, format,
++                    SDL3.SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D,
++                    SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER))
++                return false;
++        }
++        return true;
++    }
+ 
+     public string GetRenderer() => deviceOwner.Driver;
+ 
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -812,7 +812,7 @@
+                 (realDiffuseTextureOwner, realDiffuseUploadBuffer) = CreateDdsTexture(device, uploads,
+                     gpuWorkQueue!, realDiffuseDds);
+                 realDiffuseTexture = realDiffuseTextureOwner.Handle;
+-                Console.WriteLine("Uploaded the real MAT diffuse compressed texture and mip chain to SDL_GPU.");
++                Console.WriteLine("Uploaded compressed diffuse DDS texture and mip chain to SDL_GPU.");
+             }
+             if (realNormalDds != null)
+             {
+--- a/src/lancer/SdlGpuContextSmoke.cs
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -53,7 +53,9 @@
+                 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255
+             });
+             RenderContext.ClearColor = expected;
+-            Console.WriteLine($"Live {backend} IRenderContext renderer: {Renderer}.");
++            Console.WriteLine($"Live {backend} IRenderContext renderer: {Renderer}; " +
++                              $"sampled S3TC={RenderContext.HasFeature(GraphicsFeature.S3TC)}, " +
++                              $"sampled RGTC={RenderContext.HasFeature(GraphicsFeature.RGTC)}.");
+         }
+ 
+         protected override void Draw(double elapsed)
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -805,6 +805,14 @@
+    those choices in `SDL3GpuTextureFactory`; the multisample resolve allocation
+    now uses its sampled-texture path. The factory is not yet called by a live
+    `IRenderContext`, and no current shader consumes storage-read textures.
++   Patch 2831 queries the active SDL_GPU device for sampled BC1/BC2/BC3 and
++   BC4/BC5 support and reports S3TC/RGTC capabilities to surface-texture
++   residency planning. The Vulkan context smoke reports both families
++   supported. A compressed-upload diagnostic accepted BC5 and a two-mip
++   synthetic DXT1 DDS, ran production PBR draws, completed HDR/LDR readback and
++   drained deferred release. The adapter is not identified, and the synthetic
++   DXT1 contribution was not isolated. See
++   [SDL_GPU BC texture capabilities](evidence/renderer/sdl-gpu-bc-texture-capabilities-20261101.md).
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/docs/evidence/renderer/sdl-gpu-bc-texture-capabilities-20261101.md
++++ b/docs/evidence/renderer/sdl-gpu-bc-texture-capabilities-20261101.md
+@@ -0,0 +1,41 @@
++# SDL_GPU compressed texture capabilities and upload (2026-11-01)
++
++## Device capability query
++
++The SDL3 `IRenderContext` now queries sampled BC1/BC2/BC3 and BC4/BC5 format
++support from the selected SDL_GPU device. The context smoke on this host
++reported:
++
++```text
++Live SDLGpuVulkan IRenderContext renderer: vulkan; sampled S3TC=True, sampled RGTC=True.
++```
++
++The query asks for 2D sampled-texture support. S3TC/RGTC are reported only if
++every format in the corresponding family is available. Other devices may
++return false and continue through the existing CPU expansion path used by
++surface-texture memory planning.
++
++## Upload and draw path
++
++The following Vulkan diagnostic completed with exit code 0 using the bundled
++SDL3 runtime:
++
++```sh
++src/lancer/bin/Release/net10.0/lancer --sdl-gpu-dds-upload-smoke
++```
++
++The smoke uploads BC5 normal data and a two-mip synthetic DXT1 DDS through the
++SDL_GPU texture path, batches seven resources, executes production Freelancer
++PBR variants, completes HDR/LDR pixel readback, and drains deferred resource
++retirement. It reports `SDL_GPU driver: vulkan` and exits after the retirement
++fence completes. The capability context smoke also passed at 96x64 and after
++resize at 128x80, including its HDR/Bloom/SSAO pixel probes; its minimize phase
++was skipped because this display did not deliver the requested minimized
++window state.
++
++The host's Vulkan adapter is not identified in these logs. The DXT1 file is
++synthetic, not a retail MAT or NAP asset, and the smoke does not isolate its
++visual contribution from the other PBR inputs. This verifies device reporting,
++compressed upload acceptance, production shader execution, readback and
++resource retirement, not retail texture parity or SDL_GPU quality on other
++adapters.
+--- a/patches/series
++++ b/patches/series
+@@ -673,3 +673,4 @@
+ client 2828-verify-sdl3-multistream-audio-mixing.patch
+ client 2829-use-sdl3-iostream-for-filesystem-reads.patch
+ client 2830-verify-sdl3-audio-stream-gain-and-mute.patch
++client 2831-report-sdlgpu-bc-texture-capabilities.patch

@@ -5,6 +5,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Xml;
 using System.Xml.Serialization;
 using LibreLancer.Graphics.Text;
@@ -49,7 +51,7 @@ namespace LibreLancer.Interface
 
         public static InterfaceResources FromFile(string file)
         {
-            using (var stream = File.OpenRead(file))
+            using (var stream = SDLIOStream.OpenRead(file))
             {
                 return (InterfaceResources) _serializer.Deserialize(stream)!;
             }
@@ -83,12 +85,11 @@ namespace LibreLancer.Interface
             {
                 var x = time;
                 var factor = (float) Math.Abs(Math.Sin(Math.PI * x * Animation.Speed));
-                return new Color4(
-                    MathHelper.Lerp(Animation.Color1.R, Animation.Color2.R, factor),
-                    MathHelper.Lerp(Animation.Color1.G, Animation.Color2.G, factor),
-                    MathHelper.Lerp(Animation.Color1.B, Animation.Color2.B, factor),
-                    MathHelper.Lerp(Animation.Color1.A * alphaFactor, Animation.Color2.A * alphaFactor, factor)
-                );
+
+                var aFactor = new Vector4(1, 1, 1, alphaFactor);
+                var c1 = ((Vector4)Animation.Color1) * aFactor;
+                var c2 = ((Vector4)Animation.Color2) * aFactor;
+                return Vector4.Lerp(c1, c2, factor);
             }
             else
                 return new Color4(Color.R, Color.G, Color.B, Color.A * alphaFactor);

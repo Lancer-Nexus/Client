@@ -9,6 +9,7 @@ namespace LancerEdit.GameContent.MissionEditor.NodeTypes.Conditions;
 public class CndPlayerLaunch : NodeTriggerEntry
 {
     public override string Name => "On Player Launch";
+    public override bool HasContent => false;
 
     public Cnd_PlayerLaunch Data = new();
     public CndPlayerLaunch(Entry entry): base(NodeColours.Condition)

@@ -24,8 +24,12 @@ public sealed class ActNagGreet : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Source", undoBuffer, () => ref Data.Source);
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
+        if (Controls.BeginEditorTable("ActNagGreetFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Source", undoBuffer, () => ref Data.Source, lookups.ShipsSolarsWithPlayer);
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsWithPlayer);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

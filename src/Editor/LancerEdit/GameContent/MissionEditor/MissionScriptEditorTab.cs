@@ -131,7 +131,7 @@ public sealed partial class MissionScriptEditorTab : GameContentTab
 
     bool ReadSavedPositions(string file)
     {
-        using var fileStream = File.OpenRead(file);
+        using var fileStream = SDLIOStream.OpenRead(file);
         var sections = IniFile.ParseFile(file, fileStream);
         var nodesSection = sections.FirstOrDefault(x => x.Name.Equals("nodes", StringComparison.OrdinalIgnoreCase));
         if (nodesSection == null)
@@ -681,10 +681,10 @@ public sealed partial class MissionScriptEditorTab : GameContentTab
     }
 
 
-    static bool SidebarHeader(string id)
+    static bool SidebarHeader(string id, bool startCollapsed = false)
     {
         ImGui.PushStyleColor(ImGuiCol.Header, ImGui.GetColorU32(ImGuiCol.FrameBg));
-        var r = ImGui.CollapsingHeader(id, ImGuiTreeNodeFlags.DefaultOpen);
+        var r = ImGui.CollapsingHeader(id, startCollapsed? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None);
         ImGui.PopStyleColor();
         return r;
     }

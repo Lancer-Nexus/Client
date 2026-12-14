@@ -1,0 +1,177 @@
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -252,23 +252,37 @@
+                 throw new InvalidOperationException("The selected SDL_GPU driver does not support production SPIR-V shaders.");
+ 
+             Console.WriteLine($"SDL_GPU production pipeline audit driver: {gpu.Driver}");
+-            var assembly = Assembly.Load("LibreLancer");
+-            var shaderCatalog = assembly.GetType("LibreLancer.Shaders.AllShaders", throwOnError: true)!;
+-            var bundles = shaderCatalog.GetFields(BindingFlags.Public | BindingFlags.Static)
++            var gameAssembly = Assembly.Load("LibreLancer");
++            var shaderCatalog = gameAssembly.GetType("LibreLancer.Shaders.AllShaders", throwOnError: true)!;
++            var gameBundles = shaderCatalog.GetFields(BindingFlags.Public | BindingFlags.Static)
+                 .Where(field => field.FieldType == typeof(ShaderBundle))
+                 .OrderBy(field => field.Name, StringComparer.Ordinal)
++                .Select(field => (Assembly: gameAssembly, Name: field.Name,
++                    ResourceName: field.Name + ".bin", UseProductionLayout: true))
+                 .ToArray();
+-            if (bundles.Length == 0)
+-                throw new InvalidDataException("The built-in shader catalog contains no shader bundles.");
++            var baseAssembly = Assembly.Load("LibreLancer.Base");
++            var baseBundles = baseAssembly.GetManifestResourceNames()
++                .Where(name => name.EndsWith(".bin", StringComparison.Ordinal))
++                .OrderBy(name => name, StringComparer.Ordinal)
++                .Select(name => (Assembly: baseAssembly,
++                    Name: Path.GetFileNameWithoutExtension(name), ResourceName: name,
++                    UseProductionLayout: false))
++                .ToArray();
++            if (gameBundles.Length == 0 || baseBundles.Length == 0)
++                throw new InvalidDataException("The built-in game or base shader bundle set is empty.");
++            var bundles = gameBundles.Concat(baseBundles).ToArray();
+ 
+             var totalVariants = 0;
+-            foreach (var field in bundles)
+-            {
+-                var resourceName = field.Name + ".bin";
+-                using var stream = assembly.GetManifestResourceStream(resourceName)
+-                                   ?? throw new FileNotFoundException($"Missing embedded production shader bundle {resourceName}.");
++            var totalSeparateImages = 0;
++            var totalSeparateSamplers = 0;
++            foreach (var item in bundles)
++            {
++                using var stream = item.Assembly.GetManifestResourceStream(item.ResourceName)
++                                   ?? throw new FileNotFoundException($"Missing embedded production shader bundle {item.ResourceName}.");
+                 var bundle = BytecodesBundle.FromStream(stream);
+                 var pipelinesCreated = 0;
++                var separateImageCount = 0;
++                var separateSamplerCount = 0;
+                 for (var index = 0; index < bundle.ShaderCount; index++)
+                 {
+                     var shaderBytes = bundle.GetShader(index);
+@@ -282,9 +296,17 @@
+                     try
+                     {
+                         var program = SDL3GpuShaderProgramReader.Parse(shaderBytes);
++                        var separateImages = program.Vertex.BindingRemaps.Concat(program.Fragment.BindingRemaps)
++                            .Count(binding => binding.Kind == SDL3GpuResourceKind.SeparateImage);
++                        var separateSamplers = program.Vertex.BindingRemaps.Concat(program.Fragment.BindingRemaps)
++                            .Count(binding => binding.Kind == SDL3GpuResourceKind.SeparateSampler);
++                        separateImageCount += separateImages;
++                        separateSamplerCount += separateSamplers;
+                         var reflectedAttributes = ReflectVertexAttributes(program.Vertex.Code,
+                             out var reflectedStride);
+-                        var actualLayout = GetProductionVertexInputLayout(field.Name, productionLayoutResolver);
++                        var actualLayout = item.UseProductionLayout
++                            ? GetProductionVertexInputLayout(item.Name, productionLayoutResolver)
++                            : null;
+                         var attributes = actualLayout?.Attributes ?? reflectedAttributes;
+                         var vertexStride = actualLayout?.Stride ?? reflectedStride;
+                         vertexShader = CreateSpirvShader(device, program.Vertex,
+@@ -299,7 +321,7 @@
+                     catch (Exception exception)
+                     {
+                         throw new InvalidOperationException(
+-                            $"SDL_GPU rejected production pipeline {field.Name}, feature mask 0x{features:X8}.", exception);
++                            $"SDL_GPU rejected production pipeline {item.Name}, feature mask 0x{features:X8}.", exception);
+                     }
+                     finally
+                     {
+@@ -312,11 +334,17 @@
+                     }
+                 }
+ 
+-                Console.WriteLine($"{field.Name}: {pipelinesCreated} production pipelines created.");
+-            }
+-
+-            Console.WriteLine($"SDL_GPU production pipeline audit passed: {bundles.Length} bundles, " +
+-                              $"{totalVariants} pipelines created and released.");
++                totalSeparateImages += separateImageCount;
++                totalSeparateSamplers += separateSamplerCount;
++                Console.WriteLine($"{item.Name}: {pipelinesCreated} production pipelines created; " +
++                                  $"separate image descriptors={separateImageCount}, " +
++                                  $"separate sampler descriptors={separateSamplerCount}.");
++            }
++
++            Console.WriteLine($"SDL_GPU production pipeline audit passed: {gameBundles.Length} game bundles, " +
++                              $"{baseBundles.Length} base bundles, {totalVariants} pipelines created and released; " +
++                              $"separate image descriptors={totalSeparateImages}, " +
++                              $"separate sampler descriptors={totalSeparateSamplers}.");
+             return totalVariants == 0 ? 1 : 0;
+         }
+         catch (Exception exception)
+--- a/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-combined-sampler-20261031.md
+@@ -24,10 +24,13 @@
+ - The same smoke reports PBR variants 512 and 768 with three and four combined
+   sampled-image descriptors. The production PBR fixture readback is
+   `(200,150,0,255)` and its HDR/LDR color-space check passes.
+-- The production pipeline audit ran on Vulkan and created/released all 3,496
+-  variants across the 27 `LibreLancer` shader bundles. This checks pipeline
+-  creation, not per-variant draws or the separate `LibreLancer.Base` postprocess
+-  bundles.
++- The expanded production pipeline audit ran on Vulkan and created/released
++  3,516 variants across 27 game and 11 `LibreLancer.Base` bundles. It reports
++  24 separate-image and 12 separate-sampler descriptors, all in SMAA bundles:
++  blending-weight (12/4), edge-detection (4/4), and neighborhood-blending
++  (8/4). This proves pipeline creation only; no per-variant resource bind or draw
++  was submitted. `SDL3GpuShader` still has no binding route for these separate
++  image descriptors.
+ - Patch 2768 applies the combined binding annotation to the remaining paired
+   renderer resources in Basic, detail-map, atmosphere, particle, nebula, bloom,
+   SSAO, and tonemap shaders. The rebuilt 27 bundles and 3,496 variants all pass
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -76,12 +76,13 @@
+ check. The default HDR-source smoke still fails its center comparison
+ `(23,118,174,255)` versus `(226,214,230,255)` and needs a separate probe review.
+ Patch 2768 extends the combined descriptor convention to other paired material
+-and postprocessing shaders. The Vulkan production-pipeline audit created and
+-released all 3,496 variants in the 27 `LibreLancer` bundles; it does not submit
+-all variants as draws or include `LibreLancer.Base` postprocess bundles. SMAA
+-shared samplers and the live `IRenderContext` adapter remain open. The Release
+-build and metadata audit pass. These are synthetic Vulkan results; no verified
+-active NAP manifest was used.
++and postprocessing shaders. Patch 2770 extends pipeline creation audit to both
++assemblies: 3,516 pipelines across 27 game and 11 Base bundles create and release
++on Vulkan. It also reports 24 separate-image and 12 separate-sampler descriptors
++in the three SMAA bundles. These shaders still lack a live resource-binding
++path; the audit does not bind or draw them. The live `IRenderContext` adapter
++also remains open. The Release build and metadata audit pass. These are synthetic
++Vulkan results; no verified active NAP manifest was used.
+ 
+ Patch 2760 recognizes `SeparateSampler` resources as SDL sampler slots. The production PBR diagnostic now accepts the reflected sampler map for paired separate-image/sampler SPIR-V; unpaired separate images remain outside the sampler binding contract.
+ Patch 2761 replaces the invalid internal opaque blend pair with valid disabled-blend factors in SDL pipeline descriptors. The verified active-NAP skinned-DFM run on Vulkan/RTX 5060 creates the PBR pipelines and records production PBR draws without a Vulkan/device error. Reflection reports vertex storage binding `set 0, binding 9 -> SDL slot 0`; the 1,792-byte bone buffer is passed through that slot.
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1731,10 +1731,12 @@
+ shaders to SDL-compatible combined descriptors. A Vulkan fixture smoke passes
+ copy readback and PBR HDR/LDR checks. The production pipeline audit also created
+ and released all 3,496 variants in the 27 `LibreLancer` game shader bundles.
+-That audit does not exercise every variant with resource bindings or draws and
+-does not include `LibreLancer.Base` postprocess bundles. The default HDR-copy
+-center expectation still disagrees with its readback; SMAA uses shared samplers
+-across separate textures; and no live SDL_GPU `IRenderContext` is wired into
+-`RenderContext`. Retail/NAP visual parity remains unverified for this backend.
++Patch 2770 extends the audit to the 11 `LibreLancer.Base` bundles: 3,516 total
++pipelines create and release. The descriptor inventory exposes 24 separate
++images and 12 separate samplers in SMAA's three bundles; these still lack a
++resource-binding route and were not submitted as draws. The default HDR-copy
++center expectation still disagrees with its readback, and no live SDL_GPU
++`IRenderContext` is wired into `RenderContext`. Retail/NAP visual parity remains
++unverified for this backend.
+ Evidence: [combined sampler audit](evidence/renderer/sdl-gpu-combined-sampler-20261031.md)
+ and [pipeline owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/patches/series
++++ b/patches/series
+@@ -612,3 +612,4 @@
+ client 2767-sdl-gpu-pbr-combined-samplers.patch
+ client 2768-sdl-gpu-combined-samplers.patch
+ client 2769-document-sdl-gpu-pipeline-audit.patch
++client 2770-audit-base-renderer-shader-pipelines.patch
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -704,3 +704,4 @@
+ | 2767 | Compile production PBR samplers as combined SDL_GPU bindings |
+ | 2768 | Use combined sampled-image bindings across renderer shaders |
+ | 2769 | Record SDL_GPU Vulkan pipeline audit and remaining gaps |
++| 2770 | Audit SDL_GPU pipelines in Base postprocessing shaders |

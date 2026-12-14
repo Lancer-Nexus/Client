@@ -163,12 +163,12 @@ public class Project
         Load();
     }
 
-    public void WriteResources() => File.WriteAllText(Path.Combine(XmlFolder, "resources.xml"), UiData.Resources.ToXml());
+    public void WriteResources() => SDLIOStream.WriteAllText(Path.Combine(XmlFolder, "resources.xml"), UiData.Resources.ToXml());
 
     private void WriteBlankFiles()
     {
         var resources = new InterfaceResources();
-        File.WriteAllText(Path.Combine(XmlFolder, "resources.xml"), resources.ToXml());
-        File.WriteAllText(Path.Combine(XmlFolder, "stylesheet.xml"), "<Stylesheet></Stylesheet>");
+        SDLIOStream.WriteAllText(Path.Combine(XmlFolder, "resources.xml"), resources.ToXml());
+        SDLIOStream.WriteAllText(Path.Combine(XmlFolder, "stylesheet.xml"), "<Stylesheet></Stylesheet>");
     }
 }

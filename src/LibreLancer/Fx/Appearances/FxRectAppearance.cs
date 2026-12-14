@@ -75,7 +75,7 @@ namespace LibreLancer.Fx
         public override void Draw(ParticleEffectInstance instance, AppearanceReference node, int nodeIdx,
             Matrix4x4 transform, float sparam)
         {
-            var node_tr = instance.NodeWorldTransforms[node.NodeIdx];
+            var node_tr = instance.NodeTransforms[node.NodeIdx];
             var count = instance.Buffer.GetCount(nodeIdx);
             TextureHandler.Update(Texture, instance.Resources!);
 
@@ -85,6 +85,9 @@ namespace LibreLancer.Fx
                 particle.Normal = GetNormal(particle.Velocity, particle.Normal);
 
                 var time = particle.TimeAlive / particle.LifeSpan;
+                var a = Alpha!.GetValue(sparam, time);
+                if (a <= ParticleEffectPool.MinimumVisibleAlpha)
+                    continue;
                 var src_pos = particle.Position;
                 var l = Length!.GetValue(sparam, time);
                 var w = Width!.GetValue(sparam, time);
@@ -100,7 +103,6 @@ namespace LibreLancer.Fx
                 if (!PassesVisibilityFields(node, instance, p, sparam))
                     continue;
                 var c = Color!.GetValue(sparam, time);
-                var a = Alpha!.GetValue(sparam, time);
                 var n = Vector3.TransformNormal(particle.Normal, node_tr);
                 if (ViewingAngleFade)
                 {

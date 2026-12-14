@@ -25,8 +25,12 @@ public sealed class ActSetNnState : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Objective", undoBuffer, () => ref Data.Objective, lookups.Objectives);
-        Controls.CheckboxUndo("Complete", undoBuffer, () => ref Data.Complete);
+        if (Controls.BeginEditorTable("ActSetNnStateFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Objective", undoBuffer, () => ref Data.Objective, lookups.Objectives);
+            Controls.CheckboxUndo("Complete", undoBuffer, () => ref Data.Complete);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -22,7 +22,11 @@ public class CndPopUpDialog : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("PopUp Option", undoBuffer, () => ref Data.PopUpOption);
+        if (Controls.BeginEditorTable("OnLocationEnterFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.Combo("PopUp Option", undoBuffer, () => ref Data.PopUpOption);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

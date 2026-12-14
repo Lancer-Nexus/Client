@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) Callum McGing
+﻿// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
@@ -40,6 +40,7 @@ namespace LibreLancer.Server
 {
     public class GameServer
     {
+        public bool LocalPlayerInvulnerable { get; set; }
         public string ServerName = "Librelancer Server";
         public string ServerDescription = "Description of the server is here.";
     public string ServerNews = "News of the server goes here";
@@ -52,6 +53,7 @@ namespace LibreLancer.Server
         public System.Security.Cryptography.X509Certificates.X509Certificate2? NpcTransferCaCertificate { get; set; }
     public string? SystemId { get; set; }
     public string[] SystemIds { get; set; } = [];
+        public bool DynamicMarketV1Enabled { get; set; }
     public bool OwnsSystem(string system) =>
         SystemIds.Length > 0 ? SystemIds.Contains(system, StringComparer.OrdinalIgnoreCase) :
         string.Equals(SystemId, system, StringComparison.OrdinalIgnoreCase);
@@ -129,6 +131,7 @@ namespace LibreLancer.Server
             var systemId = world.System.Nickname.ToLowerInvariant();
             Guid? after = null;
             var seen = new HashSet<Guid>();
+            var recoveries = new List<NpcCheckpointRecoveryV1>();
             while (true)
             {
                 var page = await outbox.GetRecoveryPageAsync(systemId, after, cancellationToken)
@@ -139,36 +142,52 @@ namespace LibreLancer.Server
                         throw new InvalidDataException("Coordinator repeated an NPC checkpoint across recovery pages.");
                     var recovery = await outbox.GetRecoveryCheckpointAsync(checkpointId, systemId,
                         cancellationToken).ConfigureAwait(false);
-                    if (recovery is not null)
-                        RestoreNpcCheckpoint(world, recovery);
+                    if (recovery is not null) recoveries.Add(recovery);
                 }
                 if (page.NextAfterCheckpointId is null) break;
                 after = page.NextAfterCheckpointId;
             }
+            if (recoveries.Count == 0) return;
+            try
+            {
+                RestoreNpcCheckpointBatch(world, recoveries);
+            }
+            catch (Exception error)
+            {
+                FLLog.Error("NPC Checkpoint", $"Recovery failed for {recoveries.Count} checkpoints in {systemId} ({error.GetType().Name}: {error.Message}).");
+                throw;
+            }
         }
 
-        private static void RestoreNpcCheckpoint(ServerWorld world, NpcCheckpointRecoveryV1 recovery)
+        private static void RestoreNpcCheckpointBatch(ServerWorld world, IReadOnlyList<NpcCheckpointRecoveryV1> recoveries)
         {
-            var checkpoint = recovery.Snapshot;
+            var checkpoints = recoveries.Select(recovery => recovery.Snapshot).ToArray();
+            var npcs = checkpoints.SelectMany(checkpoint => checkpoint.Npcs).ToArray();
+            if (npcs.Length == 0 || npcs.Select(npc => npc.NpcId).Distinct().Count() != npcs.Length)
+                throw new InvalidDataException("NPC checkpoint recovery contains no members or duplicate stable IDs.");
+            foreach (var checkpoint in checkpoints)
+                NpcCheckpointContractValidator.Validate(checkpoint);
             var snapshot = new NpcTransferSnapshot
             {
-                TransferId = checkpoint.RequestId,
-                NpcIds = checkpoint.Npcs.Select(npc => npc.NpcId).ToArray(),
-                Npcs = checkpoint.Npcs,
-                TargetSystemId = checkpoint.SystemId,
-                Formations = checkpoint.Formations
+                TransferId = checkpoints[0].RequestId,
+                NpcIds = npcs.Select(npc => npc.NpcId).ToArray(),
+                Npcs = npcs,
+                TargetSystemId = checkpoints[0].SystemId,
+                Formations = checkpoints.SelectMany(checkpoint => checkpoint.Formations).ToArray()
             };
-            NpcTransferContractValidator.Validate(snapshot);
-            world.NPCs.RestoreTransfer(snapshot, incrementOwnershipVersion: false,
+            world.NPCs.RestoreCheckpointBatch(snapshot,
                 expectedSystemId: world.System.Nickname.ToLowerInvariant());
-            var memberIds = snapshot.NpcIds.ToHashSet();
-            var members = world.GameWorld.Objects.Where(obj =>
-                    obj.TryGetComponent<Components.SNPCComponent>(out var npc) && memberIds.Contains(npc.NpcId))
-                .ToArray();
-            if (members.Length != memberIds.Count)
-                throw new InvalidDataException("NPC checkpoint recovery did not activate its complete member set.");
-            world.Population.AdoptRecoveredCheckpointGroup(members);
-            FLLog.Info("NPC Checkpoint", $"Restored checkpoint {checkpoint.RequestId:D} in {world.System.Nickname} ({members.Length} ships).");
+            foreach (var checkpoint in checkpoints)
+            {
+                var memberIds = checkpoint.Npcs.Select(npc => npc.NpcId).ToHashSet();
+                var members = world.GameWorld.Objects.Where(obj =>
+                        obj.TryGetComponent<Components.SNPCComponent>(out var npc) && memberIds.Contains(npc.NpcId))
+                    .ToArray();
+                if (members.Length != memberIds.Count)
+                    throw new InvalidDataException("NPC checkpoint recovery did not activate its complete member set.");
+                world.Population.AdoptRecoveredCheckpointGroup(members);
+                FLLog.Info("NPC Checkpoint", $"Restored checkpoint {checkpoint.RequestId:D} in {world.System.Nickname} ({members.Length} ships).");
+            }
         }
 
         internal bool TryQueueNpcTerminalCheckpoint(ServerWorld world, LibreLancer.World.GameObject terminal,
@@ -531,7 +550,18 @@ namespace LibreLancer.Server
             CancellationToken cancellationToken = default)
         {
             if (jumpers.Length == 0)
+            {
+                if (transferId == Guid.Empty || string.IsNullOrWhiteSpace(NpcTransferStagingDirectory))
+                    throw new InvalidOperationException("NPC transfer staging is not configured for an empty handoff.");
+                var snapshotPath = GetNpcSourceSnapshotPath(transferId);
+                var markerPath = GetNpcNoNpcMarkerPath(transferId);
+                if (NpcTransferJournalContract.Resolve(File.Exists(snapshotPath), File.Exists(markerPath)) ==
+                    NpcTransferJournalDisposition.Conflict)
+                    throw new InvalidDataException("Empty NPC handoff conflicts with an existing source snapshot.");
+                await WriteNpcSnapshotAtomicallyAsync(markerPath, NpcTransferJournalContract.EmptyMarkerBytes,
+                    cancellationToken).ConfigureAwait(false);
                 return;
+            }
             if (sourceWorld is null)
                 throw new InvalidOperationException("NPC source world is unavailable for a cross-instance jump.");
             if (transferId == Guid.Empty || string.IsNullOrWhiteSpace(InstanceId) ||
@@ -575,7 +605,7 @@ namespace LibreLancer.Server
                 string.IsNullOrWhiteSpace(prepared.TargetEndpoint))
                 throw new InvalidDataException("Coordinator returned an invalid NPC transfer reservation.");
 
-            if (missionRuntime is not null && (leaseVersion < 0 || missionRuntime.Player.Character?.ID != characterId))
+            if (missionRuntime is not null && (leaseVersion <= 0 || missionRuntime.Player.StableCharacterId != characterId))
                 throw new InvalidDataException("Mission NPC transfer does not match its source character lease.");
             if (missionRuntime is not null && !transferLeaseVersions.TryAdd(transferId, leaseVersion) &&
                 (!transferLeaseVersions.TryGetValue(transferId, out var knownVersion) || knownVersion != leaseVersion))
@@ -650,6 +680,11 @@ namespace LibreLancer.Server
                 await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken).ConfigureAwait(false);
             try
             {
+                if (IsEmptyNpcTransfer(transferId))
+                {
+                    File.Delete(GetNpcNoNpcMarkerPath(transferId));
+                    return;
+                }
                 var path = GetNpcSourceSnapshotPath(transferId);
                 var recovery = await ReadNpcTransferRecoveryAsync(transferId, cancellationToken).ConfigureAwait(false);
                 if (recovery is null)
@@ -718,6 +753,8 @@ namespace LibreLancer.Server
                 await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken).ConfigureAwait(false);
             try
             {
+            if (IsEmptyNpcTransfer(transferId))
+                return;
             var result = await ReadNpcTransferRecoveryAsync(transferId, cancellationToken).ConfigureAwait(false);
             if (result is null)
                 throw new InvalidDataException("Coordinator lost the prepared NPC transfer journal.");
@@ -731,6 +768,15 @@ namespace LibreLancer.Server
 
         private async Task MarkNpcTransferSourceReleasedAsync(Guid transferId, CancellationToken cancellationToken)
         {
+            while (!npcSourceTransferResolutions.TryAdd(transferId, 0))
+                await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken).ConfigureAwait(false);
+            try
+            {
+            if (IsEmptyNpcTransfer(transferId))
+            {
+                File.Delete(GetNpcNoNpcMarkerPath(transferId));
+                return;
+            }
             var result = await ReadNpcTransferRecoveryAsync(transferId, cancellationToken).ConfigureAwait(false);
             if (result is null)
                 throw new InvalidDataException("Coordinator lost the committed NPC transfer journal.");
@@ -743,6 +789,8 @@ namespace LibreLancer.Server
             var path = GetNpcSourceSnapshotPath(transferId);
             if (File.Exists(path))
                 File.Delete(path);
+            }
+            finally { npcSourceTransferResolutions.TryRemove(transferId, out _); }
         }
 
         /// <summary>Recovers source-side NPC handoffs even when the player object was lost during a process restart.</summary>
@@ -1040,6 +1088,23 @@ namespace LibreLancer.Server
         private string GetNpcSourceSnapshotPath(Guid transferId) =>
             Path.Combine(NpcTransferStagingDirectory!, $"{transferId:N}.source.msgpack");
 
+        private string GetNpcNoNpcMarkerPath(Guid transferId) =>
+            Path.Combine(NpcTransferStagingDirectory!, $"{transferId:N}.no-npcs");
+
+        private bool IsEmptyNpcTransfer(Guid transferId)
+        {
+            var snapshotPath = GetNpcSourceSnapshotPath(transferId);
+            var markerPath = GetNpcNoNpcMarkerPath(transferId);
+            var disposition = NpcTransferJournalContract.Resolve(File.Exists(snapshotPath), File.Exists(markerPath));
+            if (disposition == NpcTransferJournalDisposition.Conflict)
+                throw new InvalidDataException("NPC transfer has both an empty marker and a source snapshot.");
+            if (disposition != NpcTransferJournalDisposition.Empty)
+                return false;
+            if (!NpcTransferJournalContract.IsEmptyMarker(File.ReadAllBytes(markerPath)))
+                throw new InvalidDataException("NPC transfer empty marker is invalid.");
+            return true;
+        }
+
         private static NpcTransferSnapshot BuildNpcTransferSnapshot(Guid transferId, string targetSystemId,
             MissionRuntime? missionRuntime, JumperNpc[] jumpers, string? targetArrivalObject = null)
         {
@@ -1047,7 +1112,7 @@ namespace LibreLancer.Server
             if (npcIds.Any(id => id == Guid.Empty) || npcIds.Distinct().Count() != npcIds.Length ||
                 jumpers.Any(jumper => jumper.RuntimeSnapshot is null || jumper.OwnershipVersion <= 0))
                 throw new InvalidDataException("A jumping NPC has no Coordinator identity or transferable runtime snapshot.");
-            var characterId = missionRuntime?.Player.Character?.ID;
+            var characterId = missionRuntime?.Player.StableCharacterId;
             var formations = CaptureNpcFormations(transferId, characterId, jumpers);
             foreach (var jumper in jumpers)
             {
@@ -1113,8 +1178,8 @@ namespace LibreLancer.Server
         {
             var context = state.MissionState.Length == 0 ? null :
                 JsonSerializer.Deserialize<NpcMissionTransferContext>(state.MissionState);
-            if (missionRuntime.Player.Character?.ID is not > 0 || context is not { CharacterId: > 0 } ||
-                context.CharacterId != missionRuntime.Player.Character.ID ||
+            if (missionRuntime.Player.StableCharacterId is not > 0 || context is not { CharacterId: > 0 } ||
+                context.CharacterId != missionRuntime.Player.StableCharacterId ||
                 string.IsNullOrWhiteSpace(context.MissionNickname) ||
                 !string.Equals(missionRuntime.MissionNickname, context.MissionNickname,
                     StringComparison.OrdinalIgnoreCase))
@@ -1349,7 +1414,7 @@ namespace LibreLancer.Server
             var context = JsonSerializer.Deserialize<NpcMissionTransferContext>(state.MissionState);
             if (context is not { CharacterId: > 0 } || string.IsNullOrWhiteSpace(context.MissionNickname))
                 return null;
-            return GetConnectedPlayers().FirstOrDefault(player => player.Character?.ID == context.CharacterId &&
+            return GetConnectedPlayers().FirstOrDefault(player => player.StableCharacterId == context.CharacterId &&
                 player.MissionRuntime != null && string.Equals(player.MissionRuntime.MissionNickname,
                     context.MissionNickname, StringComparison.OrdinalIgnoreCase))?.MissionRuntime;
         }
@@ -1579,7 +1644,7 @@ namespace LibreLancer.Server
                 return snapshot;
             var arrival = world.GameWorld.GetObject(snapshot.TargetArrivalObject)
                 ?? throw new InvalidDataException($"NPC transfer arrival object '{snapshot.TargetArrivalObject}' is missing.");
-            return RebaseNpcSnapshotAtArrival(snapshot, arrival.WorldTransform.Position);
+            return RebaseNpcSnapshotAtArrival(snapshot, arrival.Transform.Position);
         }
 
         internal static NpcTransferSnapshot RebaseNpcSnapshotAtArrival(NpcTransferSnapshot snapshot,
@@ -1694,6 +1759,110 @@ namespace LibreLancer.Server
             return Convert.ToBase64String(HMACSHA256.HashData(key, payload))
                 .TrimEnd('=').Replace('+', '-').Replace('/', '_');
         }
+        public Task<GatewayCharacterLease> ResolveAndAcquireCharacterLeaseAsync(Guid accountId, Guid sessionId,
+            string displayName, CancellationToken cancellationToken = default)
+        {
+            if (!ClusterTransfersEnabled || accountId == Guid.Empty || sessionId == Guid.Empty)
+                throw new InvalidOperationException("Gateway character leasing is not configured for this player.");
+            GatewayCharacterLeaseClient client;
+            lock (gatewayCharacterLeaseClientLock)
+            {
+                gatewayCharacterLeaseClient ??= new GatewayCharacterLeaseClient(
+                    new Uri(LoginUrl!, UriKind.Absolute), TransferInstanceKey!, transferHttp);
+                client = gatewayCharacterLeaseClient;
+            }
+            return client.ResolveAndAcquireAsync(accountId, sessionId, displayName, cancellationToken);
+        }
+
+        public Task<long> ResolveCharacterIdentityAsync(Guid accountId, Guid sessionId, string displayName,
+            CancellationToken cancellationToken = default)
+        {
+            if (!ClusterTransfersEnabled || accountId == Guid.Empty || sessionId == Guid.Empty)
+                throw new InvalidOperationException("Gateway character identity is not configured for this player.");
+            return GetGatewayCharacterLeaseClient().ResolveCharacterIdentityAsync(accountId, sessionId, displayName,
+                cancellationToken);
+        }
+
+        public Task<long> RegisterNewCharacterAsync(Guid accountId, Guid sessionId, string displayName,
+            byte[] initialSaveGame, string? systemId, CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().RegisterNewCharacterAsync(accountId, sessionId, displayName,
+                initialSaveGame, systemId, cancellationToken);
+
+        public Task<CharacterRosterEntryV1[]> ListGatewayCharactersAsync(Guid accountId, Guid sessionId,
+            CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().ListCharactersAsync(accountId, sessionId, cancellationToken);
+
+        public Task<CharacterSaveSnapshotV1?> ReadCharacterPreviewAsync(Guid accountId, Guid sessionId,
+            long characterId, CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().ReadCharacterPreviewAsync(accountId, sessionId, characterId,
+                cancellationToken);
+
+        public Task DeleteGatewayCharacterAsync(Guid accountId, Guid sessionId, long characterId,
+            CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().DeleteCharacterAsync(accountId, sessionId, characterId,
+                cancellationToken);
+
+        public Task<GatewayCharacterLease> RenewCharacterLeaseAsync(long characterId, string leaseToken,
+            long leaseVersion, CancellationToken cancellationToken = default)
+        {
+            if (!ClusterTransfersEnabled || characterId <= 0 || leaseVersion <= 0)
+                throw new InvalidOperationException("Gateway character lease renewal is not configured.");
+            GatewayCharacterLeaseClient client;
+            lock (gatewayCharacterLeaseClientLock)
+            {
+                gatewayCharacterLeaseClient ??= new GatewayCharacterLeaseClient(
+                    new Uri(LoginUrl!, UriKind.Absolute), TransferInstanceKey!, transferHttp);
+                client = gatewayCharacterLeaseClient;
+            }
+            return client.RenewAsync(characterId, leaseToken, leaseVersion, cancellationToken);
+        }
+
+        public Task ReleaseCharacterLeaseAsync(long characterId, Guid sessionId, string leaseToken,
+            long leaseVersion, CancellationToken cancellationToken = default)
+        {
+            if (!ClusterTransfersEnabled || characterId <= 0 || sessionId == Guid.Empty || leaseVersion <= 0)
+                throw new InvalidOperationException("Gateway character lease release is not configured.");
+            return GetGatewayCharacterLeaseClient().ReleaseAsync(characterId, sessionId, leaseToken, leaseVersion,
+                cancellationToken);
+        }
+
+        public Task<LancerNexus.Protocol.CharacterSaveSnapshotV1?> ReadCharacterSnapshotAsync(long characterId,
+            string leaseToken, long leaseVersion, CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().ReadSnapshotAsync(characterId, leaseToken, leaseVersion, cancellationToken);
+
+        public Task<long> WriteCharacterSnapshotAsync(long characterId, string leaseToken, long leaseVersion,
+            long revision, byte[] payload, string? systemId, CancellationToken cancellationToken = default) =>
+            GetGatewayCharacterLeaseClient().WriteSnapshotAsync(characterId, leaseToken, leaseVersion, revision,
+                payload, systemId, cancellationToken);
+
+        public Task<MarketTradeQuoteReadResponseV1> ReadMarketTradeQuoteAsync(
+            MarketTradeQuoteReadRequestV1 request, CancellationToken cancellationToken = default)
+        {
+            if (!DynamicMarketV1Enabled)
+                throw new InvalidOperationException("Dynamic market v1 is disabled for this instance.");
+            return GetGatewayCharacterLeaseClient().ReadMarketTradeQuoteAsync(request, cancellationToken);
+        }
+
+        public Task<MarketTradeCommitResponseV1> CommitMarketTradeAsync(
+            MarketTradeCommitRequestV1 request, CancellationToken cancellationToken = default)
+        {
+            if (!DynamicMarketV1Enabled)
+                throw new InvalidOperationException("Dynamic market v1 is disabled for this instance.");
+            return GetGatewayCharacterLeaseClient().CommitMarketTradeAsync(request, cancellationToken);
+        }
+
+        private GatewayCharacterLeaseClient GetGatewayCharacterLeaseClient()
+        {
+            if (!ClusterTransfersEnabled)
+                throw new InvalidOperationException("Gateway character persistence is not configured.");
+            lock (gatewayCharacterLeaseClientLock)
+            {
+                gatewayCharacterLeaseClient ??= new GatewayCharacterLeaseClient(
+                    new Uri(LoginUrl!, UriKind.Absolute), TransferInstanceKey!, transferHttp);
+                return gatewayCharacterLeaseClient;
+            }
+        }
+
     public int? TestNewCharacterRank { get; set; }
     public string? TestMissionNickname { get; set; }
 
@@ -1703,6 +1872,8 @@ namespace LibreLancer.Server
         Timeout = TimeSpan.FromSeconds(30)
     };
     private readonly ConcurrentDictionary<Guid, long> transferLeaseVersions = new();
+    private readonly object gatewayCharacterLeaseClientLock = new();
+    private GatewayCharacterLeaseClient? gatewayCharacterLeaseClient;
 
         public async Task<LancerNexus.Protocol.AdminQueryResponse> QueryAdministrationAsync(
             LancerNexus.Protocol.GameAdminQueryRequest body)
@@ -1750,7 +1921,7 @@ namespace LibreLancer.Server
                 GetTransferGatewayUrl("/api/v1/game/admin/permissions/check"));
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", TransferInstanceKey!);
             request.Content = JsonContent.Create(new GamePermissionCheckRequest(player.AccountId,
-                player.GatewaySessionId, player.Character.ID, player.GatewayTransferId, permission, player.System));
+                player.GatewaySessionId, player.StableCharacterId, player.GatewayTransferId, permission, player.System));
             using var response = await transferHttp.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode) return false;
             var result = await response.Content.ReadFromJsonAsync<GamePermissionCheckResponse>(timeout.Token);
@@ -1774,6 +1945,10 @@ namespace LibreLancer.Server
         public BaselinePriceBundle BaselineGoodPrices;
 
         private volatile bool running = false;
+        private int isStopping;
+        private int shutdownCheckpointing;
+        public bool IsStopping => Volatile.Read(ref isStopping) != 0;
+        private bool IsShutdownCheckpointing => Volatile.Read(ref shutdownCheckpointing) != 0;
 
         public GameListener? Listener;
         private Thread gameThread = null!;
@@ -1878,6 +2053,7 @@ namespace LibreLancer.Server
 
         public void Stop()
         {
+            BeginGracefulShutdown();
             running = false;
             gameThread.Join();
             foreach (var allocator in npcIdentityAllocators.Values)
@@ -1888,6 +2064,10 @@ namespace LibreLancer.Server
             npcTransferHttp.Dispose();
             updateRunner.Dispose();
         }
+
+        public void BeginGracefulShutdown() => Interlocked.Exchange(ref isStopping, 1);
+
+        public void BeginShutdownCheckpointing() => Interlocked.Exchange(ref shutdownCheckpointing, 1);
 
         private Dictionary<StarSystem, ServerWorld> worlds = new();
         private ConcurrentQueue<Action> worldRequests = new();
@@ -1962,6 +2142,26 @@ namespace LibreLancer.Server
 
         public IEnumerable<Player> AllPlayers => GetConnectedPlayers();
 
+        public async Task<(int Saved, int Skipped, int Failed)> FlushGatewayCharacterSnapshotsAsync()
+        {
+            var players = GetConnectedPlayers().ToArray();
+            var results = await Task.WhenAll(players.Select(async player =>
+            {
+                try
+                {
+                    return (Saved: await player.QueueGatewayShutdownSnapshot().ConfigureAwait(false), Failed: false);
+                }
+                catch (Exception error)
+                {
+                    FLLog.Error("Gateway", $"Shutdown snapshot failed for character {player.StableCharacterId} ({error.GetType().Name}).");
+                    return (Saved: false, Failed: true);
+                }
+            })).ConfigureAwait(false);
+            var saved = results.Count(result => result.Saved);
+            var failed = results.Count(result => result.Failed);
+            return (saved, players.Length - saved - failed, failed);
+        }
+
         public Player? GetConnectedPlayer(string name) =>
             GetConnectedPlayers().FirstOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
@@ -1974,7 +2174,7 @@ namespace LibreLancer.Server
         {
             if (transferId == Guid.Empty || characterId <= 0)
                 throw new ArgumentException("Transfer and character IDs must be valid.");
-            var player = GetConnectedPlayers().SingleOrDefault(x => x.Character?.ID == characterId);
+            var player = GetConnectedPlayers().SingleOrDefault(x => x.StableCharacterId == characterId);
             if (player == null)
                 return Task.FromException<byte[]>(new InvalidOperationException("Character is not connected to this instance."));
             return player.FreezeForTransferAsync(transferId, characterId, targetSystem, target);
@@ -1989,7 +2189,7 @@ namespace LibreLancer.Server
             string targetSystem, string target,
             CancellationToken cancellationToken = default)
         {
-            if (leaseVersion < 0)
+            if (leaseVersion <= 0)
                 throw new ArgumentOutOfRangeException(nameof(leaseVersion));
             var gatewayUrl = GetTransferGatewayUrl($"/api/v1/game/freeze-transfer/{transferId:D}");
             if (!transferLeaseVersions.TryAdd(transferId, leaseVersion) &&
@@ -2094,16 +2294,17 @@ namespace LibreLancer.Server
                 {
                     var claims = await VerifyTransferTicketAsync(transferId, transferTicket, cancellationToken)
                         .ConfigureAwait(false);
-                    if (claims.TransferId != transferId || claims.Guid == Guid.Empty || claims.CharacterId <= 0 ||
+                    if (claims.TransferId != transferId || claims.Guid == Guid.Empty || claims.SessionId == Guid.Empty ||
+                        claims.CharacterId <= 0 ||
                         // Status.LeaseVersion is the committed version; before commit it is unset (0).
                         // Gateway verifies the signed source version and fences the atomic lease commit.
-                        claims.LeaseVersion < 0 ||
+                        claims.LeaseVersion <= 0 ||
                         !string.Equals(claims.InstanceId, InstanceId, StringComparison.Ordinal) ||
                         !string.Equals(claims.SystemId, status.TargetSystemId, StringComparison.Ordinal) ||
                         !string.Equals(claims.SourceInstanceId, status.SourceInstanceId, StringComparison.Ordinal))
                         throw new InvalidDataException("Gateway transfer ticket claims do not match the target transfer.");
 
-                    await Database.RecordTransferSnapshotImportAsync(transferId, claims.Guid, claims.CharacterId,
+                    await Database.RecordTransferSnapshotImportAsync(transferId, claims.Guid, claims.SessionId, claims.CharacterId,
                         claims.SourceInstanceId, claims.InstanceId, claims.SystemId, claims.LeaseVersion, ticketHash)
                         .ConfigureAwait(false);
                     import = await Database.GetTransferSnapshotImportAsync(transferId).ConfigureAwait(false)
@@ -2153,9 +2354,9 @@ namespace LibreLancer.Server
             }
 
             import = await Database.GetTransferSnapshotImportAsync(transferId).ConfigureAwait(false);
-            if (import is not { Imported: true } ||
+            if (import is not { Imported: true, SessionId: not null } || import.SessionId == Guid.Empty ||
                 !string.Equals(import.TicketHash, ticketHash, StringComparison.Ordinal))
-                throw new InvalidOperationException("Transfer snapshot import did not reach its durable state.");
+                throw new InvalidOperationException("Transfer snapshot import is incomplete or has no authenticated session.");
 
             await ValidatePreparedNpcTransferAsync(transferId, cancellationToken).ConfigureAwait(false);
 
@@ -2189,11 +2390,11 @@ namespace LibreLancer.Server
             }
             var npcSnapshot = await WaitForNpcTransferCommitAsync(transferId, cancellationToken)
                 .ConfigureAwait(false);
-            var acceptedPlayer = GetConnectedPlayers().SingleOrDefault(player => player.Character?.ID == import.CharacterId);
+            var acceptedPlayer = GetConnectedPlayers().SingleOrDefault(player => player.StableCharacterId == import.CharacterId);
             if (acceptedPlayer != null)
                 acceptedPlayer.GatewayTransferId = transferId;
             return new TransferSnapshotTargetReadyResult(transferId, import.AccountId, import.CharacterId,
-                acceptedLeaseVersion, alreadyCompleted, transferSave, npcSnapshot);
+                import.SessionId.Value, acceptedLeaseVersion, alreadyCompleted, transferSave, npcSnapshot);
         }
 
         private async Task<byte[]> ReadCommittedNpcSnapshotPayloadAsync(Guid transferId,
@@ -2416,7 +2617,7 @@ namespace LibreLancer.Server
             if (!string.Equals(status.SourceInstanceId, InstanceId, StringComparison.Ordinal))
                 throw new InvalidDataException("Transfer belongs to another source instance.");
 
-            var sourcePlayer = GetConnectedPlayers().SingleOrDefault(x => x.Character?.ID == characterId);
+            var sourcePlayer = GetConnectedPlayers().SingleOrDefault(x => x.StableCharacterId == characterId);
             switch (status.State)
             {
                 case LancerNexus.Protocol.TransferState.Committed:
@@ -2505,10 +2706,10 @@ namespace LibreLancer.Server
         private sealed record TransferSourceReleasedResponse(Guid TransferId, string InstanceId, string State);
 
         public bool AbortCharacterTransfer(Guid transferId, long characterId) =>
-            GetConnectedPlayers().SingleOrDefault(x => x.Character?.ID == characterId)?.AbortTransferFreeze(transferId) ?? false;
+            GetConnectedPlayers().SingleOrDefault(x => x.StableCharacterId == characterId)?.AbortTransferFreeze(transferId) ?? false;
 
         public bool ReleaseCharacterAfterTransferCommit(Guid transferId, long characterId) =>
-            GetConnectedPlayers().SingleOrDefault(x => x.Character?.ID == characterId)?.ReleaseAfterTransferCommit(transferId) ?? false;
+            GetConnectedPlayers().SingleOrDefault(x => x.StableCharacterId == characterId)?.ReleaseAfterTransferCommit(transferId) ?? false;
 
 #if DEBUG
         /// <summary>Read-only local diagnostics captured between simulation updates.</summary>
@@ -2526,7 +2727,7 @@ namespace LibreLancer.Server
                         .Select(obj =>
                         {
                             var npc = obj.GetComponent<Components.SNPCComponent>()!;
-                            var position = obj.WorldTransform.Position;
+                            var position = obj.Transform.Position;
                             return new
                             {
                                 npc.NpcId, npc.OwnershipVersion, obj.Nickname,
@@ -2563,22 +2764,44 @@ namespace LibreLancer.Server
         {
             CurrentTick = currentTick;
             var startTime = serverTiming.Elapsed;
+            if (IsShutdownCheckpointing)
+            {
+                var players = GetConnectedPlayers();
+                foreach (var player in players)
+                    player.RunSave();
+                if (LocalPlayer is { } shutdownLocalPlayer && !players.Contains(shutdownLocalPlayer))
+                    shutdownLocalPlayer.RunSave();
+                if (!running) processingLoop.Stop();
+                return;
+            }
             while (!localPackets.IsEmpty && localPackets.TryDequeue(out var local))
                 LocalPlayer!.ProcessPacketDirect(local);
+            var stageEndTime = serverTiming.Elapsed;
+            var localPacketDuration = stageEndTime - startTime;
+            var stageStartTime = stageEndTime;
             if (worldRequests.Count > 0 && worldRequests.TryDequeue(out var a))
                 a();
+            stageEndTime = serverTiming.Elapsed;
+            var worldRequestDuration = stageEndTime - stageStartTime;
+            stageStartTime = stageEndTime;
             // Update
             var connectedPlayers = GetConnectedPlayers();
             foreach (var player in connectedPlayers)
             {
-                if (!player.TransferInProgress && !(player.Space?.World?.Paused ?? false))
+                if (!player.TransferInProgress && !player.IsShutdownFrozen && !(player.Space?.World?.Paused ?? false))
                     player.UpdateMissionRuntime(time.TotalSeconds);
+                player.QueueGatewaySnapshotIfDue();
+                player.RunSave();
             }
             if (LocalPlayer is { } localPlayer && !connectedPlayers.Contains(localPlayer) &&
                 !localPlayer.TransferInProgress &&
                 !(localPlayer.Space?.World?.Paused ?? false))
                 localPlayer.UpdateMissionRuntime(time.TotalSeconds);
-            LocalPlayer?.RunSave();
+            if (LocalPlayer is { } queuedLocalPlayer && !connectedPlayers.Contains(queuedLocalPlayer))
+                queuedLocalPlayer.RunSave();
+            stageEndTime = serverTiming.Elapsed;
+            var playerWorkDuration = stageEndTime - stageStartTime;
+            stageStartTime = stageEndTime;
             debugInfoForFrame = "";
 
             // Copy worlds to array
@@ -2594,10 +2817,24 @@ namespace LibreLancer.Server
                         totalTime.TotalSeconds,
                         currentTick, step);
             }
-            updateRunner.RunActions(Worker, allSystems.Length);
+            try
+            {
+                updateRunner.RunActions(Worker, allSystems.Length);
+            }
+            catch (Exception exception)
+            {
+                FLLog.Error("Server", $"World update worker failed at tick {currentTick}: {exception.GetType().Name}: {exception.Message}");
+                throw;
+            }
 
             DebugInfo = debugInfoForFrame;
+            stageEndTime = serverTiming.Elapsed;
+            var worldWorkDuration = stageEndTime - stageStartTime;
+            stageStartTime = stageEndTime;
             Listener?.Server?.TriggerUpdate(); // Send packets asap
+            stageEndTime = serverTiming.Elapsed;
+            var listenerWorkDuration = stageEndTime - stageStartTime;
+            stageStartTime = stageEndTime;
             // Remove
             for (int i = 0; i < allSystems.Length; i++)
             {
@@ -2612,13 +2849,18 @@ namespace LibreLancer.Server
                 }
             }
             ArrayPool<bool>.Shared.Return(shouldSpinDown);
+            stageEndTime = serverTiming.Elapsed;
+            var cleanupDuration = stageEndTime - stageStartTime;
 
             var updateDuration = serverTiming.Elapsed - startTime;
             PerformanceStats?.AddEntry((float)updateDuration.TotalMilliseconds);
             bool slow = (updateDuration > TimeSpan.FromTicks(166667));
+            var slowBreakdown = slow
+                ? $" (local packets {localPacketDuration.TotalMilliseconds:F2}ms, world request {worldRequestDuration.TotalMilliseconds:F2}ms, players {playerWorkDuration.TotalMilliseconds:F2}ms, worlds {worldWorkDuration.TotalMilliseconds:F2}ms/{allSystems.Length}, listener {listenerWorkDuration.TotalMilliseconds:F2}ms, cleanup {cleanupDuration.TotalMilliseconds:F2}ms)"
+                : string.Empty;
             if (slowCount == 0 && slow)
             {
-                FLLog.Warning("Server", $"Running slow: update took {updateDuration.TotalMilliseconds:F2}ms");
+                FLLog.Warning("Server", $"Running slow: update took {updateDuration.TotalMilliseconds:F2}ms{slowBreakdown}");
                 slowCount++;
             }
             else if (slow)
@@ -2626,7 +2868,7 @@ namespace LibreLancer.Server
                 slowCount++;
                 if (slowCount > 360)
                 {
-                    FLLog.Warning("Server", $"Still running slow: update took {updateDuration.TotalMilliseconds:F2}ms");
+                    FLLog.Warning("Server", $"Still running slow: update took {updateDuration.TotalMilliseconds:F2}ms{slowBreakdown}");
                     slowCount = 1;
                 }
             }
@@ -2666,7 +2908,7 @@ namespace LibreLancer.Server
     }
 
     public sealed record TransferSnapshotTargetReadyResult(
-        Guid TransferId, Guid AccountId, long CharacterId, long LeaseVersion, bool AlreadyCompleted,
+        Guid TransferId, Guid AccountId, long CharacterId, Guid SessionId, long LeaseVersion, bool AlreadyCompleted,
         SaveGame SaveGame, NpcTransferSnapshot? NpcSnapshot);
 
     public sealed record TransferSourceResolutionResult(

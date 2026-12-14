@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
@@ -22,9 +24,39 @@ public class CndCharacterSelect : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Character", undoBuffer, () => ref Data.Character);
-        Controls.InputTextIdUndo("Location", undoBuffer, () => ref Data.Room);
-        Controls.InputTextIdUndo("Base", undoBuffer, () => ref Data.Base);
+        if (Controls.BeginEditorTable(
+                "OnCharacterSelectFields",
+                ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, gameData.BasesByName);
+
+            var selectedBase = gameData.GameData.Items.Bases.Get(Data.Base);
+            var rooms = selectedBase?.Rooms.Select(x => x.Nickname).Order().ToArray() ?? Array.Empty<string>();
+            var selectedRoom = selectedBase?.Rooms.Get(Data.Room);
+
+            if (selectedBase is not null && !string.IsNullOrEmpty(Data.Room) && selectedRoom is null)
+            {
+                undoBuffer.Set("Location", () => ref Data.Room, string.Empty);
+                if (!string.IsNullOrEmpty(Data.Character))
+                    undoBuffer.Set("Character", () => ref Data.Character, string.Empty);
+            }
+
+            ImGui.BeginDisabled(selectedBase is null);
+            nodePopups.StringCombo("Location", undoBuffer, () => ref Data.Room, rooms);
+            ImGui.EndDisabled();
+
+            var characters = selectedRoom?.Npcs.Select(x => x.Nickname).Order().ToArray() ?? Array.Empty<string>();
+            if (selectedRoom is not null && !string.IsNullOrEmpty(Data.Character) &&
+                !selectedRoom.Npcs.Any(x => x.Nickname.Equals(Data.Character, StringComparison.OrdinalIgnoreCase)))
+            {
+                undoBuffer.Set("Character", () => ref Data.Character, string.Empty);
+            }
+
+            ImGui.BeginDisabled(selectedRoom is null);
+            nodePopups.StringCombo("Character", undoBuffer, () => ref Data.Character, characters);
+            ImGui.EndDisabled();
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

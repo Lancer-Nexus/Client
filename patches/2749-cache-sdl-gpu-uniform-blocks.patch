@@ -1,0 +1,222 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBlockSet.cs
+@@ -0,0 +1,81 @@
++using System;
++using System.Linq;
++using System.Runtime.InteropServices;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Caches size-aware shader uniform blocks and pushes them by their reflected binding.</summary>
++internal sealed class SDL3GpuUniformBlockSet
++{
++    private sealed class Block
++    {
++        public readonly int Binding;
++        public readonly uint Slot;
++        public readonly byte[] Data;
++
++        public Block(SDL3GpuUniformBlockBinding binding)
++        {
++            Binding = checked((int)binding.OriginalBinding);
++            Slot = binding.SdlBinding;
++            Data = new byte[checked((int)binding.SizeBytes)];
++        }
++    }
++
++    private readonly Block[] vertexBlocks;
++    private readonly Block[] fragmentBlocks;
++    private readonly ulong[] tags = new ulong[32];
++
++    public SDL3GpuUniformBlockSet(SDL3GpuUniformBindingMap vertex, SDL3GpuUniformBindingMap fragment)
++    {
++        vertexBlocks = CreateBlocks(vertex);
++        fragmentBlocks = CreateBlocks(fragment);
++    }
++
++    private static Block[] CreateBlocks(SDL3GpuUniformBindingMap bindings)
++    {
++        if (bindings.SlotCount > 0 && bindings.UniformBlocks.IsEmpty)
++            throw new InvalidOperationException("Size-aware SDL_GPU uniform blocks require version-3 shader metadata.");
++        return bindings.UniformBlocks
++            .ToArray()
++            .Select(x => new Block(x))
++            .OrderBy(x => x.Slot)
++            .ToArray();
++    }
++
++    public bool HasUniformBlock(int index) => index >= 0 && index < tags.Length &&
++        (vertexBlocks.Any(x => x.Binding == index) || fragmentBlocks.Any(x => x.Binding == index));
++
++    public ref ulong UniformBlockTag(int index) => ref tags[index];
++
++    public void SetUniformBlock(int index, ReadOnlySpan<byte> data, int forceSize = -1)
++    {
++        if (index < 0 || index >= tags.Length)
++            return;
++        Set(vertexBlocks, index, data, forceSize);
++        Set(fragmentBlocks, index, data, forceSize);
++    }
++
++    public void SetUniformBlock<T>(int index, ref T data, bool forceUpdate = false, int forceSize = -1)
++        where T : unmanaged =>
++        SetUniformBlock(index, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref data, 1)), forceSize);
++
++    private static void Set(Block[] blocks, int index, ReadOnlySpan<byte> data, int forceSize)
++    {
++        foreach (var block in blocks)
++        {
++            if (block.Binding != index)
++                continue;
++            var copyLength = forceSize >= 0 ? Math.Min(forceSize, data.Length) : data.Length;
++            copyLength = Math.Min(copyLength, block.Data.Length);
++            data[..copyLength].CopyTo(block.Data);
++        }
++    }
++
++    public void Push(SDL3GpuUniformPush push)
++    {
++        foreach (var block in vertexBlocks)
++            push.PushVertex(block.Slot, block.Data);
++        foreach (var block in fragmentBlocks)
++            push.PushFragment(block.Slot, block.Data);
++    }
++}
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformBindingMap.cs
+@@ -11,9 +11,14 @@
+     public const uint FragmentUniformSet = 3;
+     private const uint MaxUniformSlotsPerStage = 4;
+     private readonly Dictionary<uint, uint> bindingToSlot;
++    private readonly SDL3GpuUniformBlockBinding[] uniformBlocks;
+ 
+-    private SDL3GpuUniformBindingMap(Dictionary<uint, uint> bindingToSlot) =>
++    private SDL3GpuUniformBindingMap(Dictionary<uint, uint> bindingToSlot,
++        SDL3GpuUniformBlockBinding[] uniformBlocks)
++    {
+         this.bindingToSlot = bindingToSlot;
++        this.uniformBlocks = uniformBlocks;
++    }
+ 
+     public static SDL3GpuUniformBindingMap Create(SDL3GpuCompiledStage stage, uint descriptorSet)
+     {
+@@ -53,10 +58,12 @@
+             if (!slots.Contains(slot))
+                 throw new InvalidOperationException("Shader uniform push slots are not compact from zero.");
+ 
+-        return new SDL3GpuUniformBindingMap(map);
++        return new SDL3GpuUniformBindingMap(map, uniformBlocks);
+     }
+ 
+     public uint SlotCount => checked((uint)bindingToSlot.Count);
++
++    public ReadOnlySpan<SDL3GpuUniformBlockBinding> UniformBlocks => uniformBlocks;
+ 
+     public uint GetSlot(uint originalBinding) => bindingToSlot.TryGetValue(originalBinding, out var slot)
+         ? slot
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -1822,19 +1822,20 @@
+ 
+         var uniformPush = new SDL3GpuUniformPush(commandBuffer,
+             vertexUniformBindings.SlotCount, fragmentUniformBindings.SlotCount);
+-        uniformPush.PushVertex(vertexUniformBindings.GetSlot(0), transforms);
+-        uniformPush.PushVertex(vertexUniformBindings.GetSlot(1), camera);
+-        uniformPush.PushVertex(vertexUniformBindings.GetSlot(4), materialAnimation);
++        var uniformBlocks = new SDL3GpuUniformBlockSet(vertexUniformBindings, fragmentUniformBindings);
++        uniformBlocks.SetUniformBlock(0, transforms);
++        uniformBlocks.SetUniformBlock(1, camera);
++        uniformBlocks.SetUniformBlock(4, materialAnimation);
+         if (fragmentUniformBindings.SlotCount == 1)
+         {
+             // The production DEPTH_ONLY variant declares only PBRParameters.
+-            uniformPush.PushFragment(fragmentUniformBindings.GetSlot(3), pbrParameters);
++            uniformBlocks.SetUniformBlock(3, pbrParameters);
+         }
+         else
+         {
+-            uniformPush.PushFragment(fragmentUniformBindings.GetSlot(2), lighting);
+-            uniformPush.PushFragment(fragmentUniformBindings.GetSlot(3), pbrParameters);
+-            uniformPush.PushFragment(fragmentUniformBindings.GetSlot(6), colorSpace);
++            uniformBlocks.SetUniformBlock(2, lighting);
++            uniformBlocks.SetUniformBlock(3, pbrParameters);
++            uniformBlocks.SetUniformBlock(6, colorSpace);
+         }
+         if (shadowed && fragmentUniformBindings.SlotCount > 3)
+         {
+@@ -1847,8 +1848,9 @@
+             };
+             Span<byte> shadowParameters = stackalloc byte[Marshal.SizeOf<ShadowSmokeParameters>()];
+             MemoryMarshal.Write(shadowParameters, in shadowParameterValues);
+-            uniformPush.PushFragment(fragmentUniformBindings.GetSlot(7), shadowParameters);
+-        }
++            uniformBlocks.SetUniformBlock(7, shadowParameters);
++        }
++        uniformBlocks.Push(uniformPush);
+ 
+         colorTargets[0].load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
+         colorTargets[0].store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE;
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1713,3 +1713,6 @@
+ 
+ 
+ Patch 2748 adds version-3 uniform-block size metadata to compiled SDL_GPU shader payloads. The compiler emits set, original binding and 16-byte-aligned block size; the reader checks each record against the compact descriptor map. A clean shader rebuild and the all-bundle audit validated metadata for 3,496 variants. This supplies the sizes needed for a generic `SetUniformBlock` adapter; it does not yet cache or push the live renderer’s blocks. See [SDL_GPU uniform-block metadata smoke](evidence/renderer/sdl-gpu-uniform-block-metadata-smoke-20261031.md).
++
++
++Patch 2749 adds `SDL3GpuUniformBlockSet`, a size-aware cache that mirrors `IShader.SetUniformBlock` semantics for reflected SDL_GPU bindings and pushes all declared blocks at draw time. The production PBR standard, shadow and `DEPTH_ONLY` probes now use it and retain their Vulkan readback results. The live `IShader` adapter and stateful per-shader cache remain to be connected.
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -24,7 +24,7 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; the PBR probe routes payloads through the reflected map. Generic shader-side block caching/pushes, storage-buffer updates, render targets and public backend interfaces remain. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. Generic shader-side block caching/pushes, storage-buffer updates, render targets and public backend interfaces remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+--- a/docs/evidence/renderer/sdl-gpu-uniform-block-metadata-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-uniform-block-metadata-smoke-20261031.md
+@@ -3,7 +3,8 @@
+ Patch 2748 adds reflected descriptor set, original binding, and 16-byte-aligned
+ block size to version-3 shader metadata. The SDL_GPU reader checks the metadata
+ against each stage's descriptor remaps and reflected uniform-buffer count. The
+-PBR probe reports sizes and routes payloads by original HLSL binding.
++PBR probe reports sizes and uses a size-aware uniform-block cache to push
++payloads by original HLSL binding.
+ 
+ The shader compiler was rebuilt in Debug, then a clean Release client build
+ regenerated the embedded bundles. The build succeeded across 22 projects with
+@@ -20,6 +21,9 @@
+ 4/16B` and fragment blocks `2/912B, 3/176B, 6/16B`. The shadow variant also
+ reported binding `7/160B`; the alpha `DEPTH_ONLY` fragment contained binding
+ `3/176B`. The alpha-shadow render and its depth/pixel readbacks passed.
++The probe uses the same `SDL3GpuUniformBlockSet` planned for a shader adapter:
++blocks start zeroed at their reflected sizes, partial updates preserve trailing
++bytes, and declared blocks are pushed at their compact stage slots.
+ 
+ The production shader audit passed all 27 bundles and 3,496 variants: every
+ variant had validated SDL_GPU maps and uniform-block metadata, with no legacy or
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 585 Client entries, five Protocol patches and two
++The active series contains 586 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -683,3 +683,4 @@
+ | 2746 | Map reflected SDL_GPU uniform bindings to push slots |
+ | 2747 | Drive SDL_GPU PBR uniform pushes from reflected bindings |
+ | 2748 | Record reflected SDL_GPU uniform block sizes in shader metadata |
++| 2749 | Cache and push size-aware SDL_GPU uniform blocks |
+--- a/patches/series
++++ b/patches/series
+@@ -591,3 +591,4 @@
+ client 2746-map-sdl-gpu-uniform-bindings.patch
+ client 2747-drive-sdl-gpu-uniform-pushes-from-bindings.patch
+ client 2748-record-sdl-gpu-uniform-block-sizes.patch
++client 2749-cache-sdl-gpu-uniform-blocks.patch

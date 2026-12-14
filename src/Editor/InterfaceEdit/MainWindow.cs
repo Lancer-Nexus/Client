@@ -95,7 +95,7 @@ public class MainWindow : Game
         {
             if (File.Exists(VariableFilePath))
             {
-                Variables = JSON.Deserialize<Dictionary<string, string>>(File.ReadAllText(VariableFilePath));
+                Variables = JSON.Deserialize<Dictionary<string, string>>(SDLIOStream.ReadAllText(VariableFilePath));
             }
         }
         catch
@@ -108,7 +108,7 @@ public class MainWindow : Game
     {
         try
         {
-            File.WriteAllText(VariableFilePath, JSON.Serialize(Variables));
+            SDLIOStream.WriteAllText(VariableFilePath, JSON.Serialize(Variables));
         }
         // ReSharper disable once EmptyGeneralCatchClause
         catch
@@ -138,7 +138,7 @@ public class MainWindow : Game
     {
         if (!SwitchToTab(path))
         {
-            var tab = new DesignerTab(File.ReadAllText(path), path, this);
+            var tab = new DesignerTab(SDLIOStream.ReadAllText(path), path, this);
             tabControl.Tabs.Add(tab);
         }
     }

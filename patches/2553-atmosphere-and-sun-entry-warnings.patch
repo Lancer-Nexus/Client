@@ -1,0 +1,165 @@
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -73,6 +73,15 @@
+         private CGameSession session;
+         private CPlayerCargoComponent cargo = null!;
+         private bool loading = true;
++        private enum EnvironmentalWarningState
++        {
++            Clear,
++            Atmosphere,
++            Radiation,
++            SunCorona
++        }
++        private EnvironmentalWarningState environmentalWarningState;
++        private bool environmentalWarningInitialized;
+         private LoadingScreen? loader;
+         public bool IsReadyForSpaceFrameCapture => !loading && player != null && Thn is not { Running: true };
+         private readonly List<ParticleEffectRenderer> transientShipEffects = [];
+@@ -125,6 +134,53 @@
+         // Avoid a catch-up spiral when a fixed world tick takes longer than its time budget.
+         private const int MaxFixedUpdatesPerFrame = 1;
+         private double nextSimulationOverloadWarning;
++
++        private EnvironmentalWarningState GetEnvironmentalWarningState()
++        {
++            var position = player.Transform.Position;
++            var hasDamage = false;
++            var inSunDeathZone = false;
++            world.Zones?.ZonesAtPosition(position, zone =>
++            {
++                if (zone.Damage <= 0)
++                    return;
++                hasDamage = true;
++                if (zone.Nickname.Contains("sun", StringComparison.OrdinalIgnoreCase) &&
++                    zone.Nickname.Contains("death", StringComparison.OrdinalIgnoreCase))
++                    inSunDeathZone = true;
++            });
++
++            if (inSunDeathZone)
++                return EnvironmentalWarningState.SunCorona;
++            if (world.InAtmosphere(position))
++                return EnvironmentalWarningState.Atmosphere;
++            return hasDamage ? EnvironmentalWarningState.Radiation : EnvironmentalWarningState.Clear;
++        }
++
++        private void UpdateEnvironmentalWarnings()
++        {
++            var current = GetEnvironmentalWarningState();
++            if (!environmentalWarningInitialized)
++            {
++                environmentalWarningState = current;
++                environmentalWarningInitialized = true;
++                return;
++            }
++
++            if (environmentalWarningState == current)
++                return;
++
++            environmentalWarningState = current;
++            var voiceLine = current switch
++            {
++                EnvironmentalWarningState.Atmosphere => VoiceLines.NnVoice.EnteringAtmosphere,
++                EnvironmentalWarningState.Radiation => VoiceLines.NnVoice.RadiationDamageDetected,
++                EnvironmentalWarningState.SunCorona => VoiceLines.NnVoice.EnteringSunCorona,
++                _ => 0U
++            };
++            if (voiceLine != 0)
++                Game.Sound.PlayVoiceLine(VoiceLines.NnVoiceName, voiceLine);
++        }
+ 
+         public bool Dead = false;
+         private readonly MouseTargetingGesture mouseTargeting = new();
+@@ -1301,6 +1357,7 @@
+             ui.Update(Game, delta);
+             Game.TextInputEnabled = ui.KeyboardGrabbed;
+             TimeDilatedUpdate(delta);
++            UpdateEnvironmentalWarnings();
+             UpdateBestPathRoute(delta);
+             UpdateUserWaypointRoute();
+             sysrender.Camera = GetCurrentCamera();
+diff --git a/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/atmosphere-and-sun-zone-parity-20261024.md
+@@ -0,0 +1,55 @@
++# Atmosphere and sun damage-zone parity — 2026-10-24
++
++## Retail and upstream behavior
++
++The retail `Freelancer.exe` inspected with REA is x86 PE SHA-256
++`ea4cb797acb1a31a7841f67200fb022a056af4df7b2f7216f8ae6424cb6d1fe9`.
++Retail `shading.dll` is SHA-256
++`3c590a134b2f0bb4d6aecfbbca59dba58733017127705b25af535c2c7bfbc15d`.
++REA decompiled `shading.dll` function `FUN_06eb2b40` at `0x06eb2b40`
++(Evidence `ev_278a4d2bbde556bf58051a335177a4281128bcf291aaf84a16db50699a1e36c3`).
++It observes the material render-state path binding a material constant block and
++the atmosphere texture/sampler state. It does not identify the scalar `Fade`
++field's exact constant offset or shader equation. The earlier property-table
++and shader inventory findings are recorded in
++[`atmosphere-fade-retail-20261017.md`](atmosphere-fade-retail-20261017.md).
++
++The archived LibreLancer upstream issue [#190](https://github.com/Librelancer/Librelancer/issues/190)
++defines the expected behavior as atmosphere/sun kill-zone detection, entry
++warnings, and server-side damage/death. Its implementation commit
++[`399d913`](https://github.com/Librelancer/Librelancer/commit/399d913) added
++damage-zone health handling and a radiation HUD warning; the accompanying
++issue comment explicitly left warning sounds unimplemented.
++
++## Data and current client path
++
++Retail IW02 data (SHA-256
++`db4b8b77df87c167041211c906956cd19dd28b6814cf48a87a5cbeae979244ad`) defines
++planet Atka with `atmosphere_range = 2100`, and `ZONE_Iw02_Sun_death` as a
++sphere of radius 5,000 with damage 10,000. The corresponding NAP IW02 source
++(SHA-256 `136707dec8616a76c0b4554a731584440ac2ec7088481d612da66d89455c6e59`)
++contains the same atmosphere and sun-zone records.
++
++The C# client already parses the zone damage value, sums damage at the current
++position, and applies it to ships each server update. `DamageZone` bypasses
++shields, so the stock sun zone damages hull and can destroy a ship. The local
++`--invulnerable=on` launch option clamps hull health and must be off when
++checking destruction. This establishes the configured code path, not a fresh
++runtime observation.
++
++`GameWorld.InAtmosphere` already checks the system object's `atmosphere_range`.
++Before this change, the HUD distinguished damaging zones inside atmospheres
++from radiation zones outside them, but the existing retail voice entries
++`EnteringAtmosphere`, `EnteringSunCorona`, and `RadiationDamageDetected` were
++not played on zone entry. The client now tracks the local environmental state
++and plays the corresponding line once on entry. It initializes from the spawn
++location without announcing a false entry and keeps the existing server damage
++path authoritative.
++
++## Remaining visual gap
++
++The atmosphere material carries the retail `Fade` scalar, but the current
++`Atmosphere.frag.hlsl` does not use it. REA has not established the original
++shader equation, so this patch does not invent one. The exact near-planet visual
++fade and any `burn_color`/`ambient_color` scene treatment still need a controlled
++Retail-versus-Client comparison before changing the shader.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 533 Client patches and two native patches. Each
++The active series contains 534 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -468,3 +468,4 @@
+ | 2540 | Verify production PBR alpha-cutout depth casters against shadow receivers |
+ | 2541 | Add cascaded directional shadows and update the PBR smoke |
+ | 2547 | Consolidate shadow receiver diagnostics, texture binding and RTX validation |
++| 2553 | Warn locally on entry to atmosphere, radiation and sun death zones |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -534,3 +534,4 @@
+ client 2540-production-pbr-alpha-cutout-shadow-smoke.patch
+ client 2541-cascaded-shadow-atlas-and-smoke.patch
+ client 2547-shadow-receiver-validation-and-gl-binding.patch
++client 2553-atmosphere-and-sun-entry-warnings.patch

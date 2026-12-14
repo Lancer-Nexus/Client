@@ -1,0 +1,286 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuRenderPass.cs
+@@ -0,0 +1,147 @@
++using System;
++using LibreLancer.Graphics;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Records and closes one SDL_GPU render pass while caching its dynamic bindings.</summary>
++internal sealed class SDL3GpuRenderPass : IDisposable
++{
++    private IntPtr pass;
++    private IntPtr boundPipeline;
++    private bool hasViewport;
++    private SDL3.SDL_GPUViewport viewport;
++    private bool hasScissor;
++    private SDL3.SDL_Rect scissor;
++
++    public IntPtr Handle => pass != IntPtr.Zero
++        ? pass
++        : throw new ObjectDisposedException(nameof(SDL3GpuRenderPass));
++
++    private SDL3GpuRenderPass(IntPtr pass) => this.pass = pass;
++
++    public static SDL3GpuRenderPass Begin(IntPtr commandBuffer,
++        Span<SDL3.SDL_GPUColorTargetInfo> colorTargets, uint colorTargetCount,
++        IntPtr depthStencilTargetInfo = default)
++    {
++        if (commandBuffer == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU command buffer handle is null.", nameof(commandBuffer));
++        if (colorTargetCount > colorTargets.Length)
++            throw new ArgumentOutOfRangeException(nameof(colorTargetCount));
++        var handle = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, colorTargetCount,
++            depthStencilTargetInfo);
++        if (handle == IntPtr.Zero)
++            throw new InvalidOperationException($"Beginning the SDL_GPU render pass failed: {SDL3.SDL_GetError()}");
++        return new SDL3GpuRenderPass(handle);
++    }
++
++    public void BindPipeline(IntPtr pipeline)
++    {
++        if (pipeline == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU graphics pipeline handle is null.", nameof(pipeline));
++        if (boundPipeline == pipeline)
++            return;
++        SDL3.SDL_BindGPUGraphicsPipeline(Handle, pipeline);
++        boundPipeline = pipeline;
++    }
++
++    public void SetViewport(in SDL3.SDL_GPUViewport value)
++    {
++        if (!float.IsFinite(value.x) || !float.IsFinite(value.y) ||
++            !float.IsFinite(value.w) || !float.IsFinite(value.h) ||
++            !float.IsFinite(value.min_depth) || !float.IsFinite(value.max_depth) ||
++            value.w <= 0 || value.h <= 0)
++            throw new ArgumentOutOfRangeException(nameof(value), "SDL_GPU viewport values must be finite with positive dimensions.");
++        if (hasViewport && SameViewport(viewport, value))
++            return;
++        SDL3.SDL_SetGPUViewport(Handle, value);
++        viewport = value;
++        hasViewport = true;
++    }
++
++    public void SetScissor(Rectangle rectangle)
++    {
++        if (rectangle.Width < 0 || rectangle.Height < 0)
++            throw new ArgumentOutOfRangeException(nameof(rectangle), "SDL_GPU scissor dimensions cannot be negative.");
++        var value = new SDL3.SDL_Rect
++        {
++            x = rectangle.X,
++            y = rectangle.Y,
++            w = rectangle.Width,
++            h = rectangle.Height
++        };
++        if (hasScissor && SameRect(scissor, value))
++            return;
++        // SDL_GPU keeps the latest scissor rectangle active. Callers disable clipping by
++        // supplying their full viewport rectangle, matching GLRenderContext's state model.
++        SDL3.SDL_SetGPUScissor(Handle, value);
++        scissor = value;
++        hasScissor = true;
++    }
++
++    public void ApplyDynamicState(in GraphicsState state)
++    {
++        var current = state.Viewport;
++        SetViewport(new SDL3.SDL_GPUViewport
++        {
++            x = current.X,
++            y = current.Y,
++            w = current.Width,
++            h = current.Height,
++            min_depth = state.DepthRange.X,
++            max_depth = state.DepthRange.Y
++        });
++        SetScissor(state.ScissorEnabled ? state.ScissorRect : current);
++    }
++
++    public void BindVertexBuffers(uint firstSlot, Span<SDL3.SDL_GPUBufferBinding> bindings)
++    {
++        SDL3.SDL_BindGPUVertexBuffers(Handle, firstSlot, bindings, (uint)bindings.Length);
++    }
++
++    public void BindIndexBuffer(in SDL3.SDL_GPUBufferBinding binding,
++        SDL3.SDL_GPUIndexElementSize elementSize) =>
++        SDL3.SDL_BindGPUIndexBuffer(Handle, in binding, elementSize);
++
++    public void BindVertexSamplers(uint firstSlot, Span<SDL3.SDL_GPUTextureSamplerBinding> bindings) =>
++        SDL3.SDL_BindGPUVertexSamplers(Handle, firstSlot, bindings, (uint)bindings.Length);
++
++    public void BindFragmentSamplers(uint firstSlot, Span<SDL3.SDL_GPUTextureSamplerBinding> bindings) =>
++        SDL3.SDL_BindGPUFragmentSamplers(Handle, firstSlot, bindings, (uint)bindings.Length);
++
++    public void BindVertexStorageBuffers(uint firstSlot, Span<IntPtr> buffers) =>
++        SDL3.SDL_BindGPUVertexStorageBuffers(Handle, firstSlot, buffers, (uint)buffers.Length);
++
++    public void BindFragmentStorageBuffers(uint firstSlot, Span<IntPtr> buffers) =>
++        SDL3.SDL_BindGPUFragmentStorageBuffers(Handle, firstSlot, buffers, (uint)buffers.Length);
++
++    public void BindVertexStorageTextures(uint firstSlot, Span<IntPtr> textures) =>
++        SDL3.SDL_BindGPUVertexStorageTextures(Handle, firstSlot, textures, (uint)textures.Length);
++
++    public void BindFragmentStorageTextures(uint firstSlot, Span<IntPtr> textures) =>
++        SDL3.SDL_BindGPUFragmentStorageTextures(Handle, firstSlot, textures, (uint)textures.Length);
++
++    public void Draw(uint vertexCount, uint instanceCount = 1, uint firstVertex = 0, uint firstInstance = 0) =>
++        SDL3.SDL_DrawGPUPrimitives(Handle, vertexCount, instanceCount, firstVertex, firstInstance);
++
++    public void DrawIndexed(uint indexCount, uint instanceCount = 1, uint firstIndex = 0,
++        int vertexOffset = 0, uint firstInstance = 0) =>
++        SDL3.SDL_DrawGPUIndexedPrimitives(Handle, indexCount, instanceCount, firstIndex,
++            vertexOffset, firstInstance);
++
++    public void Dispose()
++    {
++        var handle = pass;
++        if (handle == IntPtr.Zero)
++            return;
++        pass = IntPtr.Zero;
++        SDL3.SDL_EndGPURenderPass(handle);
++    }
++
++    private static bool SameViewport(in SDL3.SDL_GPUViewport left, in SDL3.SDL_GPUViewport right) =>
++        left.x == right.x && left.y == right.y && left.w == right.w && left.h == right.h &&
++        left.min_depth == right.min_depth && left.max_depth == right.max_depth;
++
++    private static bool SameRect(in SDL3.SDL_Rect left, in SDL3.SDL_Rect right) =>
++        left.x == right.x && left.y == right.y && left.w == right.w && left.h == right.h;
++}
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -1867,12 +1867,11 @@
+             };
+             depthTargetPointer = (IntPtr)(&depthTarget);
+         }
+-        var renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, depthTargetPointer);
+-        if (renderPass == IntPtr.Zero)
+-            throw Failure("Beginning the production PBR pass failed");
++        using var passEncoder = SDL3GpuRenderPass.Begin(commandBuffer, colorTargets, 1, depthTargetPointer);
++        var renderPass = passEncoder.Handle;
+         try
+         {
+-            SDL3.SDL_BindGPUGraphicsPipeline(renderPass, pipeline);
++            passEncoder.BindPipeline(pipeline);
+             var viewport = new SDL3.SDL_GPUViewport
+             {
+                 x = width * (viewportX >= 0.0f ? viewportX : shadowed ? 0.70f : 0.04f),
+@@ -1882,20 +1881,20 @@
+                 min_depth = 0.0f,
+                 max_depth = 1.0f
+             };
+-            SDL3.SDL_SetGPUViewport(renderPass, viewport);
++            passEncoder.SetViewport(viewport);
+             Span<SDL3.SDL_GPUBufferBinding> vertices = stackalloc SDL3.SDL_GPUBufferBinding[1];
+             vertices[0] = new SDL3.SDL_GPUBufferBinding { buffer = vertexBuffer, offset = 0 };
+-            SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertices, 1);
++            passEncoder.BindVertexBuffers(0, vertices);
+             if (boneStorageBuffer != IntPtr.Zero)
+             {
+                 Span<IntPtr> bones = stackalloc IntPtr[1];
+                 bones[0] = boneStorageBuffer;
+-                SDL3.SDL_BindGPUVertexStorageBuffers(renderPass, boneStorageSlot, bones, 1);
++                passEncoder.BindVertexStorageBuffers(boneStorageSlot, bones);
+             }
+             if (realIndexBuffer != IntPtr.Zero)
+             {
+                 var indexBinding = new SDL3.SDL_GPUBufferBinding { buffer = realIndexBuffer, offset = 0 };
+-                SDL3.SDL_BindGPUIndexBuffer(renderPass, indexBinding,
++                passEncoder.BindIndexBuffer(in indexBinding,
+                     SDL3.SDL_GPUIndexElementSize.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+             }
+             if (samplerBindings == null || samplerBindings.Length is < 1 or > 10)
+@@ -1924,17 +1923,17 @@
+             }
+             if (samplerBindings.Any(x => x.OriginalBinding == 9))
+                 BindPbrSampler(textures, samplerBindings, 9, texture, sampler);
+-            SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textures, (uint)samplerBindings.Length);
++            passEncoder.BindFragmentSamplers(0, textures[..samplerBindings.Length]);
+             if (realIndexBuffer != IntPtr.Zero)
+-                SDL3.SDL_DrawGPUIndexedPrimitives(renderPass, realIndexCount, 1, 1, realBaseVertex, 0);
++                passEncoder.DrawIndexed(realIndexCount, 1, 1, realBaseVertex, 0);
+             else if (realVertexCount > 0)
+-                SDL3.SDL_DrawGPUPrimitives(renderPass, realVertexCount, 1, 0, 0);
++                passEncoder.Draw(realVertexCount);
+             else
+-                SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 3, 0);
++                passEncoder.Draw(3, 1, 3, 0);
+         }
+         finally
+         {
+-            SDL3.SDL_EndGPURenderPass(renderPass);
++            passEncoder.Dispose();
+         }
+         Console.WriteLine("Executed the embedded Freelancer PBR shader in an SDL_GPU production-variant pass.");
+     }
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents; the diagnostic now requests pipelines through this cache, which owns and retires them before shader shutdown. Live `IRenderContext` command recording remains open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands; the production PBR diagnostic now uses it for geometry, samplers and skinned bone storage. Live `IRenderContext` state/resource application and the frame/target lifecycle remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -25,8 +25,8 @@
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. Stencil, dynamic viewport/scissor, target transitions and full state application remain. |
+-| Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. `SDL3GpuRenderPass` caches dynamic viewport/scissor values and pipeline binds. Stencil, target transitions and full `IRenderContext.ApplyState` remain. |
++| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. Uniform data is pushed by `SDL3GpuShader` before pass begin. Frame command-buffer integration, generic reflected resource binding, resolve/copy and presentation remain. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+ 
+@@ -46,10 +46,10 @@
+ 5. Compare feature/capability behavior with OpenGL and keep SDL_GPU opt-in until
+    scene, UI, effects, resize and shutdown paths pass on more than one driver.
+ 
+-The next coding slice is frame/pass recording with dynamic viewport, scissor,
+-resource and draw binding. Backend startup selection still waits on the
+-resource and pass contract groups. This audit does not establish live SDL_GPU
+-game rendering.
++The next coding slice is shader resource binding and per-draw uniform/state
++application through the pass wrapper, followed by wiring the renderer's real
++frame and target lifetimes. Backend startup selection still waits on these
++contracts. This audit does not establish live SDL_GPU game rendering.
+ 
+ ## Evidence and limits
+ 
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -26,6 +26,11 @@
+ handles, target format, translated state and a copied, structural vertex
+ layout. The diagnostic requests pipelines through it and checks that an
+ identical request returns the same handle. Multiple render targets,
+-multisampling, dynamic viewport/scissor and live `IRenderContext` draws remain
+-open. The PBR Vulkan readback smoke predates state translation and caching;
+-this turn's verification was the Release build.
++multisampling, complete state application and live `IRenderContext` draws
++remain open. Patch 2754 adds `SDL3GpuRenderPass`, which owns pass begin/end,
++suppresses repeated pipeline and dynamic-state binds, and wraps vertex/index,
++sampler and storage-buffer/texture binding plus draw calls. The production PBR
++diagnostic uses it for scene geometry, fragment samplers and skinned bone
++storage; `SDL3GpuShader` pushes uniforms before pass begin. Its Vulkan readback
++smoke has not been rerun after these changes; the Release build and clean
++overlay reconstruction passed.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 590 Client entries, five Protocol patches and two
++The active series contains 591 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+--- a/patches/series
++++ b/patches/series
+@@ -596,3 +596,4 @@
+ client 2751-own-sdl-gpu-graphics-pipelines.patch
+ client 2752-translate-sdl-gpu-graphics-state.patch
+ client 2753-cache-sdl-gpu-graphics-pipelines.patch
++client 2754-record-sdl-gpu-render-passes.patch

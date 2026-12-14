@@ -1,0 +1,225 @@
+diff --git a/src/LibreLancer/Render/SunRenderer.cs b/src/LibreLancer/Render/SunRenderer.cs
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -5,14 +5,12 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Numerics;
+-using LibreLancer.Client.Components;
+ using LibreLancer.Data;
+ using LibreLancer.Data.GameData.Archetypes;
+ using LibreLancer.Graphics;
+ using LibreLancer.Graphics.Vertices;
+ using LibreLancer.Render.Cameras;
+ using LibreLancer.Render.Materials;
+-using LibreLancer.Physics;
+ using LibreLancer.World;
+ 
+ namespace LibreLancer.Render
+@@ -34,9 +32,9 @@
+         private SunRadialMaterial? lensGlowMaterial;
+         private float lensGlowAlpha;
+         private float lensGlowTargetAlpha;
+-        private float lensFlareOcclusionFade;
+-        private float lensFlareOcclusionTargetFade;
+-        private const float LensFlareOcclusionFadeSeconds = 2f;
++        private float lensFlareZoneFade;
++        private float lensFlareZoneTargetFade;
++        private const float LensFlareZoneFadeSeconds = 2f;
+         private readonly Dictionary<string, SunLensFlareMaterial> lensFlareMaterials = new(StringComparer.OrdinalIgnoreCase);
+         private readonly List<LensFlareDrawCall> lensFlareDrawCalls = [];
+ 
+@@ -104,49 +102,25 @@
+             quad[3] = new VertexBillboardColor2(pos,  0.5f * size.X,  0.5f * size.Y, 0, color, color, new Vector2(uv.X + uv.Width, uv.Y + uv.Height));
+         }
+ 
+-        private static bool IsSunOccluded(ICamera camera, Vector3 sunPosition, float sunRadius, SystemRenderer sys)
+-        {
+-            var toSun = sunPosition - camera.Position;
+-            var distanceSquared = toSun.LengthSquared();
+-            if (!float.IsFinite(distanceSquared) || distanceSquared <= 0.0001f)
+-                return false;
+-
+-            var distance = MathF.Sqrt(distanceSquared);
+-            var maxDistance = distance - Math.Max(0.1f, float.IsFinite(sunRadius) ? sunRadius : 0);
+-            if (maxDistance <= 0)
+-                return false;
+-
+-            var direction = toSun / distance;
+-            var rayEnd = camera.Position + direction * maxDistance;
++        private static bool IsSunZoneOccluded(ICamera camera, Vector3 sunPosition, SystemRenderer sys)
++        {
++            // Retail FUN_00511b90 passes camera and sun-center positions directly to IZone.
++            // Its two-second radius fade is separate from probe-driven flare visibility.
++            foreach (var nebula in sys.StarSystem.Nebulae)
++            {
++                if (nebula.Zone != null &&
++                    nebula.Zone.IntersectsSegment(camera.Position, sunPosition, out _))
++                    return true;
++            }
++
+             foreach (var asteroidField in sys.StarSystem.AsteroidFields)
+             {
+                 if (asteroidField.Zone != null &&
+-                    asteroidField.Zone.IntersectsSegment(camera.Position, rayEnd, out _))
++                    asteroidField.Zone.IntersectsSegment(camera.Position, sunPosition, out _))
+                     return true;
+             }
+ 
+-            foreach (var nebula in sys.StarSystem.Nebulae)
+-            {
+-                if (nebula.Zone != null &&
+-                    nebula.Zone.IntersectsSegment(camera.Position, rayEnd, out _))
+-                    return true;
+-            }
+-
+-            var physics = sys.World.Physics;
+-            if (physics == null)
+-                return false;
+-
+-            PhysicsObject? ignoredBody = null;
+-            foreach (var obj in sys.World.Objects)
+-            {
+-                if (!obj.TryGetComponent<CLocalPlayerComponent>(out _))
+-                    continue;
+-                ignoredBody = obj.PhysicsComponent?.Body;
+-                break;
+-            }
+-
+-            return physics.PointRaycast(ignoredBody, camera.Position, direction, maxDistance,
+-                true, out _, out _, out _);
++            return false;
+         }
+ 
+         public override void Update(double elapsed, Transform3D transform)
+@@ -170,10 +144,10 @@
+             }
+ 
+             var elapsedSecondsForOcclusion = double.IsFinite(elapsed) ? Math.Max(0, elapsed) : 0;
+-            var occlusionStep = (float)(elapsedSecondsForOcclusion / LensFlareOcclusionFadeSeconds);
+-            lensFlareOcclusionFade = lensFlareOcclusionTargetFade > lensFlareOcclusionFade
+-                ? Math.Min(lensFlareOcclusionFade + occlusionStep, lensFlareOcclusionTargetFade)
+-                : Math.Max(lensFlareOcclusionFade - occlusionStep, lensFlareOcclusionTargetFade);
++            var occlusionStep = (float)(elapsedSecondsForOcclusion / LensFlareZoneFadeSeconds);
++            lensFlareZoneFade = lensFlareZoneTargetFade > lensFlareZoneFade
++                ? Math.Min(lensFlareZoneFade + occlusionStep, lensFlareZoneTargetFade)
++                : Math.Max(lensFlareZoneFade - occlusionStep, lensFlareZoneTargetFade);
+         }
+ 
+         public static int GetVertexCount(Sun sun)
+@@ -276,17 +250,17 @@
+ 
+             bufferIndex = vertices != null ? sys.QuadBuffer.DoVertices(vertices) : -1;
+             lensFlareDrawCalls.Clear();
+-            lensFlareOcclusionTargetFade = 0;
++            lensFlareZoneTargetFade = 0;
+             if (bufferIndex != -1 && sys.Settings.RenderSunLensFlare &&
+                 Sun.LensFlareBeads.Count > 0 &&
+                 sys.FrameRenderWidth > 0 && sys.FrameRenderHeight > 0 &&
+                 SunLensFlareMath.TryProject(pos, camera, out var sunClip, out var sunNdc) &&
+                 sunNdc.X is >= -1 and <= 1 && sunNdc.Y is >= -1 and <= 1)
+             {
+-                lensFlareOcclusionTargetFade = IsSunOccluded(camera, pos, Sun.Radius, sys) ? 1f : 0f;
++                lensFlareZoneTargetFade = IsSunZoneOccluded(camera, pos, sys) ? 1f : 0f;
+                 var clipW = Math.Abs(sunClip.W);
+                 var radiusScale = (nr != null ? nr.Nebula.SunBurnthroughScale : 1f) *
+-                                  (1f - lensFlareOcclusionFade);
++                                  (1f - lensFlareZoneFade);
+                 var projection = camera.Projection;
+                 var projectedSunRadius = Sun.Radius * Math.Abs(projection.M22) *
+                                          sys.FrameRenderHeight / (2 * clipW);
+diff --git a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+--- a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
++++ b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+@@ -186,15 +186,14 @@
+ smoothed scene-query signal affects flare radius, separately from
+ sample-driven visibility at `+0x64`.
+ 
+-C# `SunRenderer` now checks the camera-to-sun segment against loaded asteroid
+-field zones before its physics ray. `Zone.IntersectsSegment` handles the Retail
+-field shapes (sphere and ellipsoid) plus boxes, including rotated ellipsoids;
+-the physics ray still catches planetary spheres and actual static
+-or dynamic bodies. `GameObject.InitWithModel` creates a `PhysicsComponent`
+-with `SphereRadius` for `SphFile` models. The Client checks the explicit
+-`Nebula.Zone` segment alongside asteroid-field zones and physical bodies. This
+-matches the Retail data relationship, but exact shape parity, complete coverage
+-for nonstandard field shapes, and direct Retail/Client pixel parity remain
++C# `SunRenderer` checks the exact camera-to-sun-center segment against loaded
++Nebula zones and asteroid-field zones, in the same registry order as Retail.
++It no longer shortens the segment by the sun radius and no longer folds a
++physics ray into this two-second radius fade. `Zone.IntersectsSegment` handles
++the Retail field shapes (sphere and ellipsoid) plus boxes, including rotated
++ellipsoids. Physical-object occlusion belongs to the separate probe-driven
++visibility path; its producer/readback contract remains unresolved, so the
++Client does not claim parity for it. Direct Retail/Client pixel parity remains
+ open.
+ The `sun_burnthrough_scaler` argument provenance also remains unconfirmed.
+ 
+@@ -272,3 +271,37 @@
+ stored unchanged by Retail's UV setter helper FUN_00421ca0 (Evidence
+ ev_3c51f7f0717f8cbfde773d4dba94288fc3b5f789aac0b6e32606f009c2143b8e), in
+ line with C# passing TextureShape.Dimensions directly.
++
++
++## Exact Retail scene-query endpoints and family order (2026-10-25)
++
++The decompiled `FUN_00511b90` obtains camera position and sun position as two
++three-float vectors and passes those values unchanged to each candidate zone's
++virtual hit check at slot `+0x4c`. It scans the Nebula registry before the
++asteroid-field registry. This distinguishes the two-second radius suppression
++from physical visibility sampling: the zone query ends at the sun center and
++contains no sun-radius subtraction or physics-world ray. The C#
++`IsSunZoneOccluded` now uses those exact endpoints and registry order. Its
++`lensFlareZoneFade` names describe the limited signal; Retail probe visibility
++at `+0x64` remains a separate, unresolved input. Evidence: read-only Ghidra
++12.1.4 analysis of retail `Freelancer.exe` SHA-256
++`ea4cb797acb1a31a7841f67200fb022a056af4df7b2f7216f8ae6424cb6d1fe9`, with
++function disassembly/decompilation recorded in the local analysis exports.
++
++
++## Retail probe update branch and callback boundary (2026-10-25)
++
++Further inspection of local Ghidra output for `FUN_00511ca0` shows that the
++probe path is conditional on a camera visibility result. If visibility is false,
++Retail returns early once the probe-driven visibility target at `+0x38` is
++already at its lower clamp; otherwise it updates 24 probe records using
++`FUN_00512460` and rates derived from elapsed time divided by the system's two
++fade durations. In the visible branch it computes screen-space sun bounds,
++checks existing probe extents, and reaches `FUN_0050da20` when the update work
++requires it. Within `FUN_0050da20`, the observed call at `0x50da59` dispatches
++through vtable slot `+0x14`; the concrete interface and returned sample data
++are unresolved. This confirms the update-side reset/interpolation and callback
++boundary, but it does not establish which 12/24 samples are selected or how
++rendered visibility measurements map back to stored sample slots. Evidence is
++local Ghidra 12.1.4 decompilation/disassembly of the read-only retail binary,
++not a dynamic REA capture.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 563 Client patches and two native patches. Each
++The active series contains 564 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -493,8 +493,9 @@
+ | 2575 | Quantize Retail lens-flare vertex colors to RGBA bytes |
+ | 2576 | Separate Retail sampled flare visibility from lens-glow frustum fade |
+ | 2577 | Confirm Retail lens-flare center-fade curve and qualify radius-factor inference |
+-| 2578 | Fade lens-flare radius behind physics occluders using Retail scene-query timing |
++| 2578 | Add two-second lens-flare radius suppression with Retail scene-query timing |
+ | 2579 | Document Retail sun scene-query update boundary and verified fade arithmetic |
+ | 2580 | Match Retail asteroid-field zone checks in sun-lens-flare occlusion |
+ | 2581 | Match Retail sphere and ellipsoid zone-intersection boundary semantics |
+ | 2582 | Identify Retail Nebula zone registry and trace probe-visibility update path |
++| 2583 | Match Retail sun-zone query endpoints, family order and fade scope |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -565,3 +565,4 @@
+ client 2580-match-retail-asteroid-zone-sun-occlusion.patch
+ client 2581-match-retail-zone-intersection-boundaries.patch
+ client 2582-identify-retail-nebula-zone-registry-and-probe-visibility.patch
++client 2583-match-retail-zone-query-endpoints.patch

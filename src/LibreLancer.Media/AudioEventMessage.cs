@@ -23,14 +23,19 @@ internal enum AudioEvent
     SetCategoryGain,
     MusicPlay,
     MusicStop,
+    ReopenSDL3DeviceForSmoke,
+    InspectSDLVoiceGainForSmoke,
     Quit
 }
 
 internal struct AudioEventMessage
 {
+    public System.Threading.Tasks.TaskCompletionSource<float>? GainCompletion;
     public AudioEvent Type;
     public SoundInstance Instance;
+    public SoundData.SoundDataRef? DataRef;
     public Stream Stream;
     public Vector3 Data;
     public Vector3 Data2;
+    public System.Threading.Tasks.TaskCompletionSource<bool>? Completion;
 }

@@ -1,4 +1,6 @@
-﻿using LibreLancer.Data.Ini;
+﻿using System.Linq;
+using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,9 +25,14 @@ public sealed class ActPopupDialog : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Sound Id", undoBuffer, () => ref Data.ID);
-        Controls.IdsInputStringUndo("Title IDS", gameData, popup, undoBuffer, () => ref Data.Title);
-        Controls.IdsInputStringUndo("Contents IDS", gameData, popup, undoBuffer, () => ref Data.Contents);
+        if (Controls.BeginEditorTable("ActPopupDialogFields", ImGui.GetContentRegionAvail().X))
+        {
+            var effects = gameData.GameData.AllSounds.Select(x => x.Nickname).Order().ToArray();
+            nodePopups.StringCombo("Sound Id", undoBuffer, () => ref Data.ID, effects);
+            Controls.IdsInputStringUndo("Title IDS", gameData, popup, undoBuffer, () => ref Data.Title);
+            Controls.IdsInputStringUndo("Contents IDS", gameData, popup, undoBuffer, () => ref Data.Contents);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

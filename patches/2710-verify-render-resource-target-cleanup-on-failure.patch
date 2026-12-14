@@ -1,0 +1,103 @@
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -604,10 +604,13 @@
+    sich nicht als Bloom-Qualitätsvergleich. Manifest, Hashes und Grenzen stehen
+    im [Bloom-Frame-Graph-Laufzeitnachweis]
+    (evidence/renderer/bloom-framegraph-runtime-20261031/README.md).
+-   Fehler-Injektion, native Hardware-GPU-Ausführung, tatsächliche
+-   Speicherersparnis sowie weitere Renderer-Ziele, Mip-/Layerbereiche,
+-   bedingte Fehlerwiederherstellung, Synchronisierung und GPU-Freigabe bleiben
+-   offen. SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad.
++   Patch 2710 injiziert im Null-Backend einen Fehler nach der ersten
++   Target-Erzeugung und prüft, dass das Teilresultat entsorgt wird. Das belegt
++   den Teardownpfad, aber keine Treiber-/Speicherknappheitsbehandlung. Native
++   Hardware-GPU-Ausführung, tatsächliche Speicherersparnis sowie weitere
++   Renderer-Ziele, Mip-/Layerbereiche, bedingte Fehlerwiederherstellung,
++   Synchronisierung und GPU-Freigabe bleiben offen. SDL_GPU besitzt weiterhin
++   nur einen separaten Diagnosepfad.
+    Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+    Vier-Block-Limit an: Der View-Vektor kommt aus dem Vertexshader und die
+    UV-Selektoren liegen im PBR-Parameterblock. Der aktive PBR-Pfad benötigt so
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 546 Client entries, five Protocol patches and two
++The active series contains 547 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -644,3 +644,4 @@
+ | 2707 | Correct Bloom resource extent resolution |
+ | 2708 | Allocate Bloom frame targets through the resource plan |
+ | 2709 | Record Bloom frame-graph OpenGL NAP runtime smoke |
++| 2710 | Verify render-resource target cleanup after injected allocation failure |
+--- a/patches/series
++++ b/patches/series
+@@ -552,3 +552,4 @@
+ client 2707-correct-bloom-resource-extents.patch
+ client 2708-allocate-bloom-frame-targets-through-resource-plan.patch
+ client 2709-record-bloom-frame-graph-opengl-nap-runtime-smoke.patch
++client 2710-verify-render-resource-target-cleanup-on-failure.patch
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -42,7 +42,12 @@
+     }
+ 
+     public static SystemRenderResourceTargetSet Create(RenderContext context,
+-        SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents)
++        SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents) =>
++        Create(context, plan, extents, null);
++
++    internal static SystemRenderResourceTargetSet Create(RenderContext context,
++        SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents,
++        Action<RenderTarget2D>? targetCreated)
+     {
+         ArgumentNullException.ThrowIfNull(context);
+         ArgumentNullException.ThrowIfNull(plan);
+@@ -103,6 +108,7 @@
+                     depthBuffer, false, format));
+                 foreach (var member in members)
+                     targets.Add(member, target);
++                targetCreated?.Invoke(target);
+             }
+             return new SystemRenderResourceTargetSet(targets, depthBuffers, scope);
+         }
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -385,6 +385,34 @@
+         Assert.Same(edgesTarget.DepthBuffer, targetSet.GetDepthBuffer(SystemRenderResourceId.SmaaStencil));
+         Assert.True(edgesTarget.DepthBuffer!.HasStencil);
+         Assert.True(targetSet.EstimatedMemoryBytes > 0);
++    }
++
++    [Fact]
++    public void TargetSetDisposesPartialAllocationsWhenTargetCreationFails()
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("write edges", () => { }, SystemRenderResource.None,
++            SystemRenderResource.SmaaEdges, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 0);
++        graph.AddResourceAction("read edges", () => { }, SystemRenderResource.SmaaEdges,
++            SystemRenderResource.None, SystemRenderResource.None,
++            SystemRenderResource.None, priority: 1);
++        var allocations = SystemRenderResourceAllocationPlan.Create(graph.AnalyzeResourceLifetimes());
++        RenderTarget2D? partialTarget = null;
++        var failure = new InvalidOperationException("Injected target allocation failure");
++
++        var thrown = Assert.Throws<InvalidOperationException>(() => SystemRenderResourceTargetSet.Create(
++            context, allocations, new SystemRenderResourceExtentContext(640, 360, 640, 360, 1, 1),
++            target =>
++            {
++                partialTarget = target;
++                throw failure;
++            }));
++
++        Assert.Same(failure, thrown);
++        Assert.NotNull(partialTarget);
++        Assert.True(partialTarget!.Texture.IsDisposed);
+     }
+ 
+     [Fact]

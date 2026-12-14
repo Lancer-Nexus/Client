@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
@@ -12,6 +14,8 @@ public class CndInZone : NodeTriggerEntry
     public override string Name => "In Zone";
 
     private Cnd_InZone Data;
+    private string lookupSystem = string.Empty;
+    private bool lookupSystemInitialized;
     public CndInZone(Entry entry): base(NodeColours.Condition)
     {
         Data = entry is null ? new() : new(entry);
@@ -21,9 +25,37 @@ public class CndInZone : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("In Zone", undoBuffer, () => ref Data.InZone);
-        Controls.InputTextIdUndo("Ship", undoBuffer, () => ref Data.Ship); // TODO: Swap out for combo
-        Controls.InputTextIdUndo("Zone", undoBuffer, () => ref Data.Zone);
+        if (Controls.BeginEditorTable("OnInZoneFields", ImGui.GetContentRegionAvail().X))
+        {
+            if (!lookupSystemInitialized)
+            {
+                lookupSystemInitialized = true;
+                lookupSystem = gameData.GameData.Items.Systems
+                    .FirstOrDefault(system => system.Zones.Any(zone =>
+                        string.Equals(zone.Nickname, Data.Zone, StringComparison.OrdinalIgnoreCase)))
+                    ?.Nickname ?? string.Empty;
+            }
+
+            var selectedSystem = gameData.GameData.Items.Systems.Get(lookupSystem);
+
+            var zones = selectedSystem?.Zones
+                .Select(zone => zone.Nickname)
+                .Order()
+                .ToArray() ?? Array.Empty<string>();
+
+            nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Ship, lookups.Ships);
+            nodePopups.StringCombo("System", undoBuffer, () => ref lookupSystem, gameData.SystemsByName, true);
+
+            ImGui.BeginDisabled(selectedSystem is null);
+            nodePopups.StringCombo("Zone", undoBuffer, () => ref Data.Zone, zones);
+            ImGui.EndDisabled();
+
+            ImGui.BeginDisabled(string.IsNullOrWhiteSpace(Data.Zone));
+            Controls.CheckboxUndo("In Zone", undoBuffer, () => ref Data.InZone);
+            ImGui.EndDisabled();
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

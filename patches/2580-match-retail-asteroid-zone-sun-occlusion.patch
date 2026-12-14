@@ -1,0 +1,292 @@
+--- a/src/LibreLancer.Data/GameData/World/Zone.cs
++++ b/src/LibreLancer.Data/GameData/World/Zone.cs
+@@ -221,6 +221,108 @@
+             default:
+                 throw new InvalidOperationException();
+         }
++    }
++
++    public bool IntersectsSegment(Vector3 start, Vector3 end, out Vector3 intersectionPoint)
++    {
++        intersectionPoint = default;
++        if (!IsFinite(start) || !IsFinite(end) || !IsFinite(data.Position))
++            return false;
++
++        var rotation = Matrix4x4.Transpose(data.RotationMatrix);
++        var localStart = Vector3.Transform(start - data.Position, rotation);
++        var localEnd = Vector3.Transform(end - data.Position, rotation);
++        if (!IsFinite(localStart) || !IsFinite(localEnd))
++            return false;
++        float t;
++        switch (data.Shape)
++        {
++            case ShapeKind.Sphere:
++                if (!TryIntersectEllipsoid(localStart, localEnd, new Vector3(data.Size.X), out t))
++                    return false;
++                break;
++            case ShapeKind.Ellipsoid:
++                if (!TryIntersectEllipsoid(localStart, localEnd, data.Size, out t))
++                    return false;
++                break;
++            case ShapeKind.Box:
++                if (!TryIntersectBox(localStart, localEnd, data.Size * 0.5f, out t))
++                    return false;
++                break;
++            default:
++                return false;
++        }
++
++        intersectionPoint = Vector3.Lerp(start, end, t);
++        return true;
++    }
++
++    private static bool IsFinite(Vector3 value) =>
++        float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
++
++    private static bool TryIntersectEllipsoid(Vector3 start, Vector3 end, Vector3 radii, out float t)
++    {
++        t = 0;
++        if (!IsFinite(radii) || radii.X <= 0 || radii.Y <= 0 || radii.Z <= 0)
++            return false;
++
++        var p = start / radii;
++        var d = (end - start) / radii;
++        var a = Vector3.Dot(d, d);
++        var b = 2 * Vector3.Dot(p, d);
++        var c = Vector3.Dot(p, p) - 1;
++        if (!float.IsFinite(a) || !float.IsFinite(b) || !float.IsFinite(c) || a <= 0)
++            return false;
++        if (c <= 0)
++            return true;
++
++        var discriminant = b * b - 4 * a * c;
++        if (!float.IsFinite(discriminant) || discriminant < 0)
++            return false;
++        var root = MathF.Sqrt(discriminant);
++        var near = (-b - root) / (2 * a);
++        var far = (-b + root) / (2 * a);
++        if (near >= 0 && near <= 1)
++        {
++            t = near;
++            return true;
++        }
++        if (far >= 0 && far <= 1)
++        {
++            t = far;
++            return true;
++        }
++        return false;
++    }
++
++    private static bool TryIntersectBox(Vector3 start, Vector3 end, Vector3 halfSize, out float t)
++    {
++        t = 0;
++        if (!IsFinite(halfSize) || halfSize.X <= 0 || halfSize.Y <= 0 || halfSize.Z <= 0)
++            return false;
++        var direction = end - start;
++        var near = 0f;
++        var far = 1f;
++        if (!ClipSegmentAxis(start.X, direction.X, -halfSize.X, halfSize.X, ref near, ref far) ||
++            !ClipSegmentAxis(start.Y, direction.Y, -halfSize.Y, halfSize.Y, ref near, ref far) ||
++            !ClipSegmentAxis(start.Z, direction.Z, -halfSize.Z, halfSize.Z, ref near, ref far))
++            return false;
++        t = near;
++        return true;
++    }
++
++    private static bool ClipSegmentAxis(float origin, float direction, float min, float max,
++        ref float near, ref float far)
++    {
++        if (MathF.Abs(direction) < 1e-8f)
++            return origin >= min && origin <= max;
++        var a = (min - origin) / direction;
++        var b = (max - origin) / direction;
++        if (a > b)
++            (a, b) = (b, a);
++        near = Math.Max(near, a);
++        far = Math.Min(far, b);
++        return near <= far;
+     }
+ 
+     public float DistanceToEdge(Vector3 point)
+--- a/src/LibreLancer/Render/SunRenderer.cs
++++ b/src/LibreLancer/Render/SunRenderer.cs
+@@ -106,10 +106,6 @@
+ 
+         private static bool IsSunOccluded(ICamera camera, Vector3 sunPosition, float sunRadius, SystemRenderer sys)
+         {
+-            var physics = sys.World.Physics;
+-            if (physics == null)
+-                return false;
+-
+             var toSun = sunPosition - camera.Position;
+             var distanceSquared = toSun.LengthSquared();
+             if (!float.IsFinite(distanceSquared) || distanceSquared <= 0.0001f)
+@@ -120,6 +116,26 @@
+             if (maxDistance <= 0)
+                 return false;
+ 
++            var direction = toSun / distance;
++            var rayEnd = camera.Position + direction * maxDistance;
++            foreach (var asteroidField in sys.StarSystem.AsteroidFields)
++            {
++                if (asteroidField.Zone != null &&
++                    asteroidField.Zone.IntersectsSegment(camera.Position, rayEnd, out _))
++                    return true;
++            }
++
++            foreach (var nebula in sys.StarSystem.Nebulae)
++            {
++                if (nebula.Zone != null &&
++                    nebula.Zone.IntersectsSegment(camera.Position, rayEnd, out _))
++                    return true;
++            }
++
++            var physics = sys.World.Physics;
++            if (physics == null)
++                return false;
++
+             PhysicsObject? ignoredBody = null;
+             foreach (var obj in sys.World.Objects)
+             {
+@@ -129,7 +145,7 @@
+                 break;
+             }
+ 
+-            return physics.PointRaycast(ignoredBody, camera.Position, toSun / distance, maxDistance,
++            return physics.PointRaycast(ignoredBody, camera.Position, direction, maxDistance,
+                 true, out _, out _, out _);
+         }
+ 
+--- a/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
++++ b/docs/evidence/renderer/lens-flare-retail-audit-20261020.md
+@@ -116,22 +116,68 @@
+ candidates from two registries and calls virtual hit checks at slot `+0x4c`.
+ The first successful check returns 1; otherwise the target is 0 (REA/Ghidra
+ Evidence `ev_52b2762d4b4c828baf755a659cd811866baaa1f474fa129bc41a6a8209971a41`).
+-The registries' concrete object types and hit-test semantics remain unresolved,
+-so the Client physics ray is still an approximation. This second, smoothed
+-scene-query signal affects flare radius, separately from sample-driven
+-visibility at `+0x64`.
+-
+-Client `SunRenderer` now approximates this transition with a camera-to-sun
+-physics raycast, ignores the local player's body, and fades the radius scale
+-out and back over two seconds. `GameObject.InitWithModel` creates a
+-`PhysicsComponent` with `SphereRadius` for `SphFile` models, so planetary sphere
+-colliders participate in this path. The ray test can only cover objects
+-represented in the Client physics world; Retail's virtual geometry query may
+-cover different candidate types or partial intersections. This is a parity
+-improvement for physical occluders, not a complete reconstruction of the Retail
+-scene query.
+-The existing Nebula `sun_burnthrough_scaler` mapping remains plausible but its
+-Retail argument provenance is still unconfirmed.
++The second registry is now identified from its insertion path. Retail
++`FUN_0051ff50`, called from the system/asteroid parser, allocates a
++`CAsteroidField`, inserts it into the list returned by `FUN_005201d0`, and stores
++an `IZone*` at field offset `+0x1c`. `FUN_00511b90` invokes that zone's vtable
++slot `+0x4c` with the two vectors and output point. This resolves the second
++candidate class as asteroid-field zones. The first registry is populated in the `[Nebula]` parser path. Retail's
++Nebula finalizer at `0x504e60` calls the imported
++`Universe::get_zone(uint, char const*)` and stores its `const IZone*` result at
++`Nebula+0x20`. If lookup fails it emits `Nebula linked to missing Zone`; on
++success it immediately calls that object's vtable slot `+0x18` to inspect the
++zone shape. The asteroid-field path separately calls `get_non_const_zone` and
++stores `IZone*` at `CAsteroidField+0x1c`. The constructed
++Nebula object uses vtable `0x5dacbc`; its `+0x4c` method, `FUN_00504880`, returns
++that same `this+0x20` pointer. `FUN_00511b90` invokes zone slot `+0x4c` on it
++with camera/sun endpoints and a hit output. This confirms the first registry
++also supplies an `IZone*` to the Retail scene query.
++
++The Retail `DATA/UNIVERSE/SYSTEMS` inventory has 60 Nebula references whose
++zone definitions all resolve: 53 are ellipsoids and 7 are spheres; none use
++box, cylinder, or ring shapes. PE import/export-table parsing confirms that
++`Freelancer.exe` imports both `Universe::get_zone` overloads and
++`get_non_const_zone` by exact decorated name from `Common.dll`; the matching
++Common.dll exports resolve to an ID lookup and a system-plus-nickname lookup.
++The Nebula finalizer uses the latter and stores the returned `const IZone*`.
++This confirms the first registry's zone-pointer provenance independently of
++name-only export-table ordering.
++
++A separate static inventory of the Retail system INIs found 210 asteroid-field
++zone references: 120 ellipsoids and 90 spheres, with no boxes. The shape-name
++parser in `Common.dll` at `0x06336250` returns the integer paired with each name
++in the table at `0x063ecb80`: sphere=1, ellipsoid=2, box=3, cylinder=4 and
++ring=5. This directly identifies the asteroid parser's accepted IDs 1 and 2
++as sphere and ellipsoid. The table bytes were read from the shipped
++`Common.dll` (SHA-256
++`e6c08a7cfdfc5cf8c5d00047cc0b5e361bcaf31cdd91fe89f384d5920dd8c483`); Ghidra
++12.1.4 decompilation of the parser shows it returns the second table word.
++C# `ShapeKind` uses zero-based values, so native IDs must not be treated as
++managed enum ordinals. The current segment query supports both observed Retail
++shapes plus box. The Client uses the same zone size semantics as
++`Zone.ContainsPoint` (ellipsoid axes are radii; sphere radius is `Size.X`) and
++the same inverse rotation transform.
++
++The remaining native gap is the dynamic `IZone` vtable slot `+0x4c`
++implementation: its call
++signature is observed as two endpoint vectors plus an output point and a
++boolean-like result, but the concrete zone vtable target and geometric
++semantics are not yet established. The C# segment-volume test is therefore a
++plausible approximation, not proven exact parity. Direct pixel parity also
++remains unverified. This second, smoothed scene-query signal affects flare
++radius, separately from sample-driven visibility at `+0x64`.
++
++C# `SunRenderer` now checks the camera-to-sun segment against loaded asteroid
++field zones before its physics ray. `Zone.IntersectsSegment` handles the Retail
++field shapes (sphere and ellipsoid) plus boxes, including rotated ellipsoids;
++the physics ray still catches planetary spheres and actual static
++or dynamic bodies. `GameObject.InitWithModel` creates a `PhysicsComponent`
++with `SphereRadius` for `SphFile` models. The Client checks the explicit
++`Nebula.Zone` segment alongside asteroid-field zones and physical bodies. This
++matches the Retail data relationship, but exact shape parity, complete coverage
++for nonstandard field shapes, and direct Retail/Client pixel parity remain
++open.
++The `sun_burnthrough_scaler` argument provenance also remains unconfirmed.
+ 
+ ## Scene-query update function boundary and arguments (2026-10-25)
+ 
+@@ -152,12 +198,16 @@
+ `this+4` through its first vtable method. The first registry is returned by
+ `FUN_005553a0`; each entry's object is queried through vtable `+0x4c`, then a
+ second virtual method at `+0x4c` receives both vectors and an output buffer. The
+-second registry is returned by `FUN_005201d0`; each entry follows an object
+-reference at `+0x1c` and calls its vtable `+0x4c` with the same arguments. The
+-first true result sets the target to 1. These call shapes are consistent with
+-segment/geometry hit checks, but the concrete candidate classes and virtual
+-method implementations are not yet identified, so the precise geometry and
+-coverage remain open.
++second registry is returned by `FUN_005201d0`; each entry is a
++`CAsteroidField`, whose `+0x1c` field is populated with an `IZone*` by
++`FUN_0051ff50`. The Retail parser validates the zone shape as IDs 1 or 2 and
++warns for other shapes. The static Retail system-data scan found 210
++asteroid-field references (120 ellipsoids, 90 spheres, no boxes), so the accepted
++Retail shapes are sphere and ellipsoid in shipped content. The first registry's candidates and
++both virtual method implementations remain unresolved, so exact parity is
++still open. Ghidra evidence is from a read-only headless analysis of the shipped
++Retail image; the post-analysis export recovered `CAsteroidField` and `IZone`
++types in `FUN_0051ff50`, including the parser source path `CliAsteroid.cpp`.
+ 
+ The export used a temporary Ghidra project and a local post-analysis script;
+ the Retail executable was not modified. Default auto-analysis completed
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 560 Client patches and two native patches. Each
++The active series contains 561 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -495,3 +495,4 @@
+ | 2577 | Confirm Retail lens-flare center-fade curve and qualify radius-factor inference |
+ | 2578 | Fade lens-flare radius behind physics occluders using Retail scene-query timing |
+ | 2579 | Document Retail sun scene-query update boundary and verified fade arithmetic |
++| 2580 | Match Retail asteroid-field zone checks in sun-lens-flare occlusion |
+--- a/patches/series
++++ b/patches/series
+@@ -561,3 +561,4 @@
+ client 2577-confirm-retail-lens-flare-center-fade.patch
+ client 2578-fade-lens-flare-radius-for-scene-occlusion.patch
+ client 2579-document-retail-scene-query-update-boundary.patch
++client 2580-match-retail-asteroid-zone-sun-occlusion.patch

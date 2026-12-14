@@ -179,7 +179,8 @@ namespace LancerEdit
             Audio = new AudioManager(this);
             Bell.Init(Audio);
             options = new OptionsWindow(this);
-            Resources = new GameResourceManager(this, null);
+            // The editor keeps a placeholder resource manager before a data VFS is loaded.
+            Resources = new GameResourceManager(this, new LibreLancer.Data.IO.FileSystem());
             Commands = new CommandBuffer(RenderContext);
             Polyline = new PolylineRender(RenderContext, Commands);
             LineRenderer = new LineRenderer(RenderContext);
@@ -550,7 +551,8 @@ namespace LancerEdit
                         var fullOutput = Path.GetFullPath(outputPath);
                         EnsureOutside(fullOutput, AppContext.BaseDirectory, "active application directory");
                         EnsureOutside(fullOutput, workspace, "editor workspace");
-                        var provider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory)
+                        var provider = NexusPackageFileProvider.LoadActive(AppContext.BaseDirectory,
+                            SDLIOStream.OpenRead)
                             ?? throw new InvalidDataException("No active NAP package snapshot was found.");
                         var fileSystem = new LibreLancer.Data.IO.FileSystem(provider);
                         fileSystem.FileProviders.Add(new NexusPackageWorkspaceFileProvider(workspace, provider));

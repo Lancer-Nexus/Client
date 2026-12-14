@@ -1,0 +1,181 @@
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -60,10 +60,14 @@
+   Billboards, dynamische Asteroiden, Billboard-Anzahl und Würfelhäufigkeit.
+   Der Retail-Manager besitzt getrennte Abfragen für Billboard-, dynamische,
+   Client- und Common-Asteroiden. Der Client verwirft derzeit dagegen Punkte
+-  in jeder Zone ohne diese Flags zu beachten; die konkreten Retail-Aufrufstellen,
+-  Entfernungsgrenzen und sichtbare Parität bleiben offen. Der Retail-Client
+-  normalisiert außerdem globale und zonale `billboard_count`-Werte beim Laden;
+-  die zonale Normalisierung fehlt noch. Siehe
++  in jeder Zone ohne diese Flags zu beachten. Zonen-
++  `empty_cube_frequency` wird inzwischen für sichtbare und physische Würfel
++  angewendet, wenn alle überlappenden Zonen denselben Wert setzen; Zonen ohne
++  Wert sperren Würfel weiterhin. Retail-Aufrufstellen, Priorität bei
++  unterschiedlichen überlappenden Werten, Entfernungsgrenzen, Flags und
++  zonales Billboard-Verhalten bleiben offen. Der Retail-Client normalisiert
++  globale und zonale `billboard_count`-Werte beim Laden; die zonale
++  Normalisierung fehlt noch. Siehe
+   [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
+ - [x] Retail-Laufzeitbaseline für BR01 Cornwall aufgenommen: ein isolierter
+   Debug-Client mit temporär missionsfreiem Startsave betrat das Zentrum des
+--- a/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
++++ b/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
+@@ -61,18 +61,18 @@
+ 
+ ## Client source comparison
+ 
+-`AsteroidFieldComponent` and `AsteroidFieldRenderer` currently reject any
+-point inside any exclusion zone when selecting dynamic-asteroid spawn
+-positions or rendering asteroid cubes. They do not check the per-zone
+-`ExcludeDynamicAsteroids` or `ExcludeBillboards` flags. `BillboardCount` and
+-the zone-specific density value also do not affect these paths. The data model
+-stores these values, but the renderer/component do not yet apply the Retail
+-category-specific rules. The field-level billboard count is applied, but its
+-Retail normalization against per-zone counts is not.
++`AsteroidFieldComponent` and `AsteroidFieldRenderer` now use a zone's
++`EmptyCubeFrequency` for physical and visible asteroid cubes when all zones
++containing that cube agree on the same frequency. Zones without a frequency
++continue to suppress cubes. Conflicting overlaps continue to suppress cubes
++until Retail's zone ordering is reproduced. The Client still does not check
++`ExcludeDynamicAsteroids` or `ExcludeBillboards`, nor does it apply zonal
++`BillboardCount`; the field-level billboard count is used without Retail's
++normalization against per-zone counts.
+ 
+ ## Remaining work
+ 
+-Trace the retail callsites and zone geometry semantics, then compare matched
+-Retail and Client captures. Only after those checks should the separate
+-category rules, distance cutoffs, or density behavior be implemented. This
+-static analysis makes no runtime or visual-parity claim.
++Trace the Retail query callsites and overlapping-zone order, then compare
++matched Retail and Client captures. Implement the remaining category rules,
++distance cutoffs, and zonal billboard counts after their consumers are known.
++The density override code has not had a runtime or visual-parity check.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -602,3 +602,4 @@
+ | 2665 | Document Retail asteroid band behavior and remaining renderer gaps |
+ | 2666 | Document Retail asteroid exclusion behavior and Client source gaps |
+ | 2667 | Trace Retail asteroid exclusion loader and billboard density setup |
++| 2668 | Apply asteroid-zone empty-cube frequency to rendered and physical cubes |
+--- a/patches/series
++++ b/patches/series
+@@ -510,3 +510,4 @@
+ client 2665-document-retail-asteroid-band-behavior.patch
+ client 2666-document-retail-asteroid-exclusion-behavior.patch
+ client 2667-document-retail-asteroid-exclusion-callers.patch
++client 2668-apply-asteroid-zone-empty-frequency.patch
+--- a/src/LibreLancer/AsteroidFieldShared.cs
++++ b/src/LibreLancer/AsteroidFieldShared.cs
+@@ -3,8 +3,10 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Numerics;
+ using System.Runtime.CompilerServices;
++using LibreLancer.Data.GameData.World;
+ 
+ namespace LibreLancer
+ {
+@@ -56,6 +58,45 @@
+             return false;
+         }
+ 
++        // A zone-level empty-cube frequency replaces the field value. Retail
++        // orders overlapping exclusion zones by their zone-relative distance;
++        // until that ordering is reproduced, only apply overrides when every
++        // containing zone agrees on the same value.
++        public static bool TryGetEmptyCubeFrequency(
++            Vector3 cubePos,
++            float fieldFrequency,
++            IReadOnlyList<AsteroidExclusionZone> exclusionZones,
++            out float emptyFrequency)
++        {
++            bool foundZone = false;
++            float? zoneFrequency = null;
++            emptyFrequency = fieldFrequency;
++            foreach (var exclusion in exclusionZones)
++            {
++                if (!(exclusion.Zone?.ContainsPoint(cubePos) ?? false))
++                    continue;
++
++                if (!foundZone)
++                {
++                    foundZone = true;
++                    zoneFrequency = exclusion.EmptyCubeFrequency;
++                }
++                else if (zoneFrequency != exclusion.EmptyCubeFrequency)
++                {
++                    return false;
++                }
++            }
++
++            if (!foundZone)
++                return true;
++
++            if (zoneFrequency is not float frequency || frequency < 0)
++                return false;
++
++            emptyFrequency = frequency;
++            return true;
++        }
++
+         public static unsafe float PositionHash(Vector3 cubePos)
+         {
+             var u = (uint*)&cubePos;
+--- a/src/LibreLancer/Render/AsteroidFieldRenderer.cs
++++ b/src/LibreLancer/Render/AsteroidFieldRenderer.cs
+@@ -126,17 +126,6 @@
+             }
+         }
+ 
+-        private bool IsInsideExclusionZone(Vector3 pt)
+-        {
+-            for (var i = 0; i < field.ExclusionZones.Count; i++)
+-            {
+-                if (field.ExclusionZones[i].Zone!.ContainsPoint(pt))
+-                    return true;
+-            }
+-
+-            return false;
+-        }
+-
+         private struct AsteroidBillboard : IComparable<AsteroidBillboard>
+         {
+             public Vector3 Position;
+@@ -306,12 +295,9 @@
+                             continue;
+                         }
+ 
+-                        if (!AsteroidFieldShared.CubeExists(center, field.EmptyCubeFrequency, out var tval))
+-                        {
+-                            continue;
+-                        }
+-
+-                        if (IsInsideExclusionZone(center))
++                        if (!AsteroidFieldShared.TryGetEmptyCubeFrequency(
++                                center, field.EmptyCubeFrequency, field.ExclusionZones, out var emptyFrequency) ||
++                            !AsteroidFieldShared.CubeExists(center, emptyFrequency, out var tval))
+                         {
+                             continue;
+                         }
+--- a/src/LibreLancer/World/Components/AsteroidFieldComponent.cs
++++ b/src/LibreLancer/World/Components/AsteroidFieldComponent.cs
+@@ -379,12 +379,9 @@
+                                 continue;
+                             }
+ 
+-                            if (!AsteroidFieldShared.CubeExists(center, Field.EmptyCubeFrequency, out var tval))
+-                            {
+-                                continue;
+-                            }
+-
+-                            if (GetExclusionZone(center) != null)
++                            if (!AsteroidFieldShared.TryGetEmptyCubeFrequency(
++                                    center, Field.EmptyCubeFrequency, Field.ExclusionZones, out var emptyFrequency) ||
++                                !AsteroidFieldShared.CubeExists(center, emptyFrequency, out var tval))
+                             {
+                                 continue;
+                             }

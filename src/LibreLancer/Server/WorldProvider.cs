@@ -39,6 +39,7 @@ public class WorldProvider
             var world = new ServerWorld(system, server);
             server.GameData.PreloadObjects(preloads, server.Resources);
             await server.RestoreNpcCheckpointsForWorldAsync(world).ConfigureAwait(false);
+            FLLog.Info("SpawnFlow", $"World restore completed for {system.Nickname}.");
             server.WorldReady(world);
             worlds[system] = new WorldState { Ready = true, World = world };
         }

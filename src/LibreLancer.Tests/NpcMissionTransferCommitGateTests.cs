@@ -86,4 +86,30 @@ public sealed class NpcMissionTransferCommitGateTests
         Assert.False(NpcMissionTransferCommitGate.IsCommittedByCharacterTransfer(
             transferId, "target-01", import, status, snapshot));
     }
+
+    [Fact]
+    public void ZeroCharacterLeaseVersionCannotAuthorizeMissionNpcTransfer()
+    {
+        var transferId = Guid.NewGuid();
+        var import = new TransferSnapshotImportRecord(transferId, Guid.NewGuid(), 42,
+            "source-01", "target-01", "li03", 0, "ticket", "snapshot", true);
+        var snapshot = new NpcTransferSnapshot
+        {
+            TransferId = transferId,
+            MissionRuntimeId = transferId,
+            TargetSystemId = "li03"
+        };
+        var status = new TransferStatusResponse
+        {
+            TransferId = transferId,
+            SourceInstanceId = "source-01",
+            TargetInstanceId = "target-01",
+            TargetSystemId = "li03",
+            State = TransferState.Committed,
+            LeaseVersion = 1
+        };
+
+        Assert.False(NpcMissionTransferCommitGate.IsCommittedByCharacterTransfer(
+            transferId, "target-01", import, status, snapshot));
+    }
 }

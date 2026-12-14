@@ -1,0 +1,395 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformPush.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformPush.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuUniformPush.cs
+@@ -0,0 +1,65 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Validates stage slots and pushes caller-packed std140 data to SDL_GPU command buffers.</summary>
++internal sealed class SDL3GpuUniformPush
++{
++    private const uint MaxUniformSlotsPerStage = 4;
++    private readonly IntPtr commandBuffer;
++    private readonly uint vertexSlots;
++    private readonly uint fragmentSlots;
++    private readonly uint computeSlots;
++
++    public SDL3GpuUniformPush(IntPtr commandBuffer, uint vertexSlots, uint fragmentSlots,
++        uint computeSlots = 0)
++    {
++        if (commandBuffer == IntPtr.Zero)
++            throw new ArgumentException("SDL_GPU command-buffer handle is null.", nameof(commandBuffer));
++        ValidateSlotCount(vertexSlots, nameof(vertexSlots));
++        ValidateSlotCount(fragmentSlots, nameof(fragmentSlots));
++        ValidateSlotCount(computeSlots, nameof(computeSlots));
++        this.commandBuffer = commandBuffer;
++        this.vertexSlots = vertexSlots;
++        this.fragmentSlots = fragmentSlots;
++        this.computeSlots = computeSlots;
++    }
++
++    public unsafe void PushVertex(uint slot, ReadOnlySpan<byte> data)
++    {
++        ValidatePayload(slot, vertexSlots, data, nameof(vertexSlots));
++        fixed (byte* pointer = data)
++            SDL3.SDL_PushGPUVertexUniformData(commandBuffer, slot, (IntPtr)pointer, (uint)data.Length);
++    }
++
++    public unsafe void PushFragment(uint slot, ReadOnlySpan<byte> data)
++    {
++        ValidatePayload(slot, fragmentSlots, data, nameof(fragmentSlots));
++        fixed (byte* pointer = data)
++            SDL3.SDL_PushGPUFragmentUniformData(commandBuffer, slot, (IntPtr)pointer, (uint)data.Length);
++    }
++
++    public unsafe void PushCompute(uint slot, ReadOnlySpan<byte> data)
++    {
++        ValidatePayload(slot, computeSlots, data, nameof(computeSlots));
++        fixed (byte* pointer = data)
++            SDL3.SDL_PushGPUComputeUniformData(commandBuffer, slot, (IntPtr)pointer, (uint)data.Length);
++    }
++
++    private static void ValidatePayload(uint slot, uint slotCount, ReadOnlySpan<byte> data, string countName)
++    {
++        if (slot >= slotCount)
++            throw new ArgumentOutOfRangeException(nameof(slot), slot,
++                $"Uniform slot {slot} is outside the shader's declared {countName} range ({slotCount}).");
++        if (data.IsEmpty || (data.Length & 3) != 0)
++            throw new ArgumentException("SDL_GPU uniform payloads must be nonempty and have a 4-byte-aligned size.", nameof(data));
++    }
++
++    private static void ValidateSlotCount(uint count, string name)
++    {
++        if (count > MaxUniformSlotsPerStage)
++            throw new ArgumentOutOfRangeException(name, count,
++                $"SDL_GPU supports at most {MaxUniformSlotsPerStage} uniform slots per shader stage.");
++    }
++}
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -587,6 +587,12 @@
+         SDL3GpuBindingRemap[] alphaCasterSamplerBindings = [];
+         uint pbrBoneStorageSlot = 0;
+         uint shadowPbrBoneStorageSlot = 0;
++        uint pbrVertexUniformSlots = 0;
++        uint pbrFragmentUniformSlots = 0;
++        uint shadowPbrVertexUniformSlots = 0;
++        uint shadowPbrFragmentUniformSlots = 0;
++        uint alphaCasterVertexUniformSlots = 0;
++        uint alphaCasterFragmentUniformSlots = 0;
+         SDL3GpuBuffer? vertexBufferOwner = null;
+         SDL3GpuBuffer? copyVertexBufferOwner = null;
+         SDL3GpuBuffer? indexBufferOwner = null;
+@@ -668,11 +674,15 @@
+             pbrFragmentShader = pbrShaders.Fragment;
+             pbrSamplerBindings = pbrShaders.SamplerBindings;
+             pbrBoneStorageSlot = pbrShaders.BoneStorageSlot;
++            pbrVertexUniformSlots = pbrShaders.VertexUniformBuffers;
++            pbrFragmentUniformSlots = pbrShaders.FragmentUniformBuffers;
+             var shadowPbrShaders = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8), skinnedDfm);
+             shadowPbrVertexShader = shadowPbrShaders.Vertex;
+             shadowPbrFragmentShader = shadowPbrShaders.Fragment;
+             shadowPbrSamplerBindings = shadowPbrShaders.SamplerBindings;
+             shadowPbrBoneStorageSlot = shadowPbrShaders.BoneStorageSlot;
++            shadowPbrVertexUniformSlots = shadowPbrShaders.VertexUniformBuffers;
++            shadowPbrFragmentUniformSlots = shadowPbrShaders.FragmentUniformBuffers;
+             var uploads = new SDL3GpuUploadBatch(device);
+             uploadBatch = uploads;
+             if (testPbrAlphaShadow)
+@@ -681,6 +691,8 @@
+                 alphaCasterVertexShader = alphaCasterShaders.Vertex;
+                 alphaCasterFragmentShader = alphaCasterShaders.Fragment;
+                 alphaCasterSamplerBindings = alphaCasterShaders.SamplerBindings;
++                alphaCasterVertexUniformSlots = alphaCasterShaders.VertexUniformBuffers;
++                alphaCasterFragmentUniformSlots = alphaCasterShaders.FragmentUniformBuffers;
+                 (alphaCutoutTexture, alphaCutoutUploadBuffer) = CreatePbrDiffuseTexture(device, uploads, alphaCutout: true);
+                 alphaCutoutTextureOwner = new SDL3GpuTexture(device, alphaCutoutTexture, gpuWorkQueue!,
+                     SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+@@ -929,7 +941,7 @@
+             renderPass = IntPtr.Zero;
+ 
+             ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture, normalSampler,
+-                colorTargets, width, height, materialDiffuse: realMaterialDiffuse,
++                colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots, materialDiffuse: realMaterialDiffuse,
+                 materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                 normalTexture: realNormalTexture, roughnessTexture: realRoughnessTexture,
+                 metallicTexture: realMetallicTexture, normalStrength: realNormalStrength,
+@@ -950,7 +962,7 @@
+             {
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 1.0f);
+                 ExecuteProductionPbrDraw(commandBuffer, alphaCasterPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, 16, 16, materialTexture: alphaCutoutTexture,
++                    normalSampler, colorTargets, 16, 16, alphaCasterVertexUniformSlots, alphaCasterFragmentUniformSlots, materialTexture: alphaCutoutTexture,
+                     samplerBindings: alphaCasterSamplerBindings, alphaTest: true,
+                     depthStencilTexture: shadowDepthTexture, viewportX: 0.0f, viewportY: 0.0f,
+                     viewportSize: 1.0f);
+@@ -959,12 +971,12 @@
+                 // right texels remain clear. Keep receiver geometry in the same world
+                 // position so its projected shadow coordinates line up with the caster.
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformSlots, shadowPbrFragmentUniformSlots, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+                     viewportX: 0.39f, worldMatrix: Matrix4x4.CreateTranslation(0.25f, 0.0f, 0.1f),
+                     samplerBindings: shadowPbrSamplerBindings, outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformSlots, shadowPbrFragmentUniformSlots, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+                     viewportX: 0.70f, worldMatrix: Matrix4x4.CreateTranslation(-0.25f, 0.0f, 0.1f),
+                     samplerBindings: shadowPbrSamplerBindings, outputIsSrgb: swapchainIsSrgb);
+@@ -973,7 +985,7 @@
+             {
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 0.6f);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformSlots, shadowPbrFragmentUniformSlots, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, viewportX: 0.39f, materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     alphaTest: realMaterialAlphaTest,
+@@ -987,7 +999,7 @@
+                     outputIsSrgb: swapchainIsSrgb);
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 0.4f);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, shadowed: true,
++                    normalSampler, colorTargets, width, height, shadowPbrVertexUniformSlots, shadowPbrFragmentUniformSlots, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, viewportX: 0.70f, materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     alphaTest: realMaterialAlphaTest,
+@@ -1004,12 +1016,12 @@
+             if (testPbrSpotlight)
+             {
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots, samplerBindings: pbrSamplerBindings,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.04f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots, samplerBindings: pbrSamplerBindings,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, 1.0f),
+                     viewportX: 0.70f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
+@@ -1031,13 +1043,13 @@
+                 renderPass = IntPtr.Zero;
+ 
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots, samplerBindings: pbrSamplerBindings,
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.04f, viewportY: 0.25f, opacity: 1.0f,
+                     outputIsSrgb: swapchainIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height, samplerBindings: pbrSamplerBindings,
++                    normalSampler, colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots, samplerBindings: pbrSamplerBindings,
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.70f, viewportY: 0.25f, opacity: 0.5f,
+@@ -1060,7 +1072,7 @@
+                 renderPass = IntPtr.Zero;
+ 
+                 ExecuteProductionPbrDraw(commandBuffer, pbrHdrPipeline, vertexBuffer, diffuseTexture,
+-                    normalSampler, colorTargets, width, height,
++                    normalSampler, colorTargets, width, height, pbrVertexUniformSlots, pbrFragmentUniformSlots,
+                     materialDiffuse: realMaterialDiffuse,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     normalTexture: realNormalTexture, roughnessTexture: realRoughnessTexture,
+@@ -1638,7 +1650,8 @@
+     }
+ 
+     private static unsafe (IntPtr Vertex, IntPtr Fragment, SDL3GpuBindingRemap[] SamplerBindings,
+-        uint BoneStorageSlot) CreateProductionPbrShaders(IntPtr device, uint features, bool skinned = false)
++        uint BoneStorageSlot, uint VertexUniformBuffers, uint FragmentUniformBuffers)
++        CreateProductionPbrShaders(IntPtr device, uint features, bool skinned = false)
+     {
+         var gameAssembly = Assembly.Load("LibreLancer");
+         var bundleName = skinned ? "PBR_Skinned.bin" : "PBR.bin";
+@@ -1677,7 +1690,9 @@
+                 : [];
+             if (skinned && (vertex.StorageBuffers != 1 || boneSlots.Length != 1 || boneSlots[0].SdlBinding != 0))
+                 throw new InvalidDataException("Production PBR_Skinned bone storage binding does not match the SDL_GPU slot contract.");
+-            return (vertexHandle, fragmentHandle, samplerBindings, boneSlots.Length == 1 ? boneSlots[0].SdlBinding : 0);
++            return (vertexHandle, fragmentHandle, samplerBindings,
++                boneSlots.Length == 1 ? boneSlots[0].SdlBinding : 0,
++                vertex.UniformBuffers, fragment.UniformBuffers);
+         }
+         catch
+         {
+@@ -1688,7 +1703,8 @@
+ 
+     private static unsafe void ExecuteProductionPbrDraw(IntPtr commandBuffer, IntPtr pipeline,
+         IntPtr vertexBuffer, IntPtr texture, IntPtr sampler, Span<SDL3.SDL_GPUColorTargetInfo> colorTargets,
+-        uint width, uint height, bool shadowed = false, IntPtr shadowDepthTexture = default,
++        uint width, uint height, uint vertexUniformSlotCount, uint fragmentUniformSlotCount,
++        bool shadowed = false, IntPtr shadowDepthTexture = default,
+         float viewportX = -1.0f, float[]? materialDiffuse = null, IntPtr materialTexture = default,
+         IntPtr normalTexture = default, IntPtr roughnessTexture = default, IntPtr metallicTexture = default,
+         float normalStrength = 1.0f, float roughness = 0.55f, float metallic = 0.0f,
+@@ -1789,20 +1805,23 @@
+         colorSpace.Clear();
+         WriteFloat(colorSpace, 0, outputIsSrgb ? 1.0f : 0.0f);
+ 
+-        fixed (byte* ptr = transforms)
+-            SDL3.SDL_PushGPUVertexUniformData(commandBuffer, 0, (IntPtr)ptr, (uint)transforms.Length);
+-        fixed (byte* ptr = camera)
+-            SDL3.SDL_PushGPUVertexUniformData(commandBuffer, 1, (IntPtr)ptr, (uint)camera.Length);
+-        fixed (byte* ptr = materialAnimation)
+-            SDL3.SDL_PushGPUVertexUniformData(commandBuffer, 2, (IntPtr)ptr, (uint)materialAnimation.Length);
+-        fixed (byte* ptr = lighting)
+-            SDL3.SDL_PushGPUFragmentUniformData(commandBuffer, 0, (IntPtr)ptr, (uint)lighting.Length);
+-        fixed (byte* ptr = pbrParameters)
+-            SDL3.SDL_PushGPUFragmentUniformData(commandBuffer, alphaTest ? 0u : 1u,
+-                (IntPtr)ptr, (uint)pbrParameters.Length);
+-        fixed (byte* ptr = colorSpace)
+-            SDL3.SDL_PushGPUFragmentUniformData(commandBuffer, 2, (IntPtr)ptr, (uint)colorSpace.Length);
+-        if (shadowed)
++        var uniformPush = new SDL3GpuUniformPush(commandBuffer,
++            vertexUniformSlotCount, fragmentUniformSlotCount);
++        uniformPush.PushVertex(0, transforms);
++        uniformPush.PushVertex(1, camera);
++        uniformPush.PushVertex(2, materialAnimation);
++        if (fragmentUniformSlotCount == 1)
++        {
++            // The production DEPTH_ONLY variant declares only PBRParameters.
++            uniformPush.PushFragment(0, pbrParameters);
++        }
++        else
++        {
++            uniformPush.PushFragment(0, lighting);
++            uniformPush.PushFragment(1, pbrParameters);
++            uniformPush.PushFragment(2, colorSpace);
++        }
++        if (shadowed && fragmentUniformSlotCount > 3)
+         {
+             var shadowParameterValues = new ShadowSmokeParameters
+             {
+@@ -1813,9 +1832,7 @@
+             };
+             Span<byte> shadowParameters = stackalloc byte[Marshal.SizeOf<ShadowSmokeParameters>()];
+             MemoryMarshal.Write(shadowParameters, in shadowParameterValues);
+-            fixed (byte* ptr = shadowParameters)
+-                SDL3.SDL_PushGPUFragmentUniformData(commandBuffer, 3, (IntPtr)ptr,
+-                    (uint)shadowParameters.Length);
++            uniformPush.PushFragment(3, shadowParameters);
+         }
+ 
+         colorTargets[0].load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD;
+diff --git a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+@@ -37,15 +37,23 @@
+ synthetic two-level DXT1 file in memory and sends both mips through one upload
+ batch; this verifies parsing, BC1 format mapping, texture metadata, sampling
+ and deferred release without requiring a Retail/NAP installation.
++Patch 2745 extracts uniform pushes into `SDL3GpuUniformPush`. It validates each
++slot against the active shader's reflected uniform count and enforces SDL_GPU's
++four-slot stage limit plus a nonempty four-byte-sized payload. The regular PBR
++variant binds 3 vertex/3 fragment slots, the shadow variant 3/4, and the
++DEPTH_ONLY alpha caster 3/1. Its test exposed and fixed an out-of-range fragment
++slot 2 push on that one-slot shader. Callers remain responsible for packing
++uniform members with std140 alignment.
+ 
+ The Release client built successfully (`lancer.csproj`, 22 projects, zero
+-warnings and errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
++errors and 31 warnings). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
+ driver: it acquired the 640×360 swapchain, drew the embedded production PBR
+ variant, and passed the HDR/LDR color-space readback. It also completed the
+ depth-tested indexed draw and shadow readback. Its copy batch contained five
+ uploads. The DDS fixture smoke passed with seven texture/buffer uploads,
+ including both DXT1 mip levels, and PBR/HDR-LDR readback at sRGB `(202, 151, 0)`.
+-A second invocation hid the
++A separate alpha-shadow run passed its transparent/opaque atlas and depth
++checks through the reflected uniform-slot adapter. A second invocation hid the
+ window before acquisition; SDL_GPU returned no drawable swapchain image and
+ the smoke skipped rendering and exited successfully. This validates the
+ non-drawable-window branch, but does not reproduce an operating-system minimize
+@@ -68,8 +76,8 @@
+ 
+ Artifacts and identities:
+ 
+-- Release `LibreLancer.Base.dll` SHA-256: `7ea4c7cd38d520f2e337c008b614a9fb473affadd1f6c303983b40b71f656284`
+-- Release `lancer.dll` SHA-256: `2b40720e4de5d5b627f63b5fa86ec9cfb94562cc8eca5256382e975853d2465d`
++- Release `LibreLancer.Base.dll` SHA-256: `90d374f7fbb0574f1a1de09fd23a6f482f26632e733cea96ac50f14a7a725e19`
++- Release `lancer.dll` SHA-256: `4a63a1c3f9f2c302e9cbd3036b9782111fba19976c1c34bf32f34ea6475e355b`
+ - SDL3 library SHA-256: `34bf2a62cb60030c184d842f0e87a49e9f1f17e680da234822a7cfbd10dac6b5`
+ - Drawable smoke output SHA-256: not captured as a file in this run
+ - Non-drawable smoke output SHA-256: not captured as a file in this run
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -13,14 +13,19 @@
+ explicit graphics pipelines, render passes and command-buffer lifetime. A real
+ backend must translate the existing state and resource contracts into recorded
+ GPU commands and defer destruction until submitted work has completed.
++SDL_GPU exposes four push-uniform slots per shader stage rather than explicit
++uniform-buffer objects. Payloads are pushed on the command buffer, must follow
++std140 member alignment, and remain active for later draws until replaced
++([SDL uniform push API](https://wiki.libsdl.org/SDL3/SDL_PushGPUFragmentUniformData),
++[GPU uniform-slot overview](https://wiki.libsdl.org/SDL3/CategoryGPU#uniform-data)).
+ 
+ ## Contract groups and implementation order
+ 
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Uniform/storage buffer update contracts, render targets and public backend interfaces remain. |
+-| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | State cache and immutable SDL_GPU pipeline selection; validate unsupported combinations explicitly. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Uniform payload packing, storage-buffer updates, render targets and public backend interfaces remain. |
++| State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` now validates push-slot indices against reflected stage counts and the SDL limit. State cache and immutable SDL_GPU pipeline selection still need implementation, with unsupported combinations reported explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+@@ -30,8 +35,8 @@
+ 1. Add an explicit backend selection/factory in `SDL3Game` while retaining the
+    current OpenGL default; initialize and shut down one owned SDL_GPU device and
+    swapchain without yet routing game draws through it.
+-2. Complete resource contracts for uniform buffers, dynamic updates and
+-   render targets, then route live creation/destruction through the validated
++2. Complete resource contracts for per-draw uniform packing, dynamic updates
++   and render targets, then route live creation/destruction through the validated
+    upload batch and deferred-retirement queue. Current wrappers are verified
+    only by the diagnostic path; the DDS runtime check uses a synthetic fixture.
+ 3. Implement shader binding, pipeline/state translation, render-pass recording
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -704,6 +704,9 @@
+    Patch 2744 erweitert den Texture-Owner auf komprimierte DDS-Mipketten; ein
+    synthetischer zweistufiger DXT1-Lauf besteht Parsing, BC1-Upload und PBR-
+    Readback. Der Retail-/NAP-DDS-Pfad braucht weiterhin einen assetbasierten Lauf.
++   Patch 2745 extrahiert die Uniform-Pushes und prüft Slots gegen die reflektierte
++   Shader-Stufenzahl. Dabei wurde der ungültige Slot-2-Push des ein-Slot-
++   DEPTH_ONLY-Shaders beseitigt; Alpha-Caster- und Shadow-PBR-Smokes bestehen.
+    Der Smoke bestätigt, dass dieser verzögerte Freigabe-Callback vor dem
+    Ressourcenabbau ausgeführt wird. Ein verborgenes Fenster mit nicht drawable
+    Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 581 Client entries, five Protocol patches and two
++The active series contains 582 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -679,3 +679,4 @@
+ | 2742 | Track SDL_GPU texture metadata and defer fixture texture release |
+ | 2743 | Own typed SDL_GPU buffers through their queue completion fences |
+ | 2744 | Track compressed DDS mip chains as owned SDL_GPU textures |
++| 2745 | Validate SDL_GPU uniform pushes against reflected shader slots |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -587,3 +587,4 @@
+ client 2742-track-sdl-gpu-texture-resources.patch
+ client 2743-own-sdl-gpu-buffers.patch
+ client 2744-track-sdl-gpu-dds-textures.patch
++client 2745-validate-sdl-gpu-uniform-pushes.patch

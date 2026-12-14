@@ -193,7 +193,7 @@ namespace LibreLancer.Missions.Actions
 
         public Act_SetNNObj(MissionAction act) : base(act)
         {
-            Objective = act.Entry[0].ToString();
+            GetString(nameof(Objective), 0, out Objective, act.Entry);
 
             if (act.Entry.Count > 1 &&
                 act.Entry[1].ToString().Equals("OBJECTIVE_HISTORY", StringComparison.OrdinalIgnoreCase))
@@ -478,6 +478,16 @@ namespace LibreLancer.Missions.Actions
                         });
                     }
 
+                    foreach (var cg in loadout.Cargo)
+                    {
+                        p.Character.Items.Add(new NetCargo()
+                        {
+                            Equipment = cg.Item,
+                            Hardpoint = null,
+                            Count = cg.Count,
+                            Health = 1
+                        });
+                    }
                 }
 
                 runtime.Player.UpdateCurrentInventory(resetDestroyedParts: true);
@@ -528,7 +538,7 @@ namespace LibreLancer.Missions.Actions
 
         public Act_PlayMusic(MissionAction act) : base(act)
         {
-            if (act.Entry[0].ToString()
+            if (act.Entry.Count > 0 && act.Entry[0].ToString()
                 .Equals("no_params", StringComparison.OrdinalIgnoreCase))
             {
                 Reset = true;
@@ -631,7 +641,7 @@ namespace LibreLancer.Missions.Actions
             runtime.Player.MissionWorldAction(() =>
             {
                 var gameObj = runtime.Player.Space!.World.GameWorld.GetObject(Tradelane)!;
-                var firstChild = gameObj.GetFirstChildComponent<SShieldComponent>();
+                var firstChild = gameObj.CoreEquipment.Shield;
 
                 if (firstChild != null)
                 {
@@ -901,13 +911,15 @@ namespace LibreLancer.Missions.Actions
         public Act_CallThorn(MissionAction act) : base(act)
         {
             GetString(nameof(Thorn), 0, out Thorn, act.Entry);
-            Thorn = act.Entry[0].ToString();
             if (act.Entry.Count > 1)
                 MainObject = act.Entry[1].ToString();
         }
 
         public override void Write(IniBuilder.IniSectionBuilder section)
         {
+            if (string.IsNullOrWhiteSpace(Thorn))
+                return;
+
             List<ValueBase> values = [Thorn];
 
             if (!string.IsNullOrEmpty(MainObject))

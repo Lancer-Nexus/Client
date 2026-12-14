@@ -15,8 +15,8 @@ internal sealed class GLTextureCube : GLTexture, ITextureCube
     private int glFormat;
     private int glType;
 
-    private WrapMode modeS = 0;
-    private WrapMode modeT = 0;
+    private WrapMode modeS = (WrapMode)(-1);
+    private WrapMode modeT = (WrapMode)(-1);
 
     public GLTextureCube (GLRenderContext ctx, int size, bool mipMap, SurfaceFormat format) : base(ctx)
     {
@@ -25,6 +25,8 @@ internal sealed class GLTextureCube : GLTexture, ITextureCube
         Format = format;
         Format.GetGLFormat(out glInternalFormat, out glFormat, out glType);
         LevelCount = mipMap ? CalculateMipLevels(size, size) : 1;
+        EstimatedTextureMemory = EstimateTextureMemory(size, LevelCount, format,
+            glFormat == GL.GL_NUM_COMPRESSED_TEXTURE_FORMATS && GLExtensions.S3TC);
 
         //Bind the new TextureCube
         BindForModify(0);
@@ -77,6 +79,40 @@ internal sealed class GLTextureCube : GLTexture, ITextureCube
                     size, size, 0, glFormat, glType, IntPtr.Zero);
             }
         }
+    }
+
+    private static int EstimateTextureMemory(int size, int levels, SurfaceFormat format, bool nativeCompression)
+    {
+        long bytesPerFace = 0;
+        for (var level = 0; level < levels; level++)
+        {
+            var dimension = Math.Max(size >> level, 1);
+            if (nativeCompression)
+            {
+                var blockBytes = format == SurfaceFormat.Dxt1 ? 8 : 16;
+                bytesPerFace += (long)((dimension + 3) / 4) * ((dimension + 3) / 4) * blockBytes;
+            }
+            else
+            {
+                var bytesPerPixel = glFormatBytes(format);
+                bytesPerFace += (long)dimension * dimension * bytesPerPixel;
+            }
+        }
+
+        return (int)Math.Min(bytesPerFace * 6, int.MaxValue);
+
+        static int glFormatBytes(SurfaceFormat value) => value switch
+        {
+            SurfaceFormat.Vector4 => 16,
+            SurfaceFormat.HdrBlendable or SurfaceFormat.HalfVector4 or SurfaceFormat.Vector2 or SurfaceFormat.Rgba64 => 8,
+            SurfaceFormat.HalfVector2 or SurfaceFormat.Single or SurfaceFormat.Rg32 or SurfaceFormat.NormalizedByte4 or
+                SurfaceFormat.Rgba1010102 or SurfaceFormat.Bgra8 or SurfaceFormat.Depth => 4,
+            SurfaceFormat.HalfSingle or SurfaceFormat.NormalizedByte2 or SurfaceFormat.Bgr565 or SurfaceFormat.Bgra4444 or
+                SurfaceFormat.Bgra5551 => 2,
+            SurfaceFormat.R8 => 1,
+            SurfaceFormat.Dxt1 or SurfaceFormat.Dxt3 or SurfaceFormat.Dxt5 => 4,
+            _ => throw new NotSupportedException($"Cannot estimate cubemap memory for {value}")
+        };
     }
 
     private int maxLevel = 0;
@@ -140,13 +176,13 @@ internal sealed class GLTextureCube : GLTexture, ITextureCube
         if (samplerState.WrapS != modeS)
         {
             BindForModify(unit);
-            GL.TexParameteri (GL.GL_TEXTURE_CUBE_MAP, GL.GL_TEXTURE_WRAP_S, (int)samplerState.WrapS);
+            GL.TexParameteri (GL.GL_TEXTURE_CUBE_MAP, GL.GL_TEXTURE_WRAP_S, samplerState.WrapS.ToGL());
             modeS = samplerState.WrapS;
         }
         if (samplerState.WrapT != modeT)
         {
             BindForModify(unit);
-            GL.TexParameteri (GL.GL_TEXTURE_CUBE_MAP, GL.GL_TEXTURE_WRAP_T, (int)samplerState.WrapT);
+            GL.TexParameteri (GL.GL_TEXTURE_CUBE_MAP, GL.GL_TEXTURE_WRAP_T, samplerState.WrapT.ToGL());
             modeT = samplerState.WrapT;
         }
         SetTargetFiltering(unit, GL.GL_TEXTURE_CUBE_MAP, samplerState.Filtering);

@@ -1,4 +1,7 @@
-﻿using LibreLancer.Data.Ini;
+﻿using System;
+using System.Linq;
+using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -12,6 +15,8 @@ public sealed class ActAddAmbient : NodeTriggerEntry
     public override string Name => "Add Ambient";
 
     public readonly Act_AddAmbient Data;
+
+    private string lookupSystem = string.Empty;
     public ActAddAmbient(MissionAction action): base( NodeColours.Action)
     {
         Data = action is null ? new() : new Act_AddAmbient(action);
@@ -23,9 +28,37 @@ public sealed class ActAddAmbient : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Script", undoBuffer, () => ref Data.Script);
-        Controls.InputTextIdUndo("Base", undoBuffer, () => ref Data.Base);
-        Controls.InputTextIdUndo("Room", undoBuffer, () => ref Data.Room);
+        if (Controls.BeginEditorTable("OnActAddAbianceFields", ImGui.GetContentRegionAvail().X))
+        {
+            var selectedSystem = gameData.GameData.Items.Systems.Get(lookupSystem);
+
+            var bases = gameData.GameData.Items.Bases
+                .Where(x => selectedSystem is not null &&
+                            string.Equals(x.System, selectedSystem.Nickname,
+                                StringComparison.OrdinalIgnoreCase))
+                .Select(x => x.Nickname)
+                .Order()
+                .ToArray();
+
+            var selectedBase = gameData.GameData.Items.Bases.Get(Data.Base);
+
+            var rooms = selectedBase?.Rooms
+                .Select(x => x.Nickname)
+                .Order()
+                .ToArray() ?? Array.Empty<string>();
+
+            nodePopups.StringCombo("System", undoBuffer, () => ref lookupSystem, gameData.SystemsByName, true);
+
+            ImGui.BeginDisabled(selectedSystem is null);
+            nodePopups.StringCombo("Base", undoBuffer, () => ref Data.Base, bases, true);
+            ImGui.EndDisabled();
+
+            ImGui.BeginDisabled(selectedBase is null);
+            nodePopups.StringCombo("Room", undoBuffer, () => ref Data.Room, rooms, true);
+            ImGui.EndDisabled();
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

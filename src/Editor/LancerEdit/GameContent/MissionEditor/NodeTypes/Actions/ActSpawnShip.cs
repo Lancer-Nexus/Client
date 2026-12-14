@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,10 +25,14 @@ public sealed class ActSpawnShip : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActSpawnShipFields", ImGui.GetContentRegionAvail().X))
+        {
         nodePopups.StringCombo("Ship", undoBuffer, () => ref Data.Ship, lookups.Ships);
         nodePopups.StringCombo("Objective List", undoBuffer, () => ref Data.ObjList, lookups.ObjLists);
         Controls.InputOptionalVector3Undo("Position", undoBuffer, () => ref Data.Position);
         Controls.InputOptionalQuaternionUndo("Orientation", undoBuffer, () => ref Data.Orientation);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

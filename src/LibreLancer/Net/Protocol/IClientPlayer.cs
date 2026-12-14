@@ -30,7 +30,7 @@ public interface IClientPlayer
     void SpawnMissile(int id, bool playSound, uint equip, Vector3 position, Quaternion orientation);
     void DestroyMissile(int id, bool explode, Vector3 position, uint explosionEffect);
     void BaseEnter(string _base, NetObjective objective, NetThnInfo thns, NewsArticle[] news, SoldGood[] goods,
-        NetSoldShip[] ships, NetMissionOffer[] missionOffers, uint[] destroyedParts);
+        NetSoldShip[] ships, NetMissionOffer[] missionOffers, uint[] destroyedParts, bool dynamicMarketV1Enabled);
     void UpdateThns(NetThnInfo thns);
     void SetObjective(NetObjective objective, bool history);
     void SetActiveRandomMission(NetMissionOffer offer);
@@ -44,7 +44,7 @@ public interface IClientPlayer
     void DestroyPart(ObjNetId id, uint part);
     void DestroyEquipment(ObjNetId id, bool explode, string hardpoint);
     void RunMissionDialog(NetDlgLine[] lines);
-    void StartLocalJumpTunnel();
+    void StartLocalJumpTunnel(string targetSystem);
     void StartJumpTunnel(string targetSystem, string target, long characterId);
     void TransferSnapshotStaged(string transferId, bool succeeded);
     void StartTradelane(ObjNetId ring, Quaternion orientation);

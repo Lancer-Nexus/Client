@@ -24,7 +24,11 @@ public sealed class ActNagClamp : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.Clamp);
+        if (Controls.BeginEditorTable("ActNagClampFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.Clamp);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

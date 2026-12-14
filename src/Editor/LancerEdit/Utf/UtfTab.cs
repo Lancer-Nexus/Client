@@ -41,6 +41,7 @@ namespace LancerEdit
 
         public GameResourceManager DetachedResources;
         public int DetachedResourceCount;
+        private bool detachedHasGameData;
 
         // Track ImGui expanded/collapsed state
         Dictionary<LUtfNode, bool> nodeOpenState = new();
@@ -184,6 +185,141 @@ namespace LancerEdit
             res.AddResources(Utf.Export(), Unique.ToString());
         }
 
+        private GameResourceManager GetPreviewResources()
+        {
+            var dataContext = main.OpenDataContext;
+            if (dataContext == null)
+                return DetachedResources ?? main.Resources;
+
+            if (DetachedResources == null || !detachedHasGameData)
+            {
+                if (DetachedResources != null)
+                {
+                    // Existing viewers still hold this manager. Keep their resources
+                    // alive and refresh the data-backed copy after they close.
+                    if (DetachedResourceCount > 1)
+                        return DetachedResources;
+                    DetachedResources.Dispose();
+                }
+                else
+                {
+                    main.Resources.RemoveResourcesForId(Unique.ToString());
+                }
+
+                DetachedResources = new GameResourceManager(dataContext.Resources);
+                DetachedResources.AddResources(Utf.Export(), Unique.ToString());
+                detachedHasGameData = true;
+            }
+
+            return DetachedResources;
+        }
+
+        private string? LoadArchetypeLibraries(GameResourceManager resources)
+        {
+            var dataContext = main.OpenDataContext;
+            if (dataContext?.GameData == null || string.IsNullOrWhiteSpace(FilePath))
+                return null;
+
+            string modelPath;
+            try
+            {
+                modelPath = NormalizeGamePath(Path.GetFullPath(FilePath));
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+
+            FLLog.Debug("Editor", $"Resolving archetype materials for '{modelPath}'");
+
+            var candidates = dataContext.GameData.Items.Ships
+                .Select(x => (Nickname: x.Nickname, Model: x.ModelFile, EnvMapMaterial: x.EnvMapMaterial))
+                .Concat(dataContext.GameData.Items.Archetypes.Select(x =>
+                    (Nickname: x.Nickname, Model: x.ModelFile, EnvMapMaterial: x.EnvMapMaterial)))
+                .Where(x => x.Model?.ModelFile != null)
+                .ToArray();
+            var exact = candidates.Where(x => NormalizeGamePath(x.Model!.ModelFile!)
+                .Equals(modelPath, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var matches = exact.Length > 0
+                ? exact
+                : candidates.Where(x =>
+                {
+                    var candidate = NormalizeGamePath(x.Model!.ModelFile!);
+                    if (modelPath.EndsWith("\\" + candidate, StringComparison.OrdinalIgnoreCase))
+                        return true;
+
+                    // NAP assets are opened from Data/NAP/Models, while game data
+                    // archetypes store paths prefixed with DATA/. Compare the
+                    // package-relative asset path as well as the VFS path.
+                    const string dataPrefix = "DATA\\";
+                    return candidate.StartsWith(dataPrefix, StringComparison.OrdinalIgnoreCase) &&
+                           modelPath.EndsWith("\\" + candidate[dataPrefix.Length..], StringComparison.OrdinalIgnoreCase);
+                }).ToArray();
+            if (matches.Length == 0)
+            {
+                FLLog.Debug("Editor", "No matching ship or solar archetype found for model preview");
+                return null;
+            }
+
+            var modelNickname = Path.GetFileNameWithoutExtension(FilePath);
+            var namedMatches = matches.Where(x => x.Nickname.Equals(modelNickname, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (namedMatches.Length == 1)
+                matches = namedMatches;
+
+            var librarySets = matches.Select(x => string.Join("\0",
+                    (x.Model!.LibraryFiles ?? Array.Empty<string>())
+                    .Select(NormalizeGamePath)
+                    .OrderBy(y => y, StringComparer.OrdinalIgnoreCase)))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (librarySets.Length != 1)
+            {
+                FLLog.Debug("Editor", $"Archetype material lookup is ambiguous across {matches.Length} models");
+                return null;
+            }
+
+            var libraries = matches.SelectMany(x => x.Model!.LibraryFiles ?? Array.Empty<string>())
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var library in libraries)
+            {
+                FLLog.Debug("Editor", $"Loading archetype material library '{library}' for {matches.Length} matching models");
+                resources.LoadResourceFile(library);
+            }
+
+            var envMapMaterials = matches.Select(x => x.EnvMapMaterial)
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (envMapMaterials.Length > 1)
+            {
+                FLLog.Debug("Editor", $"Archetype environment material lookup is ambiguous across {matches.Length} models");
+                return null;
+            }
+            return envMapMaterials.Length == 1 ? envMapMaterials[0] : null;
+        }
+
+        private static string NormalizeGamePath(string path)
+        {
+            var segments = new List<string>();
+            foreach (var segment in path.Replace('/', '\\').Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (segment == ".")
+                    continue;
+                if (segment == "..")
+                {
+                    if (segments.Count > 0)
+                        segments.RemoveAt(segments.Count - 1);
+                    continue;
+                }
+                segments.Add(segment);
+            }
+            return string.Join('\\', segments);
+        }
+
         public override void OnHotkey(Hotkeys hk, bool shiftPressed)
         {
             if (selectedNode == null)
@@ -271,11 +407,14 @@ namespace LancerEdit
                 if (tb.ButtonItem("View Model"))
                 {
                     IDrawable drawable = null;
+                    string? envMapMaterial = null;
                     ModelNodes hpn = new ModelNodes();
                     hpn.RootNode = Utf.Root;
                     try
                     {
-                        drawable = LibreLancer.Utf.UtfLoader.GetDrawable(Utf.Export(), main.Resources);
+                        var previewResources = GetPreviewResources();
+                        envMapMaterial = LoadArchetypeLibraries(previewResources);
+                        drawable = LibreLancer.Utf.UtfLoader.GetDrawable(Utf.Export(), previewResources);
                         if (Utf.Root.Children.Any((x) => x.Name.Equals("cmpnd", StringComparison.OrdinalIgnoreCase)))
                         {
                             foreach (var child in Utf.Root.Children.Where((x) => x.Name.EndsWith(".3db", StringComparison.OrdinalIgnoreCase)))
@@ -300,7 +439,7 @@ namespace LancerEdit
                     if (drawable != null)
                     {
                         ReferenceDetached();
-                        main.AddTab(new ModelViewer(DocumentName, drawable, main, this, hpn));
+                        main.AddTab(new ModelViewer(DocumentName, drawable, main, this, hpn, envMapMaterial));
                     }
                 }
 
@@ -349,8 +488,10 @@ namespace LancerEdit
                 {
                     TabColor = TabColor.Alternate;
                     main.Resources.RemoveResourcesForId(Unique.ToString());
-                    DetachedResources = new GameResourceManager(main.Resources);
+                    var sourceResources = main.OpenDataContext?.Resources ?? main.Resources;
+                    DetachedResources = new GameResourceManager(sourceResources);
                     DetachedResources.AddResources(Utf.Export(), Unique.ToString());
+                    detachedHasGameData = main.OpenDataContext != null;
                 }
             }
 
@@ -431,7 +572,7 @@ namespace LancerEdit
                                 FileDialog.Open(path =>
                                 {
                                     selectedNode.Children = null;
-                                    selectedNode.Data = File.ReadAllBytes(path);
+                                    selectedNode.Data = SDLIOStream.ReadAllBytes(path);
                                 });
                             });
                         }
@@ -620,7 +761,7 @@ namespace LancerEdit
                 {
                     if (ImGui.MenuItem("File"))
                     {
-                        FileDialog.Open(path => selectedNode.Data = File.ReadAllBytes(path));
+                        FileDialog.Open(path => selectedNode.Data = SDLIOStream.ReadAllBytes(path));
                     }
                     if (ImGui.MenuItem("Texture"))
                         ImportTexture();
@@ -632,7 +773,7 @@ namespace LancerEdit
                 }
                 if (ImGui.Button("Export Data"))
                 {
-                    FileDialog.Save(path => File.WriteAllBytes(path, selectedNode.Data));
+                    FileDialog.Save(path => SDLIOStream.WriteAllBytes(path, selectedNode.Data));
                 }
 
                 var specialName = _specialNames.GetValueOrDefault(selectedNode.Name);
@@ -681,7 +822,7 @@ namespace LancerEdit
                         {
                             var fmt = specialName == NodeSpecialName.TextureDDS ? ImageType.DDS : ImageType.TGA;
                             var data = TextureExporter.ExportTexture(new(fmt,selectedNode.Data), true);
-                            File.WriteAllBytes(x, data);
+                            SDLIOStream.WriteAllBytes(x, data);
                         }
                         catch (Exception e)
                         {
@@ -724,7 +865,7 @@ namespace LancerEdit
                 {
                     if (ImGui.MenuItem("File"))
                     {
-                        FileDialog.Open(path => selectedNode.Data = File.ReadAllBytes(path));
+                        FileDialog.Open(path => selectedNode.Data = SDLIOStream.ReadAllBytes(path));
                     }
                     if (ImGui.MenuItem("Texture"))
                         ImportTexture();
@@ -761,7 +902,7 @@ namespace LancerEdit
         {
             FileDialog.Open(path =>
             {
-                var src = TextureImport.OpenBuffer(File.ReadAllBytes(path), main.RenderContext);
+                var src = TextureImport.OpenBuffer(SDLIOStream.ReadAllBytes(path), main.RenderContext);
                 if (src.IsError)
                 {
                     main.ResultMessages(src);
@@ -772,7 +913,7 @@ namespace LancerEdit
                     selectedNode.Data = null;
                     selectedNode.Children = new List<LUtfNode>()
                     {
-                        new () { Parent = selectedNode, Name = "MIPS", Data = File.ReadAllBytes(path) }
+                        new () { Parent = selectedNode, Name = "MIPS", Data = SDLIOStream.ReadAllBytes(path) }
                     };
                 }
                 else

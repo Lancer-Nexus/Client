@@ -1,0 +1,234 @@
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -168,16 +168,17 @@
+ 
+ Patch 2720 exercises the renderer fallback through an injected target factory:
+ SSAO failure retries without SSAO, an HDR-only failure drops HDR, and a second
+-HDR failure after the SSAO retry records both disabled features. The remaining
+-post-process allocation boundary is now explicit: `PostProcessPipeline` creates
+-`ScreenSpaceAmbientOcclusionPass`, whose optional intermediate color target is
+-still allocated directly when the drawable extent changes. That target is
+-outside the framegraph allocation plan; the pass owns and disposes it. The
+-standalone `BloomPass.Execute` path and standalone `SeparableGaussianBlurPass`
+-also retain direct target allocation, while the SystemRenderer Bloom schedule
+-uses its planned targets. The next migration should first give the SSAO output
+-target a logical resource/extent contract and route it through the same target
+-set, preserving the current post-process pass lifetime and resize behavior.
++HDR failure after the SSAO retry records both disabled features. Patch 2721
++records the remaining post-process allocation boundary. Patch 2722 adds
++`SsaoOutputColor` with a framebuffer extent and scene-compatible format
++contract, then routes the SSAO pass's resize target through a graph-derived
++`SystemRenderResourceTargetSet`. The pass still owns that set for its existing
++lifetime, and the allocator receives the active scene format so LDR remains
++BGRA8 and HDR remains HDR blendable. Null-backend tests cover odd framebuffer
++dimensions and both formats. The standalone `BloomPass.Execute` path and
++standalone `SeparableGaussianBlurPass` still allocate their own targets; the
++SystemRenderer Bloom schedule uses its planned targets. Native OpenGL resize
++and allocation-failure injection for the SSAO intermediate remain open.
+ 
+ The SDL_GPU path remains diagnostic and the production game renderer remains
+ OpenGL. Null-backend allocation validation does not replace an OpenGL runtime
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 558 Client entries, five Protocol patches and two
++The active series contains 559 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -656,3 +656,4 @@
+ | 2719 | Route typed depth-target failures through the SSAO fallback |
+ | 2720 | Test antialias target fallback after injected allocation failures |
+ | 2721 | Record remaining direct postprocess target allocations |
++| 2722 | Allocate the SSAO output through the render-resource plan |
+--- a/patches/series
++++ b/patches/series
+@@ -564,3 +564,4 @@
+ client 2719-route-render-resource-allocation-failures-through-ssao-fallback.patch
+ client 2720-test-antialias-target-fallback-on-allocation-failure.patch
+ client 2721-record-remaining-direct-postprocess-target-allocations.patch
++client 2722-allocate-ssao-output-through-render-resource-plan.patch
+--- a/src/LibreLancer.Base/Graphics/ScreenSpaceAmbientOcclusionPass.cs
++++ b/src/LibreLancer.Base/Graphics/ScreenSpaceAmbientOcclusionPass.cs
+@@ -17,10 +17,12 @@
+     private readonly Texture2D depth;
+     private readonly SurfaceFormat format;
+     private readonly bool hasFollowingPass;
+-    private RenderTarget2D? intermediate;
++    private SystemRenderResourceTargetSet? intermediateTargets;
++    private RenderTarget2D? intermediate =>
++        intermediateTargets?.GetTarget(SystemRenderResourceId.SsaoOutputColor);
+     private int width;
+     private int height;
+-    public long EstimatedMemoryBytes => intermediate?.EstimatedMemoryBytes ?? 0;
++    public long EstimatedMemoryBytes => intermediateTargets?.EstimatedMemoryBytes ?? 0;
+ 
+     public ScreenSpaceAmbientOcclusionPass(RenderContext graphics, Texture2D depth, SurfaceFormat format,
+         bool hasFollowingPass)
+@@ -37,8 +39,8 @@
+             return;
+         if (width != context.Width || height != context.Height || intermediate?.Texture.Format != format)
+         {
+-            intermediate?.Dispose();
+-            intermediate = new RenderTarget2D(graphics, context.Width, context.Height, null, false, format);
++            intermediateTargets?.Dispose();
++            intermediateTargets = CreateIntermediateTargets(graphics, context.Width, context.Height, format);
+             width = context.Width;
+             height = context.Height;
+         }
+@@ -103,7 +105,7 @@
+                     succeeded ? SystemRenderSubpassEvent.End : SystemRenderSubpassEvent.Abort);
+             }
+             if (hasFollowingPass)
+-                context.Source = intermediate.Texture;
++                context.Source = intermediate!.Texture;
+         }
+         finally
+         {
+@@ -126,5 +128,24 @@
+     internal static Point ResolveTargetOffset(Point callerOffset, bool rendersToIntermediate) =>
+         rendersToIntermediate ? Point.Zero : callerOffset;
+ 
+-    public void Dispose() => intermediate?.Dispose();
++    internal static SystemRenderResourceTargetSet CreateIntermediateTargets(RenderContext graphics,
++        int width, int height, SurfaceFormat format)
++    {
++        var graph = new SystemRenderPassGraph();
++        graph.AddResourceAction("SSAO intermediate output", static () => { },
++            SystemRenderResource.None, SystemRenderResource.SsaoOutputColor,
++            SystemRenderResource.None, SystemRenderResource.None, 0);
++        var allocationPlan = SystemRenderResourceAllocationPlan.Create(
++            graph.AnalyzeResourceLifetimes(), includeConditional: true);
++        var extents = new SystemRenderResourceExtentContext(width, height, width, height, 1, 1);
++        return SystemRenderResourceTargetSet.Create(graphics, allocationPlan, extents,
++            targetCreated: null, allocationFailure: null,
++            formatOverride: id => id == SystemRenderResourceId.SsaoOutputColor ? format : null);
++    }
++
++    public void Dispose()
++    {
++        intermediateTargets?.Dispose();
++        intermediateTargets = null;
++    }
+ }
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -41,7 +41,8 @@
+     SampleableSceneDepth = 1 << 17,
+     FrameState = 1 << 18,
+     ResolvedSceneColor = 1 << 19,
+-    PostProcessColor = 1 << 20
++    PostProcessColor = 1 << 20,
++    SsaoOutputColor = 1 << 21
+ }
+ 
+ public enum SystemRenderTargetRole
+@@ -66,7 +67,8 @@
+     Depth24,
+     Depth24Stencil8,
+     DepthTexture,
+-    HdrBlendable
++    HdrBlendable,
++    SceneCompatibleColor
+ }
+ 
+ public enum SystemRenderLoadOperation { None, Load, Clear, DontCare }
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceMetadata.cs
+@@ -160,7 +160,11 @@
+             SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
+             SystemRenderResourceUsage.Sampled | SystemRenderResourceUsage.ColorAttachment,
+             SystemRenderAttachmentFormat.ActiveTarget, SystemRenderSampleCount.Single,
+-            SystemRenderResourceResolveBehavior.ConfigurationDependent)
++            SystemRenderResourceResolveBehavior.ConfigurationDependent),
++        Describe(SystemRenderResourceId.SsaoOutputColor, SystemRenderResourceOwner.Renderer,
++            SystemRenderResourceExtentKind.Framebuffer, SystemRenderResourceAspect.Color,
++            SystemRenderResourceUsage.ColorAttachment | SystemRenderResourceUsage.Sampled,
++            SystemRenderAttachmentFormat.SceneCompatibleColor, SystemRenderSampleCount.Single)
+     ];
+ 
+     static SystemRenderResourceMetadata()
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+@@ -25,7 +25,8 @@
+     SampleableSceneDepth,
+     FrameState,
+     ResolvedSceneColor,
+-    PostProcessColor
++    PostProcessColor,
++    SsaoOutputColor
+ }
+ 
+ /// <summary>
+@@ -143,6 +144,7 @@
+         SystemRenderResourceId.FrameState => SystemRenderResource.FrameState,
+         SystemRenderResourceId.ResolvedSceneColor => SystemRenderResource.ResolvedSceneColor,
+         SystemRenderResourceId.PostProcessColor => SystemRenderResource.PostProcessColor,
++        SystemRenderResourceId.SsaoOutputColor => SystemRenderResource.SsaoOutputColor,
+         _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.")
+     };
+ }
+--- a/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceTargetSet.cs
+@@ -48,7 +48,8 @@
+     internal static SystemRenderResourceTargetSet Create(RenderContext context,
+         SystemRenderResourceAllocationPlan plan, SystemRenderResourceExtentContext extents,
+         Action<RenderTarget2D>? targetCreated,
+-        Func<SystemRenderResourceId, Exception?>? allocationFailure = null)
++        Func<SystemRenderResourceId, Exception?>? allocationFailure = null,
++        Func<SystemRenderResourceId, SurfaceFormat?>? formatOverride = null)
+     {
+         ArgumentNullException.ThrowIfNull(context);
+         ArgumentNullException.ThrowIfNull(plan);
+@@ -82,7 +83,7 @@
+                 }
+ 
+                 ValidateColorDescription(description);
+-                var format = ResolveColorFormat(description);
++                var format = ResolveColorFormat(description, formatOverride?.Invoke(members[0]));
+                 var auxiliary = GetAuxiliaryAttachments(members[0]);
+                 for (var i = 1; i < members.Length; i++)
+                     if (GetAuxiliaryAttachments(members[i]) != auxiliary)
+@@ -231,11 +232,15 @@
+                 $"Render resource '{description.Id}' requires unsupported sample or resolve behavior.");
+     }
+ 
+-    private static SurfaceFormat ResolveColorFormat(SystemRenderResourceDescription description) =>
++    private static SurfaceFormat ResolveColorFormat(SystemRenderResourceDescription description,
++        SurfaceFormat? formatOverride) =>
+         description.Format switch
+         {
+             SystemRenderAttachmentFormat.Bgra8 => SurfaceFormat.Bgra8,
+             SystemRenderAttachmentFormat.HdrBlendable => SurfaceFormat.HdrBlendable,
++            SystemRenderAttachmentFormat.SceneCompatibleColor => formatOverride ??
++                throw new NotSupportedException(
++                    $"Render resource '{description.Id}' requires a scene-compatible format override."),
+             _ => throw new NotSupportedException(
+                 $"Render resource '{description.Id}' format '{description.Format}' has no target mapping.")
+         };
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -460,6 +460,21 @@
+         Assert.True(target.SsaoDepthTarget.HasDepth);
+         Assert.Null(target.SsaoDepthTarget.DepthBuffer);
+         Assert.True(target.EstimatedMemoryBytes > 0);
++    }
++
++    [Theory]
++    [InlineData(SurfaceFormat.Bgra8)]
++    [InlineData(SurfaceFormat.HdrBlendable)]
++    public void SsaoIntermediateUsesGraphAllocationAndRetainsSceneFormat(SurfaceFormat format)
++    {
++        using var context = new RenderContext(new NullRenderContext());
++        using var targets = ScreenSpaceAmbientOcclusionPass.CreateIntermediateTargets(
++            context, 1279, 719, format);
++        var target = targets.GetTarget(SystemRenderResourceId.SsaoOutputColor);
++
++        Assert.Equal((1279, 719), (target.Width, target.Height));
++        Assert.Equal(format, target.Texture.Format);
++        Assert.True(targets.EstimatedMemoryBytes > 0);
+     }
+ 
+     [Fact]

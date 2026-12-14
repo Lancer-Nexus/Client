@@ -3,6 +3,7 @@
 // LICENSE, which is part of this source code package
 
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using BepuUtilities.Memory;
 using LibreLancer.Graphics.Text;
@@ -63,6 +64,7 @@ public unsafe class Renderer2D : IDisposable
     internal Texture2D Dot;
     private Vertex2D* vertices;
     private BufferPool pool;
+    private bool disposed;
 
     private VertexBuffer?[] vbos = new VertexBuffer[8];
     private ElementBuffer?[] ebos = new ElementBuffer[8];
@@ -101,11 +103,11 @@ public unsafe class Renderer2D : IDisposable
         return RichText.LineHeight(fontName, size);
     }
 
-    public Point MeasureStringCached(ref CachedRenderString? cache, string fontName, float size, string text,
+    public MeasureResult MeasureStringCached(ref CachedRenderString? cache, string fontName, float size, string text,
         bool underline = false, bool shadow = false, TextAlignment alignment = TextAlignment.Left, float maxWidth = 0)
     {
         if (text == "" || size < 1) //skip empty str
-            return Point.Zero;
+            return default;
         return RichText.MeasureStringCached(ref cache, fontName, size, maxWidth, text, underline, shadow, alignment);
     }
 
@@ -178,12 +180,37 @@ public unsafe class Renderer2D : IDisposable
 
     public void Dispose()
     {
-        for (int i = 0; i < vbos.Length; i++)
+        if (disposed)
+            return;
+        disposed = true;
+
+        List<Exception>? errors = null;
+        try { RichText.Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+
+        for (int i = vbos.Length - 1; i >= 0; i--)
         {
-            vbos[i]?.Dispose();
-            ebos[i]?.Dispose();
+            var vertexBuffer = vbos[i];
+            var elementBuffer = ebos[i];
+            vbos[i] = null;
+            ebos[i] = null;
             vertexCounts[i] = 0;
+            indexCounts[i] = 0;
+            used[i] = false;
+            try { vertexBuffer?.Dispose(); }
+            catch (Exception ex) { (errors ??= new()).Add(ex); }
+            try { elementBuffer?.Dispose(); }
+            catch (Exception ex) { (errors ??= new()).Add(ex); }
         }
-        pool.AssertEmpty();
+
+        try { Dot.Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+        try { pool.AssertEmpty(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+        try { ((IDisposable)pool).Dispose(); }
+        catch (Exception ex) { (errors ??= new()).Add(ex); }
+
+        if (errors != null)
+            throw new AggregateException("Renderer2D resource shutdown failed", errors);
     }
 }

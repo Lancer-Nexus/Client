@@ -9,6 +9,7 @@ using System.Linq;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Text;
+using LibreLancer;
 
 namespace LibreLancer.Data.Dll;
 
@@ -80,7 +81,7 @@ public class ResourceDll
             throw new ArgumentNullException(nameof(path));
         }
 
-        using var file = File.OpenRead(path);
+        using var file = SDLIOStream.OpenRead(path);
 
         return FromStream(file, path);
 

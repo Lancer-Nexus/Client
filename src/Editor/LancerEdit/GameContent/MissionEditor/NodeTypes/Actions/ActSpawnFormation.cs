@@ -25,11 +25,15 @@ public sealed class ActSpawnFormation : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
+        if (Controls.BeginEditorTable("ActSpawnFormationFields", ImGui.GetContentRegionAvail().X))
+        {
         nodePopups.StringCombo("Formation", undoBuffer, () => ref Data.Formation, lookups.Formations);
         Controls.InputOptionalVector3Undo("Position", undoBuffer, () => ref Data.Position);
         ImGui.BeginDisabled(!Data.Position.Present);
         Controls.InputOptionalQuaternionUndo("Orientation", undoBuffer, () => ref Data.Orientation);
         ImGui.EndDisabled();
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

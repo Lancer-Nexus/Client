@@ -23,14 +23,16 @@ public class TransferSnapshotImportMigrationTests
 
         await context.Database.MigrateAsync(cancellationToken);
 
-        Assert.Contains("20260926120000_TransferSnapshotImports",
+        Assert.Contains("20261010120000_TransferSnapshotSessionId",
             await context.Database.GetAppliedMigrationsAsync(cancellationToken));
 
         var transferId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
         context.TransferSnapshotImports.Add(new TransferSnapshotImport
         {
             TransferId = transferId,
             AccountId = Guid.NewGuid(),
+            SessionId = sessionId,
             CharacterId = 42,
             SourceInstanceId = "li01-instance",
             TargetInstanceId = "li02-instance",
@@ -45,6 +47,7 @@ public class TransferSnapshotImportMigrationTests
         var saved = await context.TransferSnapshotImports.SingleAsync(
             x => x.TransferId == transferId, cancellationToken);
         Assert.Equal(42, saved.CharacterId);
+        Assert.Equal(sessionId, saved.SessionId);
         Assert.True(saved.Imported);
     }
 }

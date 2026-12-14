@@ -22,8 +22,8 @@ internal unsafe class ShaderBytecodes
         var header = MemoryMarshal.Cast<byte, ShaderHeader>(shader.Slice(0, sizeof(ShaderHeader)));
         if (header[0].Magic != SIGNATURE)
             throw new FormatException("Byte array is not shader");
-        if(header[0].Version != 1)
-            throw new FormatException("Expected shader version 1");
+        if(header[0].Version is not (1 or 2 or 3 or 4 or 5 or 6))
+            throw new FormatException($"Unsupported shader version {header[0].Version}");
         return ref header.GetPinnableReference();
     }
 
@@ -54,5 +54,11 @@ internal unsafe class ShaderBytecodes
     {
         ref readonly ShaderHeader header = ref VerifyHeader(shader);
         return shader.Slice(sizeof(ShaderHeader), (int)header.SpirvLength);
+    }
+
+    public static uint GetVersion(ReadOnlySpan<byte> shader)
+    {
+        ref readonly ShaderHeader header = ref VerifyHeader(shader);
+        return header.Version;
     }
 }

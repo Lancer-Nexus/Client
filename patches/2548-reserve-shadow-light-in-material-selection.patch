@@ -1,0 +1,119 @@
+diff --git a/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md b/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
+--- a/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
++++ b/docs/evidence/renderer/li01-shadow-runtime-alpha-caster-rtx5060-20261023.md
+@@ -394,3 +394,32 @@
+ repeat variation for each region, so this refreshed single pair does not prove
+ a visible retail receiver improvement. The controlled static
+ caster/receiver scene acceptance remains open.
++
++## Reserve the shadow light in each material's packed light set (2026-10-24)
++
++Patch 2548 gives an eligible active shadow light first priority in the eight
++source-light slots packed for each material. Before the fix, the paused Li01
++receiver diagnostic logged 22 material variants with
++`shadowLightPacked=False`; this included the station's LOD-2 diffuse materials.
++After the fix, 46 logged variants all report `shadowLightPacked=True`, including
++`small_station_lod_b.tga`, `STAWIN2_128.TGA`, `STAWINS_128.TGA`,
++`STADTL1_256.tga`, `STADTL2_256.TGA`, `STADTL3_256.TGA`, and `stadtls2_128 .tga`.
++The runtime also reports 384 shadow depth draws and six alpha-tested draws,
++including the station and shipyard sources.
++
++The Release build passed `./build.sh BuildEngine`; the full test target passed
++1085/1085. The 2548 runtime was copied into a stage under `Data/NAP/QA/` and
++launched only after `nexus-pack verify-active` passed for its NAP application.
++The LDR visibility capture, runtime log, prelaunch verification, paired natural
++captures, binary hashes, and capture scripts are retained there with the
++`li01-shadow-visibility-ldr-reserved-light-2548` and
++`li01-shadow-reserved-light-*-2548` prefixes.
++
++The paired natural captures still do not prove visible station-shadow
++improvement: the receiver-region ON/OFF deltas are comparable to or below the
++same-setting repeat variation. For the left crossbar crop, ON/OFF mean absolute
++RGB deltas are (0.0274, 0.0270, 0.0266), versus OFF-repeat deltas of
++(0.0203, 0.0447, 0.0336). Across the broader station crop, ON/OFF deltas are
++(0.1446, 0.1776, 0.1528), below OFF-repeat deltas of
++(0.4331, 1.2226, 2.3437). The light-selection defect is fixed and covered by a
++regression test, but controlled visible receiver acceptance remains open.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 521 Client patches and two native patches. Each
++The active series contains 534 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -468,3 +468,4 @@
+ | 2540 | Verify production PBR alpha-cutout depth casters against shadow receivers |
+ | 2541 | Add cascaded directional shadows and update the PBR smoke |
+ | 2547 | Consolidate stable shadow capture, receiver evidence, and material diagnostics |
++| 2548 | Reserve a shader light slot for the active directional shadow light |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -534,3 +534,4 @@
+ client 2540-production-pbr-alpha-cutout-shadow-smoke.patch
+ client 2541-cascaded-shadow-atlas-and-smoke.patch
+ client 2547-consolidate-shadow-capture-diagnostics.patch
++client 2548-reserve-shadow-light-in-material-selection.patch
+diff --git a/src/LibreLancer.Tests/TransientLightTests.cs b/src/LibreLancer.Tests/TransientLightTests.cs
+--- a/src/LibreLancer.Tests/TransientLightTests.cs
++++ b/src/LibreLancer.Tests/TransientLightTests.cs
+@@ -1,3 +1,4 @@
++using System.Linq;
+ using System.Numerics;
+ using LibreLancer.Data.GameData;
+ using LibreLancer.Render;
+@@ -294,6 +295,36 @@
+     }
+ 
+     [Fact]
++    public void ObjectLightingReservesOneShaderSlotForTheShadowLight()
++    {
++        var lighting = new SystemLighting();
++        lighting.BeginFrame(Vector3.Zero);
++        var shadowLight = CreateLight(1, intensity: 0.01f);
++        lighting.AddFrameLight(shadowLight);
++        for (var i = 1; i <= 8; i++)
++            lighting.AddFrameLight(CreateLight(i + 1, intensity: i));
++
++        RenderMaterial.ShadowLight = shadowLight;
++        try
++        {
++            var selected = RenderHelpers.ApplyLights(lighting, 0, Vector3.Zero, 0, null).Lights;
++            var sourceIndices = Enumerable.Range(0, selected.SelectedSourceLightCount)
++                .Select(i => (int)((selected.SelectedSourceLightIndices >> (i * 8)) & 0xFF))
++                .ToArray();
++
++            Assert.Equal(8, selected.SelectedSourceLightCount);
++            Assert.Contains(0, sourceIndices);
++            Assert.DoesNotContain(8, sourceIndices);
++            Assert.True(selected.SourceEnabled[0]);
++            Assert.False(selected.SourceEnabled[8]);
++        }
++        finally
++        {
++            RenderMaterial.ShadowLight = null;
++        }
++    }
++
++    [Fact]
+     public void CompactShaderSelectionPreservesPriorityOrderForHighSourceIndices()
+     {
+         var lighting = new SystemLighting();
+diff --git a/src/LibreLancer/Render/RenderHelpers.cs b/src/LibreLancer/Render/RenderHelpers.cs
+--- a/src/LibreLancer/Render/RenderHelpers.cs
++++ b/src/LibreLancer/Render/RenderHelpers.cs
+@@ -94,7 +94,9 @@
+                         continue;
+                     }
+ 
+-                    var priority = CalculateLightPriority(l, c, r);
++                    var priority = ReferenceEquals(src.FrameLights[i], RenderMaterial.ShadowLight)
++                        ? float.MaxValue
++                        : CalculateLightPriority(l, c, r);
+                     if (priority <= 0)
+                         continue;
+ 

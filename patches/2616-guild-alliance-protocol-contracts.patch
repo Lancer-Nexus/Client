@@ -1,0 +1,666 @@
+diff --git a/README.md b/README.md
+index d5012e3..3bfb021 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ AdminContracts defines bounded read-only AdminQuery commands (help/status/instances/instance), admitted GameAdminQueryRequest, Gateway-attested AuthorizedAdminQueryRequest and private AdminQueryResponse. AdminActionContracts adds typed MessagePack contracts for message, kick, ban, unban, drain, move, teleport and transfer requests plus correlated results. These mutation contracts are a wire foundation only: Gateway identity attestation, current permission/scope checks, confirmation validation, idempotent execution, presence resolution and durable audit remain service responsibilities. Explicit keys and closed enums prevent arbitrary command text from crossing service boundaries. Structural validation does not authorize an actor or prove the target's current state.
+ 
+-`FlHookEventV1` defines player and character lifecycle events plus local system changes, with per-instance monotonic sequence numbers within a `ProducerEpoch` and UTC timestamps. Character events carry an optional positive stable `CharacterId` at MessagePack key 7; the epoch is key 8, and prior seven-field events remain readable. `FlHookEventReplayRequestV1` bounds replay requests to 500 events and can include the prior producer epoch. `FlHookEventReplayResultV1` includes current and requested epochs, the requested cursor, and validates ordering, instance identity and whether retained history or a producer restart caused a gap. Message IDs 302–304 and capability `flhook_events_v1` identify the event, replay-request and replay-result route. These contracts and IDs do not implement event production, transport, durable retention or game-state authority. An empty history has an empty sequence range. A gap requires consumers to reconcile against an authoritative snapshot before consuming replayed events.
++`FlHookEventV1` defines player and character lifecycle events plus local system changes, with per-instance monotonic sequence numbers within a `ProducerEpoch` and UTC timestamps. Character events carry an optional positive stable `CharacterId` at MessagePack key 7; the epoch is key 8, and prior seven- and nine-field events remain readable. Optional `GatewaySessionId` and `GatewayLeaseVersion` fields use keys 9 and 10. Current character lifecycle events and character-scoped system changes carry both, so consumers can fence stale disconnects and movements across reconnects and transfers; player-only events carry the session without a lease version. Legacy events without these fields remain decodable but cannot establish fenced character presence. `FlHookEventReplayRequestV1` bounds replay requests to 500 events and can include the prior producer epoch. `FlHookEventReplayResultV1` includes current and requested epochs, the requested cursor, and validates ordering, instance identity and whether retained history or a producer restart caused a gap. Message IDs 302–304 and capability `flhook_events_v1` identify the event, replay-request and replay-result route. These contracts and IDs do not implement event production, transport, durable retention or game-state authority. An empty history has an empty sequence range. A gap requires consumers to reconcile against an authoritative snapshot before consuming replayed events.
+ 
+ ## Dynamic market contracts
+ 
+@@ -200,3 +200,24 @@ that identity was already recorded with different content; `Rejected` is
+ permanent input rejection. This is only the wire contract: a service must not
+ advertise `flhook_events_v1` as ready until it implements durable deduplication
+ and these outcomes.
++
++## Guild and alliance contract foundation
++
++`GuildCreateRequestV1` and `GuildMutationRequestV1` define character-owned guild
++creation, invitations, membership, roles, leadership transfer and disbanding.
++`AllianceCreateRequestV1` and `AllianceMutationRequestV1` define guild-owned
++alliances and guild invitations. `SocialMembershipReadRequestV1` returns the
++selected character's guild, alliance, roster and invitation summaries for
++in-game management and channel availability. MessagePack keys are explicit and append-only; operation IDs and
++idempotency keys bind state-changing retries to the exact request payload.
++
++These contracts do not authorize client-supplied account, session, character,
++guild or alliance IDs. Gateway must attest the current session, verify that the
++selected character belongs to it, serialize membership mutations in MySQL, and
++record idempotent results durably. One character may be in at most one guild;
++one guild may be in at most one alliance. Coordinator placement groups remain
++unrelated to guilds and alliances. The contracts define no chat history or
++Redis authority; Redis may distribute live messages after the durable social
++membership is checked. Gateway mutation routes and MySQL persistence implement
++this contract; Client exposes the in-game management screen for an assigned
++Gateway character.
+diff --git a/src/LancerNexus.Protocol/PACKAGE_README.md b/src/LancerNexus.Protocol/PACKAGE_README.md
+index 5be0581..d744d6d 100644
+--- a/src/LancerNexus.Protocol/PACKAGE_README.md
++++ b/src/LancerNexus.Protocol/PACKAGE_README.md
+@@ -10,3 +10,10 @@ Consumers must enforce those policies at their service boundary.
+ The `LancerNexus.Cluster` package depends on the matching Protocol package
+ version. Keep producer and consumer package versions pinned and update protocol
+ contracts before integrating new service behavior.
++
++The Guild and Alliance V1 contracts define typed, idempotent operations,
++selected-character membership, roster and invitation summaries. Gateway
++authenticates sessions, authorizes the selected character's guild role,
++enforces one guild per character and one alliance per guild, and persists
++operation outcomes with membership changes. The contracts do not define chat
++history or Redis authority.
+diff --git a/src/LancerNexus.Protocol/SocialContracts.cs b/src/LancerNexus.Protocol/SocialContracts.cs
+new file mode 100644
+index 0000000..3ce0865
+--- /dev/null
++++ b/src/LancerNexus.Protocol/SocialContracts.cs
+@@ -0,0 +1,413 @@
++using MessagePack;
++
++namespace LancerNexus.Protocol;
++
++public enum SocialMutationStatusV1 : byte
++{
++    Applied = 1,
++    Duplicate = 2,
++    Rejected = 3,
++    NotFound = 4,
++    Conflict = 5,
++    SessionRejected = 6,
++    PermissionDenied = 7,
++    Unavailable = 8
++}
++
++public enum GuildRoleV1 : byte
++{
++    Member = 1,
++    Officer = 2,
++    Leader = 3
++}
++
++public enum GuildMutationKindV1 : byte
++{
++    InviteCharacter = 1,
++    AcceptInvitation = 2,
++    DeclineInvitation = 3,
++    Leave = 4,
++    RemoveMember = 5,
++    SetMemberRole = 6,
++    TransferLeadership = 7,
++    Disband = 8
++}
++
++public enum AllianceMutationKindV1 : byte
++{
++    InviteGuild = 1,
++    AcceptInvitation = 2,
++    DeclineInvitation = 3,
++    Leave = 4,
++    RemoveGuild = 5,
++    TransferLeadership = 6,
++    Disband = 7
++}
++
++public static class SocialContractValidation
++{
++    public const int MaximumIdempotencyKeyLength = 128;
++    public const int MaximumGuildNameLength = 48;
++    public const int MaximumGuildTagLength = 5;
++    public const int MaximumAllianceNameLength = 64;
++
++    public static bool ValidIdempotencyKey(string? value) =>
++        value is { Length: > 0 and <= MaximumIdempotencyKeyLength } &&
++        value == value.Trim() && !value.Any(char.IsControl);
++
++    public static bool ValidDisplayName(string? value, int maximumLength) =>
++        value is { Length: >= 3 } && value.Length <= maximumLength &&
++        value == value.Trim() && !value.Any(char.IsControl) && value.Any(character => !char.IsWhiteSpace(character));
++
++    public static bool ValidGuildTag(string? value) =>
++        value is { Length: >= 2 and <= MaximumGuildTagLength } &&
++        value.All(character => character is >= 'A' and <= 'Z' or >= '0' and <= '9');
++}
++
++/// <summary>Creates a guild for the selected character. The Gateway derives account/session authority.</summary>
++[MessagePackObject]
++public sealed record GuildCreateRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long FounderCharacterId { get; init; }
++    [Key(6)] public string Name { get; init; } = "";
++    [Key(7)] public string Tag { get; init; } = "";
++    [Key(8)] public string IdempotencyKey { get; init; } = "";
++
++    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && OperationId != Guid.Empty &&
++        AccountId != Guid.Empty && SessionId != Guid.Empty && FounderCharacterId > 0 &&
++        SocialContractValidation.ValidDisplayName(Name, SocialContractValidation.MaximumGuildNameLength) &&
++        SocialContractValidation.ValidGuildTag(Tag) && SocialContractValidation.ValidIdempotencyKey(IdempotencyKey);
++}
++
++[MessagePackObject]
++public sealed record GuildCreateResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public SocialMutationStatusV1 Status { get; init; }
++    [Key(4)] public Guid? GuildId { get; init; }
++    [Key(5)] public long Revision { get; init; }
++    [Key(6)] public string ReasonCode { get; init; } = "";
++
++    public bool IsValidFor(GuildCreateRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is SocialMutationStatusV1.Applied or SocialMutationStatusV1.Duplicate
++            ? GuildId is not null && GuildId != Guid.Empty && Revision > 0 &&
++              (Status == SocialMutationStatusV1.Applied ? ReasonCode == "created" : ReasonCode == "duplicate")
++            : GuildId is null && Revision == 0 && ReasonCode != "created" && ReasonCode != "duplicate");
++}
++
++/// <summary>
++/// Performs one idempotent guild mutation. For retries, resend the same operation ID and exact payload;
++/// reuse of an operation ID with different content must be rejected as a conflict.
++/// </summary>
++[MessagePackObject]
++public sealed record GuildMutationRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long ActorCharacterId { get; init; }
++    [Key(6)] public Guid? GuildId { get; init; }
++    [Key(7)] public GuildMutationKindV1 Mutation { get; init; }
++    [Key(8)] public long? TargetCharacterId { get; init; }
++    [Key(9)] public Guid? InvitationId { get; init; }
++    [Key(10)] public GuildRoleV1? TargetRole { get; init; }
++    [Key(11)] public string IdempotencyKey { get; init; } = "";
++
++    public bool IsValid()
++    {
++        if (SchemaVersion != 1 || CorrelationId == Guid.Empty || OperationId == Guid.Empty ||
++            AccountId == Guid.Empty || SessionId == Guid.Empty || ActorCharacterId <= 0 ||
++            !Enum.IsDefined(Mutation) || GuildId == Guid.Empty || TargetCharacterId is <= 0 ||
++            InvitationId == Guid.Empty || TargetRole is { } role && !Enum.IsDefined(role) ||
++            !SocialContractValidation.ValidIdempotencyKey(IdempotencyKey))
++            return false;
++
++        return Mutation switch
++        {
++            GuildMutationKindV1.InviteCharacter => GuildId is not null && TargetCharacterId is not null &&
++                                                   InvitationId is null && TargetRole is null &&
++                                                   TargetCharacterId != ActorCharacterId,
++            GuildMutationKindV1.AcceptInvitation or GuildMutationKindV1.DeclineInvitation => GuildId is null &&
++                TargetCharacterId is null && InvitationId is not null && TargetRole is null,
++            GuildMutationKindV1.Leave or GuildMutationKindV1.Disband => GuildId is not null &&
++                TargetCharacterId is null && InvitationId is null && TargetRole is null,
++            GuildMutationKindV1.RemoveMember or GuildMutationKindV1.TransferLeadership => GuildId is not null &&
++                TargetCharacterId is not null && InvitationId is null && TargetRole is null &&
++                TargetCharacterId != ActorCharacterId,
++            GuildMutationKindV1.SetMemberRole => GuildId is not null && TargetCharacterId is not null &&
++                InvitationId is null && TargetRole is GuildRoleV1.Member or GuildRoleV1.Officer &&
++                TargetCharacterId != ActorCharacterId,
++            _ => false
++        };
++    }
++}
++
++[MessagePackObject]
++public sealed record GuildMutationResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public SocialMutationStatusV1 Status { get; init; }
++    [Key(4)] public long Revision { get; init; }
++    [Key(5)] public Guid? InvitationId { get; init; }
++    [Key(6)] public string ReasonCode { get; init; } = "";
++
++    public bool IsValidFor(GuildMutationRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is SocialMutationStatusV1.Applied or SocialMutationStatusV1.Duplicate
++            ? Revision > 0 && (Status == SocialMutationStatusV1.Applied
++                ? ReasonCode == "applied" : ReasonCode == "duplicate") &&
++              (request.Mutation == GuildMutationKindV1.InviteCharacter
++                  ? InvitationId is not null && InvitationId != Guid.Empty
++                  : InvitationId is null)
++            : Revision == 0 && InvitationId is null && ReasonCode is not "applied" and not "duplicate");
++}
++
++/// <summary>Creates an alliance for the caller's guild. One guild may belong to at most one alliance.</summary>
++[MessagePackObject]
++public sealed record AllianceCreateRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long ActorCharacterId { get; init; }
++    [Key(6)] public Guid GuildId { get; init; }
++    [Key(7)] public string Name { get; init; } = "";
++    [Key(8)] public string IdempotencyKey { get; init; } = "";
++
++    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && OperationId != Guid.Empty &&
++        AccountId != Guid.Empty && SessionId != Guid.Empty && ActorCharacterId > 0 && GuildId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(Name, SocialContractValidation.MaximumAllianceNameLength) &&
++        SocialContractValidation.ValidIdempotencyKey(IdempotencyKey);
++}
++
++[MessagePackObject]
++public sealed record AllianceCreateResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public SocialMutationStatusV1 Status { get; init; }
++    [Key(4)] public Guid? AllianceId { get; init; }
++    [Key(5)] public long Revision { get; init; }
++    [Key(6)] public string ReasonCode { get; init; } = "";
++
++    public bool IsValidFor(AllianceCreateRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is SocialMutationStatusV1.Applied or SocialMutationStatusV1.Duplicate
++            ? AllianceId is not null && AllianceId != Guid.Empty && Revision > 0 &&
++              (Status == SocialMutationStatusV1.Applied ? ReasonCode == "created" : ReasonCode == "duplicate")
++            : AllianceId is null && Revision == 0 && ReasonCode != "created" && ReasonCode != "duplicate");
++}
++
++/// <summary>
++/// Mutates alliance membership. The actor must be authorized through the selected character's guild;
++/// client-supplied guild and alliance IDs are selectors, never proof of membership or authority.
++/// </summary>
++[MessagePackObject]
++public sealed record AllianceMutationRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public Guid AccountId { get; init; }
++    [Key(4)] public Guid SessionId { get; init; }
++    [Key(5)] public long ActorCharacterId { get; init; }
++    [Key(6)] public Guid ActorGuildId { get; init; }
++    [Key(7)] public Guid? AllianceId { get; init; }
++    [Key(8)] public AllianceMutationKindV1 Mutation { get; init; }
++    [Key(9)] public Guid? TargetGuildId { get; init; }
++    [Key(10)] public Guid? InvitationId { get; init; }
++    [Key(11)] public string IdempotencyKey { get; init; } = "";
++
++    public bool IsValid()
++    {
++        if (SchemaVersion != 1 || CorrelationId == Guid.Empty || OperationId == Guid.Empty ||
++            AccountId == Guid.Empty || SessionId == Guid.Empty || ActorCharacterId <= 0 || ActorGuildId == Guid.Empty ||
++            AllianceId == Guid.Empty || !Enum.IsDefined(Mutation) || TargetGuildId == Guid.Empty ||
++            InvitationId == Guid.Empty || TargetGuildId == ActorGuildId ||
++            !SocialContractValidation.ValidIdempotencyKey(IdempotencyKey))
++            return false;
++
++        return Mutation switch
++        {
++            AllianceMutationKindV1.InviteGuild or AllianceMutationKindV1.RemoveGuild or
++                AllianceMutationKindV1.TransferLeadership => AllianceId is not null && TargetGuildId is not null &&
++                                                             InvitationId is null,
++            AllianceMutationKindV1.AcceptInvitation or AllianceMutationKindV1.DeclineInvitation =>
++                AllianceId is null && TargetGuildId is null && InvitationId is not null,
++            AllianceMutationKindV1.Leave or AllianceMutationKindV1.Disband => AllianceId is not null &&
++                TargetGuildId is null && InvitationId is null,
++            _ => false
++        };
++    }
++}
++
++[MessagePackObject]
++public sealed record AllianceMutationResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid OperationId { get; init; }
++    [Key(3)] public SocialMutationStatusV1 Status { get; init; }
++    [Key(4)] public long Revision { get; init; }
++    [Key(5)] public Guid? InvitationId { get; init; }
++    [Key(6)] public string ReasonCode { get; init; } = "";
++
++    public bool IsValidFor(AllianceMutationRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && OperationId == request.OperationId &&
++        Enum.IsDefined(Status) && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Status is SocialMutationStatusV1.Applied or SocialMutationStatusV1.Duplicate
++            ? Revision > 0 && (Status == SocialMutationStatusV1.Applied
++                ? ReasonCode == "applied" : ReasonCode == "duplicate") &&
++              (request.Mutation == AllianceMutationKindV1.InviteGuild
++                  ? InvitationId is not null && InvitationId != Guid.Empty
++                  : InvitationId is null)
++            : Revision == 0 && InvitationId is null && ReasonCode is not "applied" and not "duplicate");
++}
++
++/// <summary>One character's current guild and optional alliance context for client channel availability.</summary>
++[MessagePackObject]
++public sealed record SocialMembershipReadRequestV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public Guid AccountId { get; init; }
++    [Key(3)] public Guid SessionId { get; init; }
++    [Key(4)] public long CharacterId { get; init; }
++
++    public bool IsValid() => SchemaVersion == 1 && CorrelationId != Guid.Empty && AccountId != Guid.Empty &&
++        SessionId != Guid.Empty && CharacterId > 0;
++}
++
++[MessagePackObject]
++public sealed record GuildMembershipSummaryV1
++{
++    [Key(0)] public Guid GuildId { get; init; }
++    [Key(1)] public string Name { get; init; } = "";
++    [Key(2)] public string Tag { get; init; } = "";
++    [Key(3)] public GuildRoleV1 Role { get; init; }
++    [Key(4)] public long Revision { get; init; }
++
++    public bool IsValid() => GuildId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(Name, SocialContractValidation.MaximumGuildNameLength) &&
++        SocialContractValidation.ValidGuildTag(Tag) && Enum.IsDefined(Role) && Revision > 0;
++}
++
++[MessagePackObject]
++public sealed record AllianceMembershipSummaryV1
++{
++    [Key(0)] public Guid AllianceId { get; init; }
++    [Key(1)] public string Name { get; init; } = "";
++    [Key(2)] public long Revision { get; init; }
++
++    public bool IsValid() => AllianceId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(Name, SocialContractValidation.MaximumAllianceNameLength) &&
++        Revision > 0;
++}
++
++[MessagePackObject]
++public sealed record GuildMemberSummaryV1
++{
++    [Key(0)] public long CharacterId { get; init; }
++    [Key(1)] public string Name { get; init; } = "";
++    [Key(2)] public GuildRoleV1 Role { get; init; }
++
++    public bool IsValid() => CharacterId > 0 && SocialContractValidation.ValidDisplayName(Name, 96) && Enum.IsDefined(Role);
++}
++
++[MessagePackObject]
++public sealed record GuildInvitationSummaryV1
++{
++    [Key(0)] public Guid InvitationId { get; init; }
++    [Key(1)] public Guid GuildId { get; init; }
++    [Key(2)] public string GuildName { get; init; } = "";
++    [Key(3)] public long OtherCharacterId { get; init; }
++    [Key(4)] public string OtherCharacterName { get; init; } = "";
++    [Key(5)] public DateTime ExpiresAtUtc { get; init; }
++    [Key(6)] public bool IsIncoming { get; init; }
++
++    public bool IsValid() => InvitationId != Guid.Empty && GuildId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(GuildName, SocialContractValidation.MaximumGuildNameLength) &&
++        OtherCharacterId > 0 && SocialContractValidation.ValidDisplayName(OtherCharacterName, 96) &&
++        ExpiresAtUtc.Kind == DateTimeKind.Utc;
++}
++
++[MessagePackObject]
++public sealed record AllianceGuildSummaryV1
++{
++    [Key(0)] public Guid GuildId { get; init; }
++    [Key(1)] public string Name { get; init; } = "";
++    [Key(2)] public string Tag { get; init; } = "";
++    [Key(3)] public int MemberCount { get; init; }
++    [Key(4)] public bool IsLeader { get; init; }
++
++    public bool IsValid() => GuildId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(Name, SocialContractValidation.MaximumGuildNameLength) &&
++        SocialContractValidation.ValidGuildTag(Tag) && MemberCount > 0;
++}
++
++[MessagePackObject]
++public sealed record AllianceInvitationSummaryV1
++{
++    [Key(0)] public Guid InvitationId { get; init; }
++    [Key(1)] public Guid AllianceId { get; init; }
++    [Key(2)] public string AllianceName { get; init; } = "";
++    [Key(3)] public Guid OtherGuildId { get; init; }
++    [Key(4)] public string OtherGuildName { get; init; } = "";
++    [Key(5)] public DateTime ExpiresAtUtc { get; init; }
++    [Key(6)] public bool IsIncoming { get; init; }
++
++    public bool IsValid() => InvitationId != Guid.Empty && AllianceId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(AllianceName, SocialContractValidation.MaximumAllianceNameLength) &&
++        OtherGuildId != Guid.Empty &&
++        SocialContractValidation.ValidDisplayName(OtherGuildName, SocialContractValidation.MaximumGuildNameLength) &&
++        ExpiresAtUtc.Kind == DateTimeKind.Utc;
++}
++
++[MessagePackObject]
++public sealed record SocialMembershipReadResultV1
++{
++    [Key(0)] public int SchemaVersion { get; init; } = 1;
++    [Key(1)] public Guid CorrelationId { get; init; }
++    [Key(2)] public bool Accepted { get; init; }
++    [Key(3)] public string ReasonCode { get; init; } = "";
++    [Key(4)] public GuildMembershipSummaryV1? Guild { get; init; }
++    [Key(5)] public AllianceMembershipSummaryV1? Alliance { get; init; }
++    [Key(6)] public GuildMemberSummaryV1[] GuildMembers { get; init; } = [];
++    [Key(7)] public GuildInvitationSummaryV1[] GuildInvitations { get; init; } = [];
++    [Key(8)] public AllianceGuildSummaryV1[] AllianceGuilds { get; init; } = [];
++    [Key(9)] public AllianceInvitationSummaryV1[] AllianceInvitations { get; init; } = [];
++
++    public bool IsValidFor(SocialMembershipReadRequestV1 request) => request is not null && request.IsValid() &&
++        SchemaVersion == 1 && CorrelationId == request.CorrelationId && AdminQuery.ValidIdentifier(ReasonCode) &&
++        (Accepted
++            ? ReasonCode == "read" && (Guild is null || Guild.IsValid()) &&
++              (Alliance is null || Alliance.IsValid()) && (Alliance is null || Guild is not null) &&
++              GuildMembers is not null && GuildMembers.Length <= 500 && GuildMembers.All(member => member.IsValid()) &&
++              GuildInvitations is not null && GuildInvitations.Length <= 200 && GuildInvitations.All(invitation => invitation.IsValid()) &&
++              AllianceGuilds is not null && AllianceGuilds.Length <= 100 && AllianceGuilds.All(guild => guild.IsValid()) &&
++              AllianceInvitations is not null && AllianceInvitations.Length <= 200 && AllianceInvitations.All(invitation => invitation.IsValid()) &&
++              (Guild is not null || GuildMembers.Length == 0 && Alliance is null && AllianceGuilds.Length == 0) &&
++              (Guild is not null || AllianceInvitations.Length == 0) &&
++              (Alliance is not null || AllianceGuilds.Length == 0)
++            : ReasonCode is "session_rejected" or "character_not_found" or "unavailable" &&
++              Guild is null && Alliance is null && GuildMembers.Length == 0 && GuildInvitations.Length == 0 &&
++              AllianceGuilds.Length == 0 && AllianceInvitations.Length == 0);
++}
+diff --git a/tests/LancerNexus.Protocol.Tests/SocialContractsTests.cs b/tests/LancerNexus.Protocol.Tests/SocialContractsTests.cs
+new file mode 100644
+index 0000000..5fb6d02
+--- /dev/null
++++ b/tests/LancerNexus.Protocol.Tests/SocialContractsTests.cs
+@@ -0,0 +1,188 @@
++using LancerNexus.Protocol;
++using MessagePack;
++using Xunit;
++
++namespace LancerNexus.Protocol.Tests;
++
++public sealed class SocialContractsTests
++{
++    private static readonly MessagePackSerializerOptions Untrusted =
++        MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
++
++    [Fact]
++    public void GuildAndAllianceEnumsKeepStableWireValues()
++    {
++        Assert.Equal((byte)1, (byte)GuildRoleV1.Member);
++        Assert.Equal((byte)2, (byte)GuildRoleV1.Officer);
++        Assert.Equal((byte)3, (byte)GuildRoleV1.Leader);
++        Assert.Equal((byte)1, (byte)GuildMutationKindV1.InviteCharacter);
++        Assert.Equal((byte)8, (byte)GuildMutationKindV1.Disband);
++        Assert.Equal((byte)1, (byte)AllianceMutationKindV1.InviteGuild);
++        Assert.Equal((byte)7, (byte)AllianceMutationKindV1.Disband);
++    }
++
++    [Fact]
++    public void GuildCreateContractRoundTripsWithFixedArrayKeys()
++    {
++        var request = new GuildCreateRequestV1
++        {
++            CorrelationId = Guid.NewGuid(),
++            OperationId = Guid.NewGuid(),
++            AccountId = Guid.NewGuid(),
++            SessionId = Guid.NewGuid(),
++            FounderCharacterId = 41,
++            Name = "Liberty Fleet",
++            Tag = "LF",
++            IdempotencyKey = "create-guild-41"
++        };
++        var payload = MessagePackSerializer.Serialize(request);
++        var reader = new MessagePackReader(payload);
++
++        Assert.True(request.IsValid());
++        Assert.Equal(9, reader.ReadArrayHeader());
++        Assert.Equal(1, reader.ReadInt32());
++        reader.Skip();
++        Assert.Equal(request, MessagePackSerializer.Deserialize<GuildCreateRequestV1>(payload, Untrusted));
++    }
++
++    [Fact]
++    public void GuildMutationRequiresFieldsThatMatchTheChosenOperation()
++    {
++        var invite = GuildMutation(GuildMutationKindV1.InviteCharacter) with { TargetCharacterId = 84 };
++        var accept = GuildMutation(GuildMutationKindV1.AcceptInvitation) with { InvitationId = Guid.NewGuid() };
++        var setRole = GuildMutation(GuildMutationKindV1.SetMemberRole) with
++        {
++            TargetCharacterId = 84,
++            TargetRole = GuildRoleV1.Officer
++        };
++
++        Assert.True(invite.IsValid());
++        Assert.True(accept.IsValid());
++        Assert.True(setRole.IsValid());
++        Assert.False((invite with { TargetCharacterId = invite.ActorCharacterId }).IsValid());
++        Assert.False((accept with { GuildId = Guid.NewGuid() }).IsValid());
++        Assert.False((setRole with { TargetRole = GuildRoleV1.Leader }).IsValid());
++        Assert.False((setRole with { InvitationId = Guid.NewGuid() }).IsValid());
++        Assert.False((invite with { IdempotencyKey = "" }).IsValid());
++    }
++
++    [Fact]
++    public void GuildAndAllianceMutationIdempotencyKeysAreAppendedWithoutMovingPriorKeys()
++    {
++        var guild = GuildMutation(GuildMutationKindV1.Leave);
++        var guildPayload = MessagePackSerializer.Serialize(guild);
++        var guildReader = new MessagePackReader(guildPayload);
++        Assert.Equal(12, guildReader.ReadArrayHeader());
++        Assert.Equal(1, guildReader.ReadInt32());
++        for (var i = 0; i < 10; i++) guildReader.Skip();
++        Assert.Equal("guild-op-1", guildReader.ReadString());
++
++        var alliance = AllianceMutation(AllianceMutationKindV1.Leave) with { AllianceId = Guid.NewGuid() };
++        var alliancePayload = MessagePackSerializer.Serialize(alliance);
++        var allianceReader = new MessagePackReader(alliancePayload);
++        Assert.Equal(12, allianceReader.ReadArrayHeader());
++        Assert.Equal(1, allianceReader.ReadInt32());
++        for (var i = 0; i < 10; i++) allianceReader.Skip();
++        Assert.Equal("alliance-op-1", allianceReader.ReadString());
++    }
++
++    [Fact]
++    public void MembershipRosterAndInvitationFieldsAreAppendOnly()
++    {
++        var request = new SocialMembershipReadRequestV1
++        {
++            CorrelationId = Guid.NewGuid(), AccountId = Guid.NewGuid(), SessionId = Guid.NewGuid(), CharacterId = 41
++        };
++        var response = new SocialMembershipReadResultV1
++        {
++            CorrelationId = request.CorrelationId, Accepted = true, ReasonCode = "read",
++            Guild = new GuildMembershipSummaryV1
++            {
++                GuildId = Guid.NewGuid(), Name = "Test Guild", Tag = "TG", Role = GuildRoleV1.Leader, Revision = 1
++            },
++            GuildMembers = [new GuildMemberSummaryV1 { CharacterId = 41, Name = "Pilot One", Role = GuildRoleV1.Leader }]
++        };
++        var payload = MessagePackSerializer.Serialize(response);
++        var reader = new MessagePackReader(payload);
++        Assert.Equal(10, reader.ReadArrayHeader());
++        Assert.True(response.IsValidFor(request));
++        var decoded = MessagePackSerializer.Deserialize<SocialMembershipReadResultV1>(payload, Untrusted);
++        Assert.Equal(response.Guild, decoded.Guild);
++        Assert.Equal(response.GuildMembers[0], decoded.GuildMembers[0]);
++    }
++
++    [Fact]
++    public void AllianceMutationBindsAnInviteToOneTargetGuildAndInvitation()
++    {
++        var invite = AllianceMutation(AllianceMutationKindV1.InviteGuild) with
++        {
++            AllianceId = Guid.NewGuid(),
++            TargetGuildId = Guid.NewGuid()
++        };
++        var accept = AllianceMutation(AllianceMutationKindV1.AcceptInvitation) with
++        {
++            InvitationId = Guid.NewGuid()
++        };
++
++        Assert.True(invite.IsValid());
++        Assert.True(accept.IsValid());
++        Assert.False((invite with { TargetGuildId = invite.ActorGuildId }).IsValid());
++        Assert.False((accept with { AllianceId = Guid.NewGuid() }).IsValid());
++        Assert.False((invite with { InvitationId = Guid.NewGuid() }).IsValid());
++        Assert.False((invite with { IdempotencyKey = "" }).IsValid());
++    }
++
++    [Fact]
++    public void MembershipReadCannotReturnAnAllianceWithoutItsGuild()
++    {
++        var request = new SocialMembershipReadRequestV1
++        {
++            CorrelationId = Guid.NewGuid(),
++            AccountId = Guid.NewGuid(),
++            SessionId = Guid.NewGuid(),
++            CharacterId = 41
++        };
++        var response = new SocialMembershipReadResultV1
++        {
++            CorrelationId = request.CorrelationId,
++            Accepted = true,
++            ReasonCode = "read",
++            Alliance = new AllianceMembershipSummaryV1
++            {
++                AllianceId = Guid.NewGuid(),
++                Name = "Outer Rim Compact",
++                Revision = 3
++            }
++        };
++
++        Assert.True(request.IsValid());
++        Assert.False(response.IsValidFor(request));
++        Assert.True((response with { Alliance = null }).IsValidFor(request));
++        Assert.False((response with { CorrelationId = Guid.NewGuid() }).IsValidFor(request));
++    }
++
++    private static GuildMutationRequestV1 GuildMutation(GuildMutationKindV1 mutation) => new()
++    {
++        CorrelationId = Guid.NewGuid(),
++        OperationId = Guid.NewGuid(),
++        AccountId = Guid.NewGuid(),
++        SessionId = Guid.NewGuid(),
++        ActorCharacterId = 41,
++        GuildId = mutation is GuildMutationKindV1.AcceptInvitation or GuildMutationKindV1.DeclineInvitation
++            ? null : Guid.NewGuid(),
++        Mutation = mutation,
++        IdempotencyKey = "guild-op-1"
++    };
++
++    private static AllianceMutationRequestV1 AllianceMutation(AllianceMutationKindV1 mutation) => new()
++    {
++        CorrelationId = Guid.NewGuid(),
++        OperationId = Guid.NewGuid(),
++        AccountId = Guid.NewGuid(),
++        SessionId = Guid.NewGuid(),
++        ActorCharacterId = 41,
++        ActorGuildId = Guid.NewGuid(),
++        Mutation = mutation,
++        IdempotencyKey = "alliance-op-1"
++    };
++}

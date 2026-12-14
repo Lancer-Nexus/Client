@@ -11,18 +11,16 @@ using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using LancerNexus.Protocol;
 using LibreLancer.Client;
 using LibreLancer.Data.GameData;
 using LibreLancer.ImUI.NodeEditor;
 using LibreLancer.Input;
 using LibreLancer.Interface;
-using LibreLancer.Items;
 using LibreLancer.Net;
 using LibreLancer.Net.Protocol;
-using LibreLancer.Render;
 using LibreLancer.Resources;
 using LibreLancer.Thn;
-using LiteNetLib;
 using WattleScript.Interpreter;
 using DisconnectReason = LibreLancer.Net.DisconnectReason;
 
@@ -242,7 +240,18 @@ namespace LibreLancer
 
             public void ApplySettings(GameSettings settings)
             {
+                var disableSurfaceNormalMaps = state.Game.Config.Settings.SurfaceNormalMapsEnabled && !settings.SurfaceNormalMapsEnabled;
+                var disableSurfacePbrMaps = state.Game.Config.Settings.SurfacePbrMapsEnabled && !settings.SurfacePbrMapsEnabled;
+                var disableGeneratedTangents = state.Game.Config.Settings.SurfaceGeneratedTangentsEnabled && !settings.SurfaceGeneratedTangentsEnabled;
                 state.Game.Config.Settings.Apply(settings);
+                state.Game.ResourceManager.SurfaceNormalMapsEnabled = settings.SurfaceNormalMapsEnabled;
+                state.Game.ResourceManager.SurfacePbrMapsEnabled = settings.SurfacePbrMapsEnabled;
+                state.Game.ResourceManager.PbrEnvironmentMapsEnabled = settings.PbrEnvironmentMapsEnabled;
+                state.Game.ResourceManager.LegacyEnvironmentMapsEnabled = settings.RenderLegacyEnvironmentMaps;
+                state.Game.ResourceManager.PbrDiffuseIblEnabled = settings.PbrDiffuseIblEnabled;
+                state.Game.ResourceManager.SurfaceGeneratedTangentsEnabled = settings.SurfaceGeneratedTangentsEnabled;
+                if (disableSurfaceNormalMaps || disableGeneratedTangents) state.Game.ResourceManager.ClearGeneratedTangentResources();
+                if (disableSurfaceNormalMaps || disableSurfacePbrMaps) state.Game.ResourceManager.SurfaceGpuTextures?.ClearUnused();
                 state.Game.Config.Save();
             }
 
@@ -306,9 +315,9 @@ namespace LibreLancer
                 state.FadeOut(0.2, () =>
                 {
                     var embeddedServer = new EmbeddedServer(state.Game.GameData, state.Game.ResourceManager,
-                        state.Game.GetSaveFolder());
+                        state.Game.GetSaveFolder(), state.Game.StartInvulnerableOnLaunch);
                     var session = new CGameSession(state.Game, embeddedServer);
-                    embeddedServer.StartFromSave(savePath, File.ReadAllBytes(savePath));
+                    embeddedServer.StartFromSave(savePath, SDLIOStream.ReadAllBytes(savePath));
                     state.Game.ChangeState(new NetWaitState(session, state.Game));
                 });
             }
@@ -319,7 +328,7 @@ namespace LibreLancer
                 state.FadeOut(0.2, () =>
                 {
                     var embeddedServer = new EmbeddedServer(state.Game.GameData, state.Game.ResourceManager,
-                        state.Game.GetSaveFolder());
+                        state.Game.GetSaveFolder(), state.Game.StartInvulnerableOnLaunch);
                     var session = new CGameSession(state.Game, embeddedServer);
                     var newPlayerPath = state.Game.GameData.Items.Ini.Freelancer.NewPlayerPath;
                     embeddedServer.StartFromSave(newPlayerPath,
@@ -334,8 +343,14 @@ namespace LibreLancer
 
             private void ResolveNicknames(SelectableCharacter c)
             {
-                c.Ship = state.Game.GameData.GetString(state.Game.GameData.Items.Ships.Get(c.Ship)!.IdsName);
-                c.Location = state.Game.GameData.GetString(state.Game.GameData.Items.Systems.Get(c.Location)!.IdsName);
+                var ship = state.Game.GameData.Items.Ships.Get(c.Ship);
+                c.Ship = ship == null
+                    ? c.Ship ?? ""
+                    : state.Game.GameData.GetString(ship.IdsName);
+                var system = state.Game.GameData.Items.Systems.Get(c.Location);
+                c.Location = system == null
+                    ? c.Location ?? ""
+                    : state.Game.GameData.GetString(system.IdsName);
             }
 
             internal void _Update()
@@ -366,12 +381,35 @@ namespace LibreLancer
 
                             for (int i = 0; i < ncdb.Factions.Count; i++)
                             {
-                                var package = ncdb.Packages.First(x =>
+                                var package = ncdb.Packages.FirstOrDefault(x =>
                                     x.Nickname.Equals(ncdb.Factions[i].Package, StringComparison.OrdinalIgnoreCase));
-                                var ship = state.Game.GameData.Items.Ships.Get(package.Ship)!;
-                                ship.ModelFile!.LoadFile(state.Game.ResourceManager);
-                                var loc = state.Game.GameData.GetString(
-                                    state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base)!.IdsName);
+                                var ship = package == null ? null : state.Game.GameData.Items.Ships.Get(package.Ship);
+                                if (package == null || ship == null || ship.ModelFile == null)
+                                {
+                                    FLLog.Warning("Menu",
+                                        $"New character faction '{ncdb.Factions[i].Nickname}' has no resolvable package/ship; using fallback entry");
+                                    newCharacters[i] = new UiNewCharacter()
+                                    {
+                                        Money = 0,
+                                        StridDesc = 0,
+                                        StridName = 0,
+                                        ShipName = "",
+                                        ShipModel = "",
+                                        Location = ""
+                                    };
+                                    continue;
+                                }
+
+                                ship.ModelFile.LoadFile(state.Game.ResourceManager);
+                                var factionBase = state.Game.GameData.Items.Bases.Get(ncdb.Factions[i].Base);
+                                if (factionBase == null)
+                                {
+                                    FLLog.Warning("Menu",
+                                        $"New character faction '{ncdb.Factions[i].Nickname}' references unknown base '{ncdb.Factions[i].Base}'");
+                                }
+                                var loc = factionBase == null
+                                    ? ""
+                                    : state.Game.GameData.GetString(factionBase.IdsName);
                                 newCharacters[i] = new UiNewCharacter()
                                 {
                                     Money = package.Money,
@@ -398,7 +436,14 @@ namespace LibreLancer
             private CancellationTokenSource? gatewayLoginCancellation;
             private CGameSession netSession = null!;
             private ServerList serverList = new();
-            private CharacterSelectInfo cselInfo = null!;
+            private CharacterSelectInfo cselInfo = new();
+            private NexusGatewayLoginResult? pendingGatewayLogin;
+            private string? pendingGatewayCharacterName;
+
+            public bool GatewayCharacterSelection() => pendingGatewayLogin is not null;
+
+            public bool CanLoadSelectedCharacter() => pendingGatewayLogin is not null &&
+                cselInfo.ValidSelection();
 
             public CharacterSelectInfo CharacterList() => cselInfo;
             public ServerList ServerList() => serverList;
@@ -406,6 +451,9 @@ namespace LibreLancer
             public void StartNetworking()
             {
                 StopNetworking();
+                pendingGatewayLogin = null;
+                pendingGatewayCharacterName = null;
+                cselInfo = new CharacterSelectInfo();
                 netClient = new GameNetClient(state.Game);
                 netSession = new CGameSession(state.Game, netClient);
                 netClient.UUID = state.Game.Config.UUID;
@@ -444,30 +492,82 @@ namespace LibreLancer
                 {
                     using var gateway = new NexusGatewayLogin(
                         new Uri(state.Game.Config.ClusterGatewayUrl, UriKind.Absolute));
-                    var result = await gateway.LoginAndPlaceAsync(email, password,
-                        state.Game.Config.ClusterTargetSystem, state.Game.Config.ClusterRegion,
-                        cancellation);
+                    var login = await gateway.LoginAsync(email, password, cancellation);
+                    if (!login.LoggedIn)
+                    {
+                        state.Game.QueueUIThread(() =>
+                        {
+                            if (netClient == client && !cancellation.IsCancellationRequested)
+                                state.ui.Event("UpdateRequired", login.VersionDecision.MessageKey);
+                        });
+                        return;
+                    }
+
+                    ClientSession.Record(
+                        new Uri(state.Game.Config.ClusterGatewayUrl, UriKind.Absolute),
+                        login.AccessToken!);
+
+                    var roster = await gateway.ListCharactersAsync(login.AccessToken!, login.AccountId!.Value,
+                        login.SessionId!.Value, cancellation);
+                    CharacterRosterEntryV1? selected = null;
+                    string? requestedName = null;
+#if DEBUG
+                    requestedName = state.Game.DebugCharacterName;
+#endif
+                    if (!string.IsNullOrWhiteSpace(requestedName))
+                    {
+                        var matches = roster.Where(character => string.Equals(character.DisplayName,
+                            requestedName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                        if (matches.Length == 1)
+                            selected = matches[0];
+                        else
+                            FLLog.Warning("Debug", $"Requested Gateway character '{requestedName}' was not uniquely found; opening character selection.");
+                    }
+                    if (selected is null && roster.Length == 1 &&
+                        string.IsNullOrWhiteSpace(requestedName))
+                        selected = roster[0];
+
+                    if (selected is null && roster.Length > 0)
+                    {
+                        var selection = new CharacterSelectInfo();
+                        foreach (var character in roster)
+                        {
+                            selection.Characters.Add(new SelectableCharacter
+                            {
+                                Id = character.CharacterId,
+                                Name = character.DisplayName,
+                                Rank = -1,
+                                Funds = -1,
+                                Location = character.SystemId ?? "Unknown"
+                            });
+                        }
+                        state.Game.QueueUIThread(() =>
+                        {
+                            if (netClient != client || cancellation.IsCancellationRequested)
+                                return;
+                            pendingGatewayLogin = login;
+                            cselInfo = selection;
+                            client.ClusterGatewayUrl = state.Game.Config.ClusterGatewayUrl;
+                            client.ClusterAccessToken = login.AccessToken ?? "";
+                            client.ClusterRefreshToken = login.RefreshToken ?? "";
+                            client.ClusterSessionId = login.SessionId ?? Guid.Empty;
+                            client.StartClusterSessionHeartbeat();
+                            state.ui.Event("GatewayCharacterSelection");
+                        });
+                        return;
+                    }
+
+                    var result = selected is not null
+                        ? await gateway.PlaceCharacterAsync(login, state.Game.Config.ClusterRegion,
+                            selected.CharacterId, cancellation)
+                        : await gateway.PlaceDefaultCharacterlessAsync(login,
+                            state.Game.Config.ClusterTargetSystem, state.Game.Config.ClusterRegion, cancellation);
                     state.Game.QueueUIThread(() =>
                     {
                         if (netClient != client || cancellation.IsCancellationRequested)
                             return;
-                        if (result.RequestedExitCode is not null)
-                        {
-                            state.ui.Event("UpdateRequired", result.VersionDecision.MessageKey);
-                        }
-                        else if (result.Assigned)
-                        {
-                            client.ClusterGatewayUrl = state.Game.Config.ClusterGatewayUrl;
-                            client.ClusterAccessToken = result.AccessToken ?? "";
-                            client.ClusterRefreshToken = result.RefreshToken ?? "";
-                            client.ClusterSessionId = result.SessionId ?? Guid.Empty;
-                            client.ClusterInstanceId = result.InstanceId ?? "";
-                            client.ClusterSystemId = result.SystemId ?? "";
-                            client.ClusterEndpoint = result.GameEndpoint ?? "";
-                            client.ConnectWithTicket(result.GameEndpoint!, result.JoinTicket!);
-                        }
-                        else
-                            state.ui.Event("Disconnect", "AssignmentFailed");
+                        pendingGatewayCharacterName = selected?.DisplayName;
+                        ConnectWithAssignment(client, result);
                     });
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -479,6 +579,15 @@ namespace LibreLancer
                     {
                         if (netClient == client)
                             state.ui.Event("IncorrectPassword");
+                    });
+                }
+                catch (AccountAlreadyInSessionException error)
+                {
+                    FLLog.Error("Gateway", error.Message);
+                    state.Game.QueueUIThread(() =>
+                    {
+                        if (netClient == client)
+                            state.ui.Event("AccountInUse");
                     });
                 }
                 catch (ClientVersionMetadataException)
@@ -501,13 +610,49 @@ namespace LibreLancer
                 }
             }
 
+            private void ConnectWithAssignment(GameNetClient client, NexusGatewayLoginResult result)
+            {
+                if (result.Assigned)
+                {
+                    client.ClusterGatewayUrl = state.Game.Config.ClusterGatewayUrl;
+                    client.ClusterAccessToken = result.AccessToken ?? "";
+                    client.ClusterRefreshToken = result.RefreshToken ?? "";
+                    client.ClusterSessionId = result.SessionId ?? Guid.Empty;
+                    client.ClusterAccountId = result.AccountId ?? Guid.Empty;
+                    client.ClusterCharacterId = result.CharacterId ?? 0;
+                    client.ClusterCharacterName = pendingGatewayCharacterName ?? "";
+                    client.ClusterGuildAllianceManagementEnabled = result.GuildAllianceManagementEnabled;
+                    client.ClusterMmorpgChatEnabled = result.MmorpgChatEnabled;
+                    client.ClusterPartyManagementEnabled = result.PartyManagementEnabled;
+                    client.ClusterInstanceId = result.InstanceId ?? "";
+                    client.ClusterSystemId = result.SystemId ?? "";
+                    client.ClusterEndpoint = result.GameEndpoint ?? "";
+                    pendingGatewayLogin = null;
+                    netSession.StartGatewayChat();
+                    client.ConnectWithTicket(result.GameEndpoint!, result.JoinTicket!);
+                }
+                else
+                    state.ui.Event("Disconnect", "AssignmentFailed");
+            }
+
             public void RequestNewCharacter()
             {
+                if (GatewayCharacterSelection()) return;
                 netSession.RpcServer.RequestCharacterDB();
             }
 
             public void LoadCharacter()
             {
+                if (pendingGatewayLogin is not null)
+                {
+                    if (!CanLoadSelectedCharacter())
+                    {
+                        state.ui.Event("GatewayCharacterUnavailable");
+                        return;
+                    }
+                    _ = PlaceSelectedGatewayCharacterAsync(cselInfo.Characters[cselInfo.Selected]);
+                    return;
+                }
                 netSession.RpcServer.SelectCharacter(cselInfo.Selected).ContinueWith(x => state.Game.QueueUIThread(() =>
                 {
                     if (x.Result)
@@ -527,10 +672,74 @@ namespace LibreLancer
 
             }
 
+            private async Task PlaceSelectedGatewayCharacterAsync(SelectableCharacter character)
+            {
+                var login = pendingGatewayLogin;
+                var client = netClient;
+                var cancellation = gatewayLoginCancellation?.Token ?? CancellationToken.None;
+                if (login is null || client is null)
+                    return;
+                try
+                {
+                    using var gateway = new NexusGatewayLogin(
+                        new Uri(state.Game.Config.ClusterGatewayUrl, UriKind.Absolute));
+                    var result = await gateway.PlaceCharacterAsync(login, state.Game.Config.ClusterRegion,
+                        character.Id, cancellation);
+                    state.Game.QueueUIThread(() =>
+                    {
+                        if (netClient != client || cancellation.IsCancellationRequested)
+                            return;
+                        pendingGatewayCharacterName = character.Name;
+                        ConnectWithAssignment(client, result);
+                    });
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                {
+                }
+                catch (Exception exception) when (exception is HttpRequestException or
+                    UnauthorizedAccessException or InvalidDataException or ArgumentException or FormatException)
+                {
+                    FLLog.Error("Gateway", exception.Message);
+                    state.Game.QueueUIThread(() =>
+                    {
+                        if (netClient == client)
+                            state.ui.Event("GatewayCharacterUnavailable");
+                    });
+                }
+            }
+
+            public bool SelectCharacterToLoad()
+            {
+                var requestedName = pendingGatewayCharacterName;
+#if DEBUG
+                requestedName ??= state.Game.DebugCharacterName;
+#endif
+                if (string.IsNullOrWhiteSpace(requestedName))
+                    return false;
+                var index = cselInfo.Characters.FindIndex(character =>
+                    string.Equals(character.Name, requestedName, StringComparison.OrdinalIgnoreCase));
+                if (index < 0)
+                {
+                    FLLog.Warning("Gateway", $"Assigned character '{requestedName}' was not present in the game-server roster; showing the server roster for manual selection.");
+#if DEBUG
+                    state.Game.DebugCharacterName = null;
+#endif
+                    return false;
+                }
+                cselInfo.Selected = index;
+                FLLog.Info("Gateway", $"Automatically selecting assigned character '{cselInfo.Characters[index].Name}'.");
+                pendingGatewayCharacterName = null;
+#if DEBUG
+                state.Game.DebugCharacterName = null;
+#endif
+                return true;
+            }
+
             private int delIndex = -1;
 
             public void DeleteCharacter()
             {
+                if (GatewayCharacterSelection()) return;
                 delIndex = cselInfo.Selected;
                 netSession.RpcServer.DeleteCharacter(cselInfo.Selected).ContinueWith((t) =>
                 {
@@ -549,6 +758,7 @@ namespace LibreLancer
             {
                 netClient?.Shutdown();
                 netClient = null;
+                pendingGatewayLogin = null;
                 state.ui.Event("Disconnect", reason.ToString());
             }
 

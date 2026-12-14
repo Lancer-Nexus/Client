@@ -1,0 +1,179 @@
+--- a/src/LibreLancer.Data/GameData/World/AsteroidExclusionZone.cs
++++ b/src/LibreLancer.Data/GameData/World/AsteroidExclusionZone.cs
+@@ -9,6 +9,7 @@
+     public bool ExcludeDynamicAsteroids;
+     public float? EmptyCubeFrequency;
+     public int? BillboardCount;
++    public float BillboardDensity = -1;
+ 
+     public AsteroidExclusionZone Clone(Dictionary<string, Zone> newZones)
+     {
+@@ -25,5 +26,6 @@
+         ExcludeDynamicAsteroids == other.ExcludeDynamicAsteroids &&
+         // ReSharper disable once CompareOfFloatsByEqualityOperator
+         EmptyCubeFrequency == other.EmptyCubeFrequency &&
+-        BillboardCount == other.BillboardCount;
++        BillboardCount == other.BillboardCount &&
++        BillboardDensity == other.BillboardDensity;
+ }
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -1987,6 +1987,12 @@
+             field.BillboardDensity = maximumBillboardCount > 0
+                 ? configuredBillboardCount.Value / (float) maximumBillboardCount
+                 : 0;
++            foreach (var exclusion in field.ExclusionZones)
++            {
++                exclusion.BillboardDensity = exclusion.BillboardCount.HasValue
++                    ? exclusion.BillboardCount.Value / (float) maximumBillboardCount
++                    : -1;
++            }
+             field.BillboardCount = maximumBillboardCount;
+         }
+ 
+--- a/src/LibreLancer/AsteroidFieldShared.cs
++++ b/src/LibreLancer/AsteroidFieldShared.cs
+@@ -137,18 +137,30 @@
+             return false;
+         }
+ 
+-        public static bool IsBillboardExcluded(
++        public static bool TryGetBillboardDensity(
+             Vector3 position,
+-            IReadOnlyList<AsteroidExclusionZone> exclusionZones)
+-        {
++            float fieldDensity,
++            IReadOnlyList<AsteroidExclusionZone> exclusionZones,
++            out float density)
++        {
++            bool foundDensity = false;
++            density = fieldDensity;
+             foreach (var exclusion in exclusionZones)
+             {
+-                if (exclusion.ExcludeBillboards &&
+-                    (exclusion.Zone?.ContainsPoint(position) ?? false))
+-                    return true;
+-            }
+-
+-            return false;
++                if (!(exclusion.Zone?.ContainsPoint(position) ?? false))
++                    continue;
++
++                if (exclusion.ExcludeBillboards)
++                    return false;
++
++                if (!foundDensity && exclusion.BillboardDensity > 0)
++                {
++                    density = exclusion.BillboardDensity;
++                    foundDensity = true;
++                }
++            }
++
++            return true;
+         }
+ 
+         public static unsafe float PositionHash(Vector3 cubePos)
+--- a/src/LibreLancer/Render/AsteroidFieldRenderer.cs
++++ b/src/LibreLancer/Render/AsteroidFieldRenderer.cs
+@@ -206,7 +206,12 @@
+                                 continue;
+                             }
+ 
+-                            if (AsteroidFieldShared.IsBillboardExcluded(spritepos, field.ExclusionZones))
++                            if (!AsteroidFieldShared.TryGetBillboardDensity(
++                                    spritepos,
++                                    field.BillboardDensity,
++                                    field.ExclusionZones,
++                                    out var billboardDensity) ||
++                                AsteroidFieldShared.PositionHash(spritepos) >= billboardDensity)
+                             {
+                                 continue;
+                             }
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -71,14 +71,16 @@
+   innerhalb der markierten Zone angewendet. Callstellen für Common- und
+   dynamische Asteroiden, Priorität unterschiedlicher überlappender Dichtewerte,
+   Client-Asteroid-Abstandsgrenze sowie die zonale `billboard_count`-Wirkung
+-  bleiben offen. Der Retail-
+-  Der globale Retail-Pool und seine Dichte sind nun normalisiert: Der Pool wird
+-  auf das Maximum aus Feld- und positiven Zonenwerten angehoben; die globale
+-  Dichte ist Feldzählwert geteilt durch dieses Maximum. Zonenweise Dichte- und
+-  Common-Asteroid-Abfragen verwenden den letzten passenden Zonenwert; negative
+-  Werte schließen sofort aus. Dynamic-Asteroidenabfragen beachten die sortierte
+-  Zonendistanz bis zur Retail-Grenze. Die konkrete Kandidatenauswahl im Client,
+-  überlappende `empty_cube_frequency`-Priorität und Laufzeitparität bleiben offen. Siehe
++  Die globale Retail-Normalisierung ist umgesetzt: Der Pool nutzt das Maximum
++  aus Feld- und positiven Zonenzählwerten; die globale Dichte ist Feldzählwert
++  geteilt durch dieses Maximum. Billboard-Zonen mit Ausschlussflag sperren
++  sofort, andernfalls gilt die erste passende positive zonale Dichte; ohne sie
++  bleibt die globale Dichte aktiv. Die Common-Asteroid-Abfrage liefert den
++  letzten passenden Dichtewert und schließt bei negativem Sentinel sofort aus.
++  Dynamische Asteroiden prüfen markierte Zonen in sortierter Distanz bis zur
++  Retail-Grenze. Indirekte Aufrufstellen, der Client-Asteroid-Abstand, die
++  Common-Asteroid-Clientanwendung, überlappende `empty_cube_frequency`-
++  Priorität und sichtbare Laufzeitparität bleiben offen.
+   [Retail-Exclusion-Befund](evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md).
+ - [x] Retail-Laufzeitbaseline für BR01 Cornwall aufgenommen: ein isolierter
+   Debug-Client mit temporär missionsfreiem Startsave betrat das Zentrum des
+--- a/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
++++ b/docs/evidence/renderer/asteroid-exclusion-common-retail-static-20261030.md
+@@ -74,6 +74,19 @@
+   is inferred from the loader normalization and remains to be checked against
+   the manager's data layout. These dossiers do not prove that all EXE indirect
+   query callsites have been traced.
++  query callsites have been traced. A direct Ghidra 12.1.4
++  dossier for `is_billboard_excluded` (`0x062bc640`) confirms that any containing
++  zone with `exclude_billboards` returns excluded immediately. Otherwise, the
++  first containing zone with positive normalized density supplies the output;
++  later density matches do not replace it. With no positive match, the caller's
++  initialized global density remains in effect. The common-asteroid query at
++  `0x062bc5e0` instead overwrites the output for each nonnegative matching zone,
++  while a negative density immediately excludes. The dynamic query at
++  `0x062bc6e0` walks sorted zone distances up to the manager cutoff and checks
++  containment only for zones whose dynamic flag is set. These direct method
++  dossiers still do not identify every indirect caller. The density member's
++  layout mapping is corroborated by its loader normalization use but remains an
++  inference until the zone structure is mapped independently.
+ 
+ ## Client source comparison
+ 
+@@ -84,15 +97,16 @@
+ until Retail's zone ordering is reproduced. Billboard candidates inside a zone
+ marked `ExcludeBillboards` are now rejected. Dynamic asteroid activation honors
+ `ExcludeDynamicAsteroids` for sphere/ellipsoid zones within the Retail 100-unit
+-boundary cutoff. The loader now raises the billboard pool to the maximum of the field count
+-and positive zone counts and stores the normalized global density. Candidate-
+-level use of zonal density remains unimplemented. The exact common-asteroid
+-zone value mapping also remains an inference pending layout confirmation.
++boundary cutoff. The loader raises the billboard pool to the maximum of the field count and
++positive zone counts, stores normalized global and per-zone density, and the
++renderer now applies the Retail billboard-zone precedence. It uses a stable
++position hash for candidate sampling; matched Retail visual parity remains
++unverified. The common-asteroid query's consumer is still unimplemented.
+ 
+ ## Remaining work
+ 
+-Trace remaining indirect common- and dynamic-asteroid query callsites and
+-confirm the zone density field layout. Apply the recovered common-asteroid
+-last-match/negative-exclusion behavior and candidate-level billboard density,
+-then compare matched Retail and Client captures. The cube-density, dynamic-asteroid, and
++Trace remaining indirect common- and dynamic-asteroid query callsites, map the
++zone density member independently, and implement the Common-Asteroid consumer.
++Compare matched Retail and Client captures to validate candidate distribution
++and exclusion precedence. The cube-density, dynamic-asteroid, and
+ billboard-exclusion changes have not had a runtime or visual-parity check.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -607,3 +607,4 @@
+ | 2670 | Trace Retail asteroid exclusion callsites and record unresolved billboard dispatch |
+ | 2671 | Apply Retail asteroid billboard exclusion zones |
+ | 2672 | Normalize Retail global billboard count and document exclusion query behavior |
++| 2673 | Apply Retail billboard density-zone precedence |
+--- a/patches/series
++++ b/patches/series
+@@ -515,3 +515,4 @@
+ client 2670-trace-retail-asteroid-exclusion-callers.patch
+ client 2671-apply-retail-asteroid-billboard-exclusions.patch
+ client 2672-normalize-retail-billboard-counts.patch
++client 2673-apply-retail-billboard-density-precedence.patch

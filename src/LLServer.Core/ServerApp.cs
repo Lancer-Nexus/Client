@@ -24,8 +24,12 @@ public class ServerApp(ServerConfig config)
 {
     public GameServer? Server;
     private readonly ServerConfig Config = config;
+    private int shutdownStarted;
     private CancellationTokenSource? statusCancellation;
     private Task? statusWriter;
+#if LANCER_NEXUS_CLUSTER
+    private EventParticipantStatusRuntime? eventParticipantStatusRuntime;
+#endif
     private CancellationTokenSource? transferResolutionCancellation;
     private Task? transferResolver;
     private NpcTransferQuicReceiver? npcTransferReceiver;
@@ -40,6 +44,16 @@ public class ServerApp(ServerConfig config)
 
     public bool StartServer()
     {
+#if !LANCER_NEXUS_CLUSTER
+        if (!string.IsNullOrWhiteSpace(Config.EventsUrl))
+        {
+            FLLog.Error("Events", "Event participation requires a build with EnableClusterIntegration=true.");
+            return false;
+        }
+#endif
+        if (!string.IsNullOrWhiteSpace(Config.EventsUrl) &&
+            (string.IsNullOrWhiteSpace(Config.InstanceId) || string.IsNullOrWhiteSpace(Config.SystemId)))
+            throw new InvalidOperationException("Events integration requires InstanceId and SystemId.");
         if (!string.IsNullOrWhiteSpace(Config.LoginUrl) &&
             !Config.LoginUrl.StartsWith("https://"))
         {
@@ -95,6 +109,14 @@ public class ServerApp(ServerConfig config)
         }
 
         var transferInstanceKey = Environment.GetEnvironmentVariable("LANCER_NEXUS_GAME_INSTANCE_KEY");
+        if (Config.DynamicMarketV1Enabled &&
+            (string.IsNullOrWhiteSpace(Config.InstanceId) || string.IsNullOrWhiteSpace(Config.SystemId) ||
+             string.IsNullOrWhiteSpace(Config.LoginUrl) || string.IsNullOrWhiteSpace(transferInstanceKey) ||
+             Encoding.UTF8.GetByteCount(transferInstanceKey) < 32))
+        {
+            FLLog.Error("Config", "DynamicMarketV1Enabled requires clustered Gateway identity and a 32-byte LANCER_NEXUS_GAME_INSTANCE_KEY.");
+            return false;
+        }
         var npcCoordinatorApiKey = Environment.GetEnvironmentVariable("LANCER_NEXUS_COORDINATOR_API_KEY");
         var validNpcCoordinatorUrl = Uri.TryCreate(Config.NpcCoordinatorUrl, UriKind.Absolute, out var npcCoordinatorUri) &&
                                      (npcCoordinatorUri.Scheme == Uri.UriSchemeHttps ||
@@ -130,11 +152,20 @@ public class ServerApp(ServerConfig config)
             NpcTransferPort = Config.NpcTransferPort,
             SystemId = Config.SystemId,
             SystemIds = Config.SystemIds,
+            DynamicMarketV1Enabled = Config.DynamicMarketV1Enabled,
             TransferInstanceKey = transferInstanceKey,
             TestNewCharacterRank = Config.TestNewCharacterRank,
             TestMissionNickname = Config.TestMissionNickname
         };
         Server.ConfigureNpcIdentityAllocation(npcCoordinatorApiKey);
+#if LANCER_NEXUS_CLUSTER
+        if (!string.IsNullOrWhiteSpace(Config.EventsUrl))
+        {
+            var eventsInstanceKey = Environment.GetEnvironmentVariable("LANCER_NEXUS_EVENTS_INSTANCE_KEY");
+            eventParticipantStatusRuntime = new EventParticipantStatusRuntime(
+                Server, Config.InstanceId!, Config.EventsUrl, eventsInstanceKey);
+        }
+#endif
         if (Config.NpcTransferPort != 0)
         {
             if (!OperatingSystem.IsLinux() || !QuicListener.IsSupported)
@@ -211,6 +242,13 @@ public class ServerApp(ServerConfig config)
         }
 #endif
         Server.Start();
+#if LANCER_NEXUS_CLUSTER
+        if (eventParticipantStatusRuntime is not null)
+        {
+            eventParticipantStatusRuntime.Start();
+            FLLog.Info("Events", $"Participant presence reporting enabled for {Config.InstanceId}");
+        }
+#endif
         if ((!string.IsNullOrWhiteSpace(Config.InstanceId) && !string.IsNullOrWhiteSpace(transferInstanceKey)) ||
             npcTransferReceiver != null)
         {
@@ -244,6 +282,9 @@ public class ServerApp(ServerConfig config)
 
     public void StopServer()
     {
+        if (Interlocked.Exchange(ref shutdownStarted, 1) != 0)
+            return;
+
         transferResolutionCancellation?.Cancel();
         try { transferResolver?.GetAwaiter().GetResult(); }
         catch (OperationCanceledException) { }
@@ -251,7 +292,33 @@ public class ServerApp(ServerConfig config)
         {
             FLLog.Error("Server", $"Transfer resolver stopped: {exception.Message}");
         }
+        if (Server is { } stoppingServer)
+        {
+            stoppingServer.BeginGracefulShutdown();
+            try
+            {
+                stoppingServer.Listener?.WaitForPendingConnectionTasksAsync().GetAwaiter().GetResult();
+                stoppingServer.BeginShutdownCheckpointing();
+                var snapshots = stoppingServer.FlushGatewayCharacterSnapshotsAsync().GetAwaiter().GetResult();
+                FLLog.Info("Gateway", $"Shutdown character snapshots completed: {snapshots.Saved} saved, {snapshots.Skipped} skipped.");
+                if (snapshots.Failed > 0)
+                    FLLog.Error("Gateway", $"Shutdown could not persist {snapshots.Failed} active character snapshot(s).");
+                stoppingServer.Listener?.Stop();
+            }
+            catch (Exception exception)
+            {
+                FLLog.Error("Gateway", $"Shutdown character snapshot phase failed ({exception.GetType().Name}).");
+            }
+        }
         statusCancellation?.Cancel();
+#if LANCER_NEXUS_CLUSTER
+        if (eventParticipantStatusRuntime is not null)
+        {
+            try { eventParticipantStatusRuntime.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch (Exception exception) { FLLog.Error("Events", $"Participant presence reporter stopped: {exception.GetType().Name}"); }
+            eventParticipantStatusRuntime = null;
+        }
+#endif
 #if LANCER_NEXUS_CLUSTER
         if (permissionSyncRuntime is not null)
         {
@@ -357,7 +424,13 @@ public class ServerApp(ServerConfig config)
                 Endpoint = Config.InstanceEndpoint!,
                 NpcTransferEndpoint = npcTransferReceiver is null ? null :
                     new UriBuilder("quic", Config.NpcTransferListenAddress!, Config.NpcTransferPort).Uri.AbsoluteUri,
-                Capabilities = npcTransferReceiver is null ? [] : [ClusterCapabilities.NpcTransferV1]
+                Capabilities = (npcTransferReceiver is null
+                        ? Array.Empty<string>()
+                        : new[] { ClusterCapabilities.NpcTransferV1 })
+                    .Concat(Config.DynamicMarketV1Enabled
+                        ? new[] { ClusterCapabilities.DynamicMarketV1 }
+                        : Array.Empty<string>())
+                    .ToArray()
             };
             var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
             try
@@ -386,8 +459,18 @@ public class ServerApp(ServerConfig config)
         }
     }
 
-    private bool ClusterFlHookEventCaptureReady => !Config.FlHookCompatClusterEventsEnabled ||
-        flHookCompatRuntime?.ClusterEventCaptureReady == true;
+    private bool ClusterFlHookEventCaptureReady
+    {
+        get
+        {
+            if (!Config.FlHookCompatClusterEventsEnabled) return true;
+#if LANCER_NEXUS_FLHOOKCOMPAT
+            return flHookCompatRuntime?.ClusterEventCaptureReady == true;
+#else
+            return false;
+#endif
+        }
+    }
 
     private long CurrentPermissionRevision
     {

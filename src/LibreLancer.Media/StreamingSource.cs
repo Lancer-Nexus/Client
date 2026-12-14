@@ -7,7 +7,7 @@ using System.Buffers;
 using System.IO;
 namespace LibreLancer.Media;
 
-internal class StreamingSource : IDisposable
+internal class StreamingSource : IMusicStream
 {
     private const int POOL_BUFFER_SIZE = 8192;
     private bool dataleft;

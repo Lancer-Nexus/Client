@@ -20,6 +20,10 @@ public partial class Explosion
     [Entry("innards_debris_radius")] public float InnardsDebrisRadius;
     [Entry("innards_debris_object", Multiline = true)]
     public List<string> InnardsDebrisObjects = [];
+    [Entry("strength")]
+    public float Strength;
+    [Entry("impulse")]
+    public float Impulse;
 
     public string? Effect;
     public float EffectSParam; // guess

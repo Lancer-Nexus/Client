@@ -294,7 +294,7 @@ public class Cnd_TLEntered :
     protected override bool EventCheck(TLEnteredEvent ev, MissionRuntime runtime, ActiveCondition self)
         => IdEqual(ev.Ship, Source) &&
            IdEqual(ev.StartRing, StartRing) &&
-           (NextRing == null || IdEqual(ev.NextRing, NextRing));
+           (string.IsNullOrWhiteSpace(NextRing) || IdEqual(ev.NextRing, NextRing));
 
     public override void Write(IniBuilder.IniSectionBuilder section)
     {
@@ -606,8 +606,7 @@ public class Cnd_ProjHit : EventListenerCondition<ProjectileHitEvent>
 
 public class Cnd_PopUpDialog : SingleEventListenerCondition<ClosePopupEvent>
 {
-    // TODO: Make popup dialog options use a enum
-    public string PopUpOption = "CLOSE";
+    public PopUpOption PopUpOption = PopUpOption.CLOSE;
 
     public Cnd_PopUpDialog()
     {
@@ -615,15 +614,15 @@ public class Cnd_PopUpDialog : SingleEventListenerCondition<ClosePopupEvent>
 
     public Cnd_PopUpDialog(Entry entry)
     {
-        GetString(nameof(PopUpOption), 0, out PopUpOption, entry);
+        GetEnum(nameof(PopUpOption), 0, out PopUpOption, entry);
     }
 
     protected override bool EventCheck(ClosePopupEvent ev, MissionRuntime runtime, ActiveCondition self)
-        => IdEqual(ev.Button, PopUpOption);
+        => IdEqual(ev.Button, PopUpOption.ToString());
 
     public override void Write(IniBuilder.IniSectionBuilder section)
     {
-        section.Entry("Cnd_PopUpDialog", PopUpOption);
+        section.Entry("Cnd_PopUpDialog", PopUpOption.ToString());
     }
 }
 
@@ -1116,7 +1115,7 @@ public class Cnd_DistVecLbl : ScriptedCondition
             {
                 continue;
             }
-            bool isInside = Vector3.Distance(obj.WorldTransform.Position, Position) <= Distance;
+            bool isInside = Vector3.Distance(obj.Transform.Position, Position) <= Distance;
             satisfied = isInside == Inside;
             if (satisfied && Any)
             {
@@ -1183,7 +1182,7 @@ public class Cnd_DistVec : ScriptedCondition
         var obj = space.World.GameWorld.GetObject(SourceShip);
         if (obj == null)
             return false;
-        bool isInside = Vector3.Distance(obj.WorldTransform.Position, Position) <= Distance;
+        bool isInside = Vector3.Distance(obj.Transform.Position, Position) <= Distance;
         if (TickAway.Present)
         {
             var st = (ConditionDouble)self.Storage;
@@ -1260,7 +1259,7 @@ public class Cnd_DistShip : ScriptedCondition
         var obj2 = space.World.GameWorld.GetObject(DestObject);
         if (obj == null || obj2 == null)
             return false;
-        var isInside = Vector3.Distance(obj.WorldTransform.Position, obj2.WorldTransform.Position) <= Distance;
+        var isInside = Vector3.Distance(obj.Transform.Position, obj2.Transform.Position) <= Distance;
         if (TickAway.Present)
         {
             var st = (ConditionDouble)self.Storage;

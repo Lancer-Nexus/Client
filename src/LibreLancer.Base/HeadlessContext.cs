@@ -7,7 +7,7 @@ using LibreLancer.Graphics.Backends.OpenGL;
 
 namespace LibreLancer;
 
-public class HeadlessContext : IGLWindow, IUIThread
+public class HeadlessContext : IRenderWindow, IUIThread
 {
     internal int UiThreadId;
     public bool IsUiThread() => UiThreadId == Environment.CurrentManagedThreadId;

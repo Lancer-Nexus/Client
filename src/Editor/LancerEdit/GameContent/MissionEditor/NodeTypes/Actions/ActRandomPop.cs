@@ -24,7 +24,11 @@ public sealed class ActRandomPop : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.On);
+        if (Controls.BeginEditorTable("ActRandomPopFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.On);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

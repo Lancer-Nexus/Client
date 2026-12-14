@@ -22,7 +22,12 @@ public class CndInSpace : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.CheckboxUndo("In Space", undoBuffer, () => ref Data.InSpace);
+        if (Controls.BeginEditorTable("OnInSpaceFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.CheckboxUndo("In Space", undoBuffer, () => ref Data.InSpace);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

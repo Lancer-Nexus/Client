@@ -26,15 +26,20 @@ public sealed class ActAdjustHealth : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Target", undoBuffer, () => ref Data.Target);
-        Controls.SliderFloatUndo(
-            "Health",
-            undoBuffer,
-            () => ref Data.Adjustment,
-            -1f,
-            1f,
-            "%.2f",
-            ImGuiSliderFlags.AlwaysClamp);
+        if (Controls.BeginEditorTable("OnActAdjustHealthFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Target, lookups.ShipsSolarsWithPlayer);
+            Controls.SliderFloatUndo(
+                "Health",
+                undoBuffer,
+                () => ref Data.Adjustment,
+                -1f,
+                1f,
+                "%.2f",
+                ImGuiSliderFlags.AlwaysClamp);
+            Controls.EndEditorTable();
+        }
+
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -24,9 +24,13 @@ public sealed class ActRandomPopSphere : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
-        Controls.InputFloatUndo("Radius", undoBuffer, () => ref Data.Radius);
-        Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.On);
+        if (Controls.BeginEditorTable("ActRandomPopSphereFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputFloat3Undo("Position", undoBuffer, () => ref Data.Position);
+            Controls.InputFloatUndo("Radius", undoBuffer, () => ref Data.Radius);
+            Controls.CheckboxUndo("Enable", undoBuffer, () => ref Data.On);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

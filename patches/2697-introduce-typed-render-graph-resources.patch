@@ -1,0 +1,335 @@
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+--- a/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
++++ b/src/LibreLancer.Base/Graphics/SystemRenderPass.cs
+@@ -95,7 +95,12 @@
+     SystemRenderAttachmentContract? Stencil,
+     bool Conditional = false,
+     SystemRenderResource OptionalReads = SystemRenderResource.None,
+-    int ExecutionOrder = -1);
++    int ExecutionOrder = -1)
++{
++    public SystemRenderResourceSet ReadResources => SystemRenderResourceSet.FromMask(Reads);
++    public SystemRenderResourceSet WriteResources => SystemRenderResourceSet.FromMask(Writes);
++    public SystemRenderResourceSet OptionalReadResources => SystemRenderResourceSet.FromMask(OptionalReads);
++}
+ 
+ /// <summary>Checks the pass order and resource dependencies of one real frame.</summary>
+ public sealed class SystemRenderPassExecution
+@@ -741,7 +746,12 @@
+     bool Conditional = true,
+     SystemRenderAttachmentContract? SourceColor = null,
+     SystemRenderAttachmentContract? SourceDepth = null,
+-    SystemRenderResource OptionalReads = SystemRenderResource.None);
++    SystemRenderResource OptionalReads = SystemRenderResource.None)
++{
++    public SystemRenderResourceSet ReadResources => SystemRenderResourceSet.FromMask(Reads);
++    public SystemRenderResourceSet WriteResources => SystemRenderResourceSet.FromMask(Writes);
++    public SystemRenderResourceSet OptionalReadResources => SystemRenderResourceSet.FromMask(OptionalReads);
++}
+ 
+ /// <summary>Checks resource dependencies between post-process passes in one frame.</summary>
+ public sealed class SystemRenderSubpassExecution
+diff --git a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+--- a/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
++++ b/src/LibreLancer.Tests/SystemRenderPassGraphTests.cs
+@@ -73,6 +73,51 @@
+ public class SystemRenderPassGraphTests
+ {
+     [Fact]
++    public void TypedResourceIdsRoundTripThroughLegacyMaskView()
++    {
++        foreach (var id in SystemRenderResourceCatalog.Resources)
++        {
++            var typed = SystemRenderResourceSet.FromIds(id);
++            var mask = SystemRenderResourceCatalog.ToMask(id);
++
++            Assert.True(typed.Contains(id));
++            Assert.Equal(mask, typed.ToMask());
++            Assert.Equal(typed, SystemRenderResourceSet.FromMask(mask));
++        }
++    }
++
++    [Fact]
++    public void TypedResourceSetUnionAndDifferenceAreStable()
++    {
++        var color = SystemRenderResourceSet.FromIds(SystemRenderResourceId.SceneColor);
++        var depth = SystemRenderResourceSet.FromIds(SystemRenderResourceId.SceneDepth);
++        var both = color.Union(depth);
++
++        Assert.True(both.Contains(SystemRenderResourceId.SceneColor));
++        Assert.True(both.Contains(SystemRenderResourceId.SceneDepth));
++        Assert.Equal(depth, both.Except(color));
++        Assert.True(both.Except(both).IsEmpty);
++    }
++
++    [Fact]
++    public void TypedResourceSetRejectsUnknownLegacyBits()
++    {
++        var unknown = unchecked((SystemRenderResource)(1u << 31));
++
++        Assert.Throws<ArgumentOutOfRangeException>(() => SystemRenderResourceSet.FromMask(unknown));
++    }
++
++    [Fact]
++    public void PassDescriptorsExposeTypedResourceViews()
++    {
++        var descriptor = SystemRenderPasses.Get(SystemRenderPass.Opaque);
++
++        Assert.Equal(descriptor.Reads, descriptor.ReadResources.ToMask());
++        Assert.Equal(descriptor.Writes, descriptor.WriteResources.ToMask());
++        Assert.Equal(descriptor.OptionalReads, descriptor.OptionalReadResources.ToMask());
++    }
++
++    [Fact]
+     public void ReusesCachedScheduleAfterEquivalentFrameGraphRebuild()
+     {
+         var graph = new SystemRenderPassGraph();
+diff --git a/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/SystemRenderResourceSet.cs
+@@ -0,0 +1,141 @@
++using System;
++
++namespace LibreLancer.Graphics;
++
++/// <summary>Stable logical identities for resources used by the system render graph.</summary>
++public enum SystemRenderResourceId
++{
++    SceneColor,
++    SceneDepth,
++    PresentationColor,
++    SmaaEdges,
++    SmaaWeights,
++    SmaaStencil,
++    SmaaLookupTextures,
++    SmaaDepth,
++    SceneStencil,
++    ShadowDepth,
++    BloomExtractColor,
++    BloomHorizontalColor,
++    BloomBlurredColor,
++    BloomMediumHorizontalColor,
++    BloomMediumBlurredColor,
++    BloomWideHorizontalColor,
++    BloomWideBlurredColor,
++    SampleableSceneDepth,
++    FrameState
++}
++
++/// <summary>
++/// A set of typed logical resource identities. Legacy flag masks remain available
++/// at renderer call sites while allocation metadata migrates to resource IDs.
++/// </summary>
++public readonly struct SystemRenderResourceSet : IEquatable<SystemRenderResourceSet>
++{
++    private readonly ulong bits;
++
++    private SystemRenderResourceSet(ulong bits) => this.bits = bits;
++
++    public static SystemRenderResourceSet Empty => default;
++
++    public static SystemRenderResourceSet FromIds(params SystemRenderResourceId[] resources)
++    {
++        ArgumentNullException.ThrowIfNull(resources);
++        var result = Empty;
++        foreach (var resource in resources)
++            result = result.Add(resource);
++        return result;
++    }
++
++    public static SystemRenderResourceSet FromMask(SystemRenderResource resources)
++    {
++        var remaining = (uint)resources;
++        var result = Empty;
++        foreach (var resource in SystemRenderResourceCatalog.Resources)
++        {
++            var mask = SystemRenderResourceCatalog.ToMask(resource);
++            if ((remaining & (uint)mask) == 0)
++                continue;
++            result = result.Add(resource);
++            remaining &= ~(uint)mask;
++        }
++        if (remaining != 0)
++            throw new ArgumentOutOfRangeException(nameof(resources), resources,
++                $"Unknown render-resource mask bits 0x{remaining:x8}.");
++        return result;
++    }
++
++    public SystemRenderResource ToMask()
++    {
++        var result = SystemRenderResource.None;
++        foreach (var resource in SystemRenderResourceCatalog.Resources)
++            if (Contains(resource))
++                result |= SystemRenderResourceCatalog.ToMask(resource);
++        return result;
++    }
++
++    public bool Contains(SystemRenderResourceId resource)
++    {
++        Validate(resource);
++        return (bits & (1UL << (int)resource)) != 0;
++    }
++
++    public SystemRenderResourceSet Add(SystemRenderResourceId resource)
++    {
++        Validate(resource);
++        return new SystemRenderResourceSet(bits | (1UL << (int)resource));
++    }
++
++    public SystemRenderResourceSet Union(SystemRenderResourceSet other) =>
++        new(bits | other.bits);
++
++    public SystemRenderResourceSet Except(SystemRenderResourceSet other) =>
++        new(bits & ~other.bits);
++
++    public bool IsEmpty => bits == 0;
++
++    public bool Equals(SystemRenderResourceSet other) => bits == other.bits;
++    public override bool Equals(object? obj) => obj is SystemRenderResourceSet other && Equals(other);
++    public override int GetHashCode() => bits.GetHashCode();
++    public static bool operator ==(SystemRenderResourceSet left, SystemRenderResourceSet right) => left.Equals(right);
++    public static bool operator !=(SystemRenderResourceSet left, SystemRenderResourceSet right) => !left.Equals(right);
++
++    public override string ToString() => ToMask().ToString();
++
++    private static void Validate(SystemRenderResourceId resource)
++    {
++        if (!Enum.IsDefined(resource))
++            throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.");
++    }
++}
++
++public static class SystemRenderResourceCatalog
++{
++    private static readonly SystemRenderResourceId[] resources = Enum.GetValues<SystemRenderResourceId>();
++
++    public static ReadOnlySpan<SystemRenderResourceId> Resources => resources;
++
++    public static SystemRenderResource ToMask(SystemRenderResourceId resource) => resource switch
++    {
++        SystemRenderResourceId.SceneColor => SystemRenderResource.SceneColor,
++        SystemRenderResourceId.SceneDepth => SystemRenderResource.SceneDepth,
++        SystemRenderResourceId.PresentationColor => SystemRenderResource.PresentationColor,
++        SystemRenderResourceId.SmaaEdges => SystemRenderResource.SmaaEdges,
++        SystemRenderResourceId.SmaaWeights => SystemRenderResource.SmaaWeights,
++        SystemRenderResourceId.SmaaStencil => SystemRenderResource.SmaaStencil,
++        SystemRenderResourceId.SmaaLookupTextures => SystemRenderResource.SmaaLookupTextures,
++        SystemRenderResourceId.SmaaDepth => SystemRenderResource.SmaaDepth,
++        SystemRenderResourceId.SceneStencil => SystemRenderResource.SceneStencil,
++        SystemRenderResourceId.ShadowDepth => SystemRenderResource.ShadowDepth,
++        SystemRenderResourceId.BloomExtractColor => SystemRenderResource.BloomExtractColor,
++        SystemRenderResourceId.BloomHorizontalColor => SystemRenderResource.BloomHorizontalColor,
++        SystemRenderResourceId.BloomBlurredColor => SystemRenderResource.BloomBlurredColor,
++        SystemRenderResourceId.BloomMediumHorizontalColor => SystemRenderResource.BloomMediumHorizontalColor,
++        SystemRenderResourceId.BloomMediumBlurredColor => SystemRenderResource.BloomMediumBlurredColor,
++        SystemRenderResourceId.BloomWideHorizontalColor => SystemRenderResource.BloomWideHorizontalColor,
++        SystemRenderResourceId.BloomWideBlurredColor => SystemRenderResource.BloomWideBlurredColor,
++        SystemRenderResourceId.SampleableSceneDepth => SystemRenderResource.SampleableSceneDepth,
++        SystemRenderResourceId.FrameState => SystemRenderResource.FrameState,
++        _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, "Unknown render-resource ID.")
++    };
++}
+diff --git a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+--- a/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
++++ b/docs/evidence/renderer/render-graph-resource-allocation-audit-20261031.md
+@@ -57,6 +57,13 @@
+    retirement tied to backend completion/fences, then exercise allocation
+    failure, resize, shutdown, and recovery paths before moving production draws.
+ 
+-The present state is before step 1. The SDL_GPU path remains diagnostic and the
+-production game renderer remains OpenGL. No resource aliasing or backend
+-execution is claimed by this audit.
++Step 1 has started: `SystemRenderResourceId` now names the 19 logical graph
++resources independently from their legacy flag bits. `SystemRenderResourceSet`
++provides typed set operations and checked conversions to and from the old mask;
++main-pass and post-process descriptors expose typed read/write views. The live
++scheduler still consumes the masks, so migration of its dependency analysis is
++the next part of step 1. Tests cover all 19 mappings, set operations, descriptor
++views and rejection of unknown legacy bits.
++
++The SDL_GPU path remains diagnostic and the production game renderer remains
++OpenGL. No resource aliasing or backend execution is claimed by this audit.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -560,6 +560,10 @@
+    und Format-Auflösung sowie ein gemeinsamer Lebenszeitplan über Haupt- und
+    Postprocess-Pässe. Die konkrete Ausbaureihenfolge steht im
+    [Ressourcen-Allokationsaudit](evidence/renderer/render-graph-resource-allocation-audit-20261031.md).
++   Die 19 logischen Ressourcennamen sind inzwischen als typisierte IDs mit
++   kompatibler Flag-Maskenansicht eingeführt; die Scheduler-Abhängigkeiten
++   verwenden derzeit noch die Masken. Ihre vollständige Migration und danach
++   Eigentümerschaft, Extents und gemeinsame Lebenszeiten stehen noch aus.
+    SDL_GPU besitzt weiterhin nur einen separaten Diagnosepfad. Eine echte
+    Backend-Ausführung, Ressourcen-Lebenszeiten und Fehlerwiederherstellung
+    bleiben offen. Patch 2370 passt die PBR-Fragmentuniforms an SDL GPUs
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 533 Client entries, five Protocol patches and two
++The active series contains 534 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -631,4 +631,5 @@
+ | 2694 | Audit resource-allocation prerequisites for backend-neutral render graphs |
+ | 2695 | Inventory Retail asteroid-band fade profiles for controlled comparisons |
+ | 2696 | Apply Retail asteroid-band fade curves and correct band height |
++| 2697 | Introduce typed logical resources for render-graph contracts |
+ 
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -539,3 +539,4 @@
+ client 2694-audit-render-graph-resource-allocation.patch
+ client 2695-inventory-retail-band-fade-profiles.patch
+ client 2696-apply-retail-asteroid-band-fades.patch
++client 2697-introduce-typed-render-graph-resources.patch
+diff --git a/docs/evidence/renderer/asteroid-band-fade-runtime-followup-20261031.md b/docs/evidence/renderer/asteroid-band-fade-runtime-followup-20261031.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/asteroid-band-fade-runtime-followup-20261031.md
+@@ -0,0 +1,39 @@
++# Asteroid-band fade runtime follow-up (2026-10-31)
++
++The Retail fade curve is implemented in patch 2696. The focused fade test suite
++passed 8/8, the Release Client project built with zero errors, and the shader
++bundle compiled. This follow-up attempted visual acceptance with the current
++Release client and a verified NAP-only application.
++
++## NAP provenance and verification
++
++The isolated QA application is retained at
++`Data/NAP/QA/asteroid-band-fade-20261031/`. Its 13 base packages are hardlinked
++from the Data/NAP renderer QA source; the asteroid profile archive and its
++start-state inputs are also under Data/NAP. No Retail installation files or
++loose game-data directories were used as package inputs. The copied active
++manifest was extended with `asteroid-profile.nap` and passed
++`nexus-pack verify-active`; the profile passed `nexus-pack verify` (three
++entries, content version 4) before launch.
++
++## Runtime result
++
++The current Release client loaded all NAP game data, recognized Hi02, entered
++space, and completed the deterministic 120-render-update capture. Both retained
++images show the nearby orange sun and combat effects, not the target asteroid
++band. The saved profile input decodes to Hi02 at `(-4690, 0, 16000)`, while the
++capture diagnostic reports the ship at `(-27287, 0, -20000)`. The mismatch means
++the captured scene is not a controlled asteroid-band comparison; its fade
++appearance cannot be accepted from these images. Logs and captures are retained
++in `Data/NAP/QA/asteroid-band-fade-20261031/` for investigation of the
++standalone spawn/camera path.
++
++## Build and test status
++
++- `dotnet build src/lancer/lancer.csproj -c Release --no-restore`: passed, 0 errors (168 existing warnings).
++- `AsteroidBandFadeTests`: passed, 8/8 with `EnableClusterIntegration=true`.
++- `SystemRenderPassGraphTests`: passed, 7/7 with `EnableClusterIntegration=true`.
++- `./build.sh LinuxDaily`: managed shader/interface generation passed; native CMake configuration stopped because pkg-config references the absent `/tmp/lancer-native-devpkgs/root/usr/include/harfbuzz` and `/tmp/lancer-native-devpkgs/root/usr/include` staging paths. The source audit and runtime capture did not modify native sources.
++
++A fixed-camera image comparison against Retail is still required before declaring
++visual parity.

@@ -1,0 +1,303 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuBuffer.cs
+@@ -0,0 +1,28 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Owns a typed SDL_GPU buffer and retires its handle after queued work completes.</summary>
++internal sealed class SDL3GpuBuffer : IDisposable
++{
++    private readonly SDL3GpuOwnedResource resource;
++
++    public IntPtr Handle => resource.Handle;
++    public SDL3.SDL_GPUBufferUsageFlags Usage { get; }
++    public uint SizeInBytes { get; }
++
++    public SDL3GpuBuffer(IntPtr device, IntPtr handle, SDL3GpuWorkQueue workQueue,
++        SDL3.SDL_GPUBufferUsageFlags usage, uint sizeInBytes)
++    {
++        if ((uint)usage == 0)
++            throw new ArgumentOutOfRangeException(nameof(usage));
++        if (sizeInBytes == 0)
++            throw new ArgumentOutOfRangeException(nameof(sizeInBytes));
++        resource = new SDL3GpuOwnedResource(device, handle, workQueue, SDL3.SDL_ReleaseGPUBuffer);
++        Usage = usage;
++        SizeInBytes = sizeInBytes;
++    }
++
++    public void Dispose() => resource.Dispose();
++}
+diff --git a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -587,6 +587,10 @@
+         SDL3GpuBindingRemap[] alphaCasterSamplerBindings = [];
+         uint pbrBoneStorageSlot = 0;
+         uint shadowPbrBoneStorageSlot = 0;
++        SDL3GpuBuffer? vertexBufferOwner = null;
++        SDL3GpuBuffer? copyVertexBufferOwner = null;
++        SDL3GpuBuffer? indexBufferOwner = null;
++        SDL3GpuBuffer? boneStorageBufferOwner = null;
+         IntPtr vertexBuffer = IntPtr.Zero;
+         IntPtr transferBuffer = IntPtr.Zero;
+         IntPtr copyVertexBuffer = IntPtr.Zero;
+@@ -685,17 +689,23 @@
+                 SDL3.SDL_GPUSwapchainComposition.SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                 SDL3.SDL_GPUPresentMode.SDL_GPU_PRESENTMODE_VSYNC);
+ 
+-            (vertexBuffer, transferBuffer) = skinnedDfm
+-                ? CreateVertexBuffer(device, uploads, skinnedVertexBytes!, checked((int)freelancerFvfLayout.Stride))
++            (vertexBufferOwner, transferBuffer) = skinnedDfm
++                ? CreateVertexBuffer(device, uploads, gpuWorkQueue!, skinnedVertexBytes!, checked((int)freelancerFvfLayout.Stride))
+                 : realVmeshVertices == null
+-                    ? CreateVertexBuffer(device, uploads)
+-                    : CreateVertexBuffer(device, uploads, realVmeshVertices, checked((int)(freelancerFvfLayout.Stride / sizeof(float))));
+-            (indexBuffer, indexTransferBuffer) = CreateIndexBuffer(device, uploads, realVmeshIndices);
++                    ? CreateVertexBuffer(device, uploads, gpuWorkQueue!)
++                    : CreateVertexBuffer(device, uploads, gpuWorkQueue!, realVmeshVertices, checked((int)(freelancerFvfLayout.Stride / sizeof(float))));
++            vertexBuffer = vertexBufferOwner.Handle;
++            (indexBufferOwner, indexTransferBuffer) = CreateIndexBuffer(device, uploads, gpuWorkQueue!, realVmeshIndices);
++            indexBuffer = indexBufferOwner.Handle;
+             if (realVmeshVertices != null || skinnedDfm)
+-                (copyVertexBuffer, copyTransferBuffer) = CreateVertexBuffer(device, uploads);
++            {
++                (copyVertexBufferOwner, copyTransferBuffer) = CreateVertexBuffer(device, uploads, gpuWorkQueue!);
++                copyVertexBuffer = copyVertexBufferOwner.Handle;
++            }
+             if (skinnedDfm)
+             {
+-                (boneStorageBuffer, boneStorageUploadBuffer) = CreateStorageBuffer(device, uploads, boneMatrixBytes!);
++                (boneStorageBufferOwner, boneStorageUploadBuffer) = CreateStorageBuffer(device, uploads, gpuWorkQueue!, boneMatrixBytes!);
++                boneStorageBuffer = boneStorageBufferOwner.Handle;
+                 Console.WriteLine($"Created SDL_GPU skinned DFM draw from {realVmeshDescription}; " +
+                                   $"vertices={skinnedVertexCount}, stride={freelancerFvfLayout.Stride}, " +
+                                   $"boneBytes={boneMatrixBytes!.Length}.");
+@@ -1464,6 +1474,10 @@
+             {
+                 try
+                 {
++                    RetireBuffer(ref vertexBufferOwner, ref vertexBuffer);
++                    RetireBuffer(ref copyVertexBufferOwner, ref copyVertexBuffer);
++                    RetireBuffer(ref indexBufferOwner, ref indexBuffer);
++                    RetireBuffer(ref boneStorageBufferOwner, ref boneStorageBuffer);
+                     if (alphaCutoutTextureOwner != null)
+                     {
+                         alphaCutoutTextureOwner.Dispose();
+@@ -1961,8 +1975,8 @@
+         }
+     }
+ 
+-    private static unsafe (IntPtr VertexBuffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads)
++    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue)
+     {
+         // Interleaved Freelancer FVF3 layout: position, normal, and UV.
+         ReadOnlySpan<float> vertices =
+@@ -1974,11 +1988,11 @@
+              0.7f, -0.65f, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f,
+              0.0f,  0.75f, 0.5f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f
+         ];
+-        return CreateVertexBuffer(device, uploads, vertices.ToArray());
+-    }
+-
+-    private static unsafe (IntPtr VertexBuffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads,
++        return CreateVertexBuffer(device, uploads, workQueue, vertices.ToArray());
++    }
++
++    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue,
+         float[] vertices, int strideFloats = 8)
+     {
+         if (strideFloats <= 0 || vertices.Length < strideFloats * 6 || vertices.Length % strideFloats != 0)
+@@ -2029,29 +2043,31 @@
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+             throw;
+         }
+-        return (vertexBuffer, transferBuffer);
+-    }
+-
+-    private static (IntPtr Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads, byte[] vertices, int strideBytes)
++        return (new SDL3GpuBuffer(device, vertexBuffer, workQueue,
++            SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX, byteSize), transferBuffer);
++    }
++
++    private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateVertexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, byte[] vertices, int strideBytes)
+     {
+         if (strideBytes <= 0 || vertices.Length < strideBytes * 3 || vertices.Length % strideBytes != 0)
+             throw new ArgumentException("The SDL_GPU byte vertex buffer must contain complete vertices.", nameof(vertices));
+-        return CreateUploadedBuffer(device, uploads, vertices, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
++        return CreateUploadedBuffer(device, uploads, workQueue, vertices, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_VERTEX,
+             "vertex");
+     }
+ 
+-    private static (IntPtr Buffer, IntPtr TransferBuffer) CreateStorageBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads, byte[] data)
++    private static (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateStorageBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, byte[] data)
+     {
+         if (data.Length == 0 || data.Length % 64 != 0)
+             throw new ArgumentException("The SDL_GPU bone storage buffer must contain complete 64-byte matrices.", nameof(data));
+-        return CreateUploadedBuffer(device, uploads, data, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
++        return CreateUploadedBuffer(device, uploads, workQueue, data, SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+             "bone storage");
+     }
+ 
+-    private static unsafe (IntPtr Buffer, IntPtr TransferBuffer) CreateUploadedBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads, byte[] bytes, SDL3.SDL_GPUBufferUsageFlags usage, string label)
++    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateUploadedBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, byte[] bytes,
++        SDL3.SDL_GPUBufferUsageFlags usage, string label)
+     {
+         var byteSize = checked((uint)bytes.Length);
+         var buffer = SDL3.SDL_CreateGPUBuffer(device, new SDL3.SDL_GPUBufferCreateInfo
+@@ -2095,12 +2111,12 @@
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transfer);
+             throw;
+         }
+-        return (buffer, transfer);
+-    }
+-
+-
+-    private static unsafe (IntPtr IndexBuffer, IntPtr TransferBuffer) CreateIndexBuffer(IntPtr device,
+-        SDL3GpuUploadBatch uploads, ushort[]? realIndices = null)
++        return (new SDL3GpuBuffer(device, buffer, workQueue, usage, byteSize), transfer);
++    }
++
++
++    private static unsafe (SDL3GpuBuffer Buffer, IntPtr TransferBuffer) CreateIndexBuffer(IntPtr device,
++        SDL3GpuUploadBatch uploads, SDL3GpuWorkQueue workQueue, ushort[]? realIndices = null)
+     {
+         // The unused leading index exercises firstIndex. For real meshes, vertex_offset
+         // also includes the three dummy vertices and the production mesh base vertex.
+@@ -2151,7 +2167,8 @@
+             SDL3.SDL_ReleaseGPUTransferBuffer(device, transferBuffer);
+             throw;
+         }
+-        return (indexBuffer, transferBuffer);
++        return (new SDL3GpuBuffer(device, indexBuffer, workQueue,
++            SDL3.SDL_GPUBufferUsageFlags.SDL_GPU_BUFFERUSAGE_INDEX, byteSize), transferBuffer);
+     }
+ 
+ 
+@@ -2638,6 +2655,15 @@
+         return SDL3.SDL_CreateGPUGraphicsPipeline(device, info);
+     }
+ 
++    private static void RetireBuffer(ref SDL3GpuBuffer? owner, ref IntPtr handle)
++    {
++        if (owner == null)
++            return;
++        owner.Dispose();
++        owner = null;
++        handle = IntPtr.Zero;
++    }
++
+     private static InvalidOperationException Failure(string message)
+     {
+         var error = SDL3.SDL_GetError();
+diff --git a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-window-binding-smoke-20261031.md
+@@ -27,6 +27,11 @@
+ cutout fixture uses it when that optional probe is enabled. The wrapper records
+ format, usage, dimensions, layers and mip count and retires the native handle
+ through the same queue.
++Patch 2743 adds `SDL3GpuBuffer`, retaining SDL_GPU usage flags and byte size
++with deferred ownership. The synthetic vertex and index buffers use it in the
++default smoke; the optional skinned DFM path also wraps its vertex and storage
++buffers. Transfer buffers remain staging allocations and are released after
++the queue is idle.
+ 
+ The Release client built successfully (`lancer.csproj`, 169 warnings, zero
+ errors). The synthetic `--sdl-gpu-smoke` completed on the SDL_GPU Vulkan
+@@ -56,8 +61,8 @@
+ 
+ Artifacts and identities:
+ 
+-- Release `LibreLancer.Base.dll` SHA-256: `e674957a08c3783c502c1f188d1a84feaa0214f4982477a76ec30e455fa1a807`
+-- Release `lancer.dll` SHA-256: `bb638000af5e65fc028a1195fb86a25dea6e160a01bc780cf0950a589326fda2`
++- Release `LibreLancer.Base.dll` SHA-256: `d20512dfece405b42e16c65f225c3aa382a6b1d37719e98213da8bccaaa74ada`
++- Release `lancer.dll` SHA-256: `1f8e10fdfe1dc6aa70e7a24f7ec7e7ae31b0e0858dd20c64961165f3933eaaef`
+ - SDL3 library SHA-256: `34bf2a62cb60030c184d842f0e87a49e9f1f17e680da234822a7cfbd10dac6b5`
+ - Drawable smoke output SHA-256: not captured as a file in this run
+ - Non-drawable smoke output SHA-256: not captured as a file in this run
+diff --git a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -19,7 +19,7 @@
+ | Contract group | `IRenderContext` surface | SDL_GPU work needed |
+ | --- | --- | --- |
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+-| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuTexture` records metadata and deferred ownership for synthetic probe textures; `SDL3GpuOwnedResource` does the same for a sampler. Typed buffer wrappers, DDS-backed texture coverage, format/usage mapping and render-target allocation remain. |
++| Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` record usage/format, dimensions and deferred ownership for probe resources; the smoke covers synthetic vertex/index and texture uploads. DDS-backed typed textures, uniform buffers, render targets and public backend interfaces remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | State cache and immutable SDL_GPU pipeline selection; validate unsupported combinations explicitly. |
+ | Commands | clear, barriers, draw with/without vertex buffers, readback | Frame command-buffer owner, pass boundaries, bindings, indexed/non-indexed draws, resolve/copy and presentation. The probe currently records only its own fixed diagnostic sequence. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+@@ -30,10 +30,10 @@
+ 1. Add an explicit backend selection/factory in `SDL3Game` while retaining the
+    current OpenGL default; initialize and shut down one owned SDL_GPU device and
+    swapchain without yet routing game draws through it.
+-2. Complete typed resource wrappers: cover buffers and DDS-backed textures,
+-   then route their creation/destruction through the validated upload batch and
+-   deferred-retirement queue. Current wrappers are verified only by the
+-   diagnostic path.
++2. Complete typed resource wrappers for DDS textures, uniform/storage buffers
++   and render targets, then route all creation/destruction through the validated
++   upload batch and deferred-retirement queue. Current wrappers are verified
++   only by the diagnostic path.
+ 3. Implement shader binding, pipeline/state translation, render-pass recording
+    and draw commands behind `IRenderContext`.
+ 4. Add render-target resolve, readback, resize and presentation; then run the
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -699,13 +699,15 @@
+    Patch 2742 ergänzt `SDL3GpuTexture` mit Format-/Nutzungsmetadaten; die Probe
+    führt synthetische RGBA8- und BC5-Texturen über diesen Wrapper und reiht ihre
+    Freigabe hinter dem letzten GPU-Gebrauch ein.
++   Patch 2743 ergänzt `SDL3GpuBuffer` mit Nutzungsflags, Byte-Größe und Fence-
++   Freigabe für Vertex-, Index- und optionalen DFM-Storage-Buffer.
+    Der Smoke bestätigt, dass dieser verzögerte Freigabe-Callback vor dem
+    Ressourcenabbau ausgeführt wird. Ein verborgenes Fenster mit nicht drawable
+    Swapchain wurde geprüft; der Frame wird ohne Draw abgebrochen. Ein echtes
+    OS-Minimierungsereignis, die Integration in den Live-Client und ein
+    vollständiger GPU-Kommandopfad sind weiterhin offen.
+-   Upload-Batch, Fence-Warteschlange und Fixture-Texturwrapper sind Diagnosepfade,
+-   noch keine allgemeinen Renderer-Ressourcenverwalter. Als nächstes kommt eine optionale
++   Upload-Batch, Fence-Warteschlange und Buffer-/Fixture-Texturwrapper sind
++   Diagnosepfade, noch keine allgemeinen Renderer-Ressourcenverwalter. Als nächstes kommt eine optionale
+    Backend-Auswahl in `SDL3Game` mit eigenem SDL_GPU-Device-/Fensterlebenszyklus;
+    danach werden Ressourcen und Pipeline-/Pass-Abbildung in den Live-Client
+    integriert. Die Schnittstellenlücken sind im
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 579 Client entries, five Protocol patches and two
++The active series contains 580 Client entries, five Protocol patches and two
+ native patches. Client patches 2500–2660 are consolidated into eight source
+ bundles, followed by a small overlay reconciliation patch and focused chat follow-ups. Each file belongs to one functional bundle; the combined output
+ preserves the integration, upstream compatibility fixes, tests and project
+@@ -677,3 +677,4 @@
+ | 2740 | Defer SDL_GPU resource retirement until queue fences complete |
+ | 2741 | Own SDL_GPU resource handles until their retirement fences complete |
+ | 2742 | Track SDL_GPU texture metadata and defer fixture texture release |
++| 2743 | Own typed SDL_GPU buffers through their queue completion fences |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -585,3 +585,4 @@
+ client 2740-defer-sdl-gpu-resource-retirement.patch
+ client 2741-own-sdl-gpu-resource-handles.patch
+ client 2742-track-sdl-gpu-texture-resources.patch
++client 2743-own-sdl-gpu-buffers.patch

@@ -341,8 +341,7 @@ namespace LibreLancer.Missions
                 sol.Position,
                 sol.Orientation,
                 sol.IdsName,
-                sol.Base,
-                Player.Game.GameData.Items.GetPilot(sol.Pilot!)
+                sol.Base
             );
 
             if (obj.TryGetComponent<SDestroyableComponent>(out var dstComp))

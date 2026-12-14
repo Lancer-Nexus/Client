@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Numerics;
 using ImGuiNET;
+using LibreLancer;
 using LibreLancer.Dialogs;
 using LibreLancer.ImUI;
 
@@ -41,7 +42,7 @@ public class TextDisplayWindow
         ImGui.SameLine();
         if (ImGui.Button("Save"))
         {
-            FileDialog.Save(x => File.WriteAllText(x, Text), TextFilter);
+            FileDialog.Save(x => SDLIOStream.WriteAllText(x, Text), TextFilter);
         }
         ImGui.PushItemWidth(-1);
         ImGui.PushFont(ImGuiHelper.SystemMonospace, 0);

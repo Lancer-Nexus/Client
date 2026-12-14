@@ -23,8 +23,13 @@ public class CndNpcSystemEnter : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("System", undoBuffer, () => ref Data.System);
-        Controls.InputStringList("Ships", undoBuffer, Data.Ships);
+        if (Controls.BeginEditorTable("OnNPCSystemEnterFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("System", undoBuffer, () => ref Data.System, gameData.SystemsByName);
+            nodePopups.StringComboList("Ships", undoBuffer, Data.Ships, lookups.Ships);
+
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

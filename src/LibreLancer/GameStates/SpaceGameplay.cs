@@ -1,4 +1,4 @@
-// MIT License - Copyright (c) Callum McGing
+﻿// MIT License - Copyright (c) Callum McGing
 // This file is subject to the terms and conditions defined in
 // LICENSE, which is part of this source code package
 
@@ -13,6 +13,7 @@ using LibreLancer.Data.GameData.Items;
 using LibreLancer.Data.GameData.World;
 using LibreLancer.Data.Schema;
 using LibreLancer.Data.Schema.Solar;
+using LibreLancer.Fx;
 using LibreLancer.Graphics;
 using LibreLancer.Input;
 using LibreLancer.Interface;
@@ -26,12 +27,19 @@ using LibreLancer.Thn;
 using AnmScript = LibreLancer.Utf.Anm.Script;
 using LibreLancer.World;
 using LibreLancer.World.Components;
+using LibreLancer.World.Equipments;
 using WattleScript.Interpreter;
 
 namespace LibreLancer
 {
     public partial class SpaceGameplay : GameState
     {
+        private sealed record PendingJumpRingEffect(
+            double StartTime,
+            GameObject Gate,
+            ResolvedFx Effect,
+            Hardpoint Hardpoint);
+
         private StarSystem sys;
         public GameWorld world = null!;
         public FreelancerGame FlGame => Game;
@@ -42,7 +50,6 @@ namespace LibreLancer
         private ShipSteeringComponent steering = null!;
         private ShipInputComponent shipInput = null!;
         private WeaponControlComponent weapons = null!;
-        private PowerCoreComponent powerCore = null!;
         private CHealthComponent playerHealth = null!;
         public DirectiveRunnerComponent Directives = null!;
         public SelectedTargetComponent Selection = null!;
@@ -67,8 +74,47 @@ namespace LibreLancer
         private CGameSession session;
         private CPlayerCargoComponent cargo = null!;
         private bool loading = true;
+        private enum EnvironmentalWarningState
+        {
+            Clear,
+            Atmosphere,
+            Radiation,
+            SunCorona
+        }
+        private EnvironmentalWarningState environmentalWarningState;
+        private bool environmentalWarningInitialized;
+        private bool environmentalInAtmosphere;
+        private bool atmosphereBurnActive;
+        private AttachedEffect? atmosphereBurnEffect;
         private LoadingScreen? loader;
+        public bool IsReadyForSpaceFrameCapture => !loading && player != null && Thn is not { Running: true };
         private readonly List<ParticleEffectRenderer> transientShipEffects = [];
+        private ParticleEffectRenderer? previousSpaceDustRenderer;
+        private ParticleEffectRenderer? currentSpaceDustRenderer;
+        private string? currentSpaceDustName;
+        private int previousSpaceDustMaxParticles;
+        private int currentSpaceDustMaxParticles;
+        private ParticleEffectRenderer? systemSpaceDustRenderer;
+        private string? systemSpaceDustName;
+
+        private sealed class SpaceDustEffectRenderer(ParticleEffect? effect, Func<ICamera> getCamera)
+            : ParticleEffectRenderer(effect)
+        {
+            public override void Update(double time, Transform3D parentTransform)
+            {
+                var camera = getCamera();
+                if (Matrix4x4.Invert(camera.View, out var cameraTransform))
+                    parentTransform = Transform3D.FromMatrix(cameraTransform);
+                base.Update(time, parentTransform);
+            }
+        }
+        private SoundInstance? jumpTunnelSound;
+        private double jumpTunnelSoundRemaining;
+        private bool jumpTunnelStarted;
+        private GateTunnelRenderer? gateTunnelRenderer;
+        private double jumpSequenceElapsed;
+        private readonly List<PendingJumpRingEffect> pendingJumpRingEffects = [];
+        private readonly List<(GameObject Gate, ParticleEffectRenderer Renderer)> activeJumpRingEffects = [];
         private TradelaneEquipment? activeTradelaneEquipment;
         private ParticleEffectRenderer? tradelaneTravelRenderer;
         private SoundInstance? tradelaneTravelSound;
@@ -90,7 +136,6 @@ namespace LibreLancer
         public bool RtcMusic = false;
         public bool RtcMusicOneShot = false;
         private bool musicTriggered = false;
-        private ScannerComponent? scanner;
         private Vector3 tractorOrigin;
         private bool canTractorAny;
         private bool canTractorAll;
@@ -102,6 +147,11 @@ namespace LibreLancer
         private GameObject? userWaypoint;
         private int userWaypointCounter;
         private const float WaypointSelectionStartSize = 52f;
+        private const float ShipPickHalfSize = 12f;
+        private const float LootPickHalfSize = 10f;
+        private const float WaypointPickHalfSize = WaypointSelectionStartSize / 2f;
+        private const float SolarPickHalfSize = 24f;
+        private bool showPickRects = false;
         private const float WaypointSelectionEndSize = 150f;
         private const double WaypointSelectionAnimationDuration = 0.18;
         private int selectedWaypointAnimationObject;
@@ -109,6 +159,227 @@ namespace LibreLancer
         private double bestPathRecheckTimer;
         private TargetShipWireframe targetWireframe = new();
         private double accum = 0;
+        // Avoid a catch-up spiral when a fixed world tick takes longer than its time budget.
+        private const int MaxFixedUpdatesPerFrame = 1;
+        private double nextSimulationOverloadWarning;
+
+        private EnvironmentalWarningState GetEnvironmentalWarningState(out bool inAtmosphere)
+        {
+            var position = player.Transform.Position;
+            inAtmosphere = world.InAtmosphere(position);
+            var hasDamage = false;
+            var inSunDeathZone = false;
+            world.Zones?.ZonesAtPosition(position, zone =>
+            {
+                if (zone.Damage <= 0)
+                    return;
+                hasDamage = true;
+                if (zone.Nickname.Contains("sun", StringComparison.OrdinalIgnoreCase) &&
+                    zone.Nickname.Contains("death", StringComparison.OrdinalIgnoreCase))
+                    inSunDeathZone = true;
+            });
+
+            if (inSunDeathZone)
+                return EnvironmentalWarningState.SunCorona;
+            if (inAtmosphere)
+                return EnvironmentalWarningState.Atmosphere;
+            return hasDamage ? EnvironmentalWarningState.Radiation : EnvironmentalWarningState.Clear;
+        }
+
+        private void UpdateEnvironmentalWarnings()
+        {
+            var current = GetEnvironmentalWarningState(out var inAtmosphere);
+            if (!environmentalWarningInitialized)
+            {
+                environmentalWarningState = current;
+                environmentalInAtmosphere = inAtmosphere;
+                environmentalWarningInitialized = true;
+                return;
+            }
+
+            if (environmentalWarningState == current)
+            {
+                environmentalInAtmosphere = inAtmosphere;
+                return;
+            }
+
+            environmentalWarningState = current;
+            var voiceLine = current switch
+            {
+                EnvironmentalWarningState.Atmosphere when !environmentalInAtmosphere =>
+                    VoiceLines.NnVoice.EnteringAtmosphere,
+                EnvironmentalWarningState.Radiation => VoiceLines.NnVoice.RadiationDamageDetected,
+                EnvironmentalWarningState.SunCorona => VoiceLines.NnVoice.EnteringSunCorona,
+                _ => 0U
+            };
+            environmentalInAtmosphere = inAtmosphere;
+            if (voiceLine != 0)
+                Game.Sound.PlayVoiceLine(VoiceLines.NnVoiceName, voiceLine);
+        }
+
+        private void UpdateAtmosphereBurn()
+        {
+            var inside = world.InAtmosphere(player.Transform.Position);
+            if (inside)
+            {
+                if (atmosphereBurnActive)
+                    return;
+
+                var effect = Game.GameData.Items.Effects.Get("atmosphere_burn");
+                if (effect == null)
+                    return;
+
+                Game.Sound.LoadSound(effect.Sound?.Nickname);
+                var attachedEffect = new AttachedEffect(player, null,
+                    new EffectEquipment { Effect = effect }, EquipmentType.LocalPlayer,
+                    Game.ResourceManager, Game.Sound);
+                player.AddChild(attachedEffect);
+                atmosphereBurnEffect = attachedEffect;
+                atmosphereBurnActive = true;
+            }
+            else
+            {
+                atmosphereBurnActive = false;
+                if (atmosphereBurnEffect != null)
+                {
+                    player.RemoveChild(atmosphereBurnEffect);
+                    atmosphereBurnEffect.OnRemoved();
+                    atmosphereBurnEffect = null;
+                }
+            }
+        }
+
+        private static float GetSpaceDustZoneWeight(Zone zone, Vector3 position)
+        {
+            if (zone.Shape is not (ShapeKind.Sphere or ShapeKind.Ellipsoid))
+                return 1f;
+
+            // Retail returns a spatial zone weight. Until its exact edge formula is recovered,
+            // use edge_fraction as a linear fade band at the outer edge of these zone shapes.
+            var edgeFraction = zone.EdgeFraction;
+            if (!float.IsFinite(edgeFraction) || edgeFraction <= 0)
+                return 1f;
+
+            var normalizedDistance = zone.ScaledDistance(position);
+            if (!float.IsFinite(normalizedDistance))
+                return 1f;
+
+            edgeFraction = Math.Clamp(edgeFraction, 0f, 1f);
+            var fadeStart = 1f - edgeFraction;
+            var fade = Math.Clamp((normalizedDistance - fadeStart) / edgeFraction, 0f, 1f);
+            return 1f - fade;
+        }
+
+        private ParticleEffectRenderer? CreateSpaceDustRenderer(string? effectName)
+        {
+            if (string.IsNullOrWhiteSpace(effectName) ||
+                Game.GameData.Items.Effects.Get(effectName) is not { } effect)
+                return null;
+
+            var particle = effect.GetEffect(Game.ResourceManager);
+            if (particle == null)
+                return null;
+
+            var renderer = new SpaceDustEffectRenderer(particle, GetCurrentCamera);
+            player.ExtraRenderers.Add(renderer);
+            return renderer;
+        }
+
+        private void RemoveSpaceDustRenderer(ParticleEffectRenderer? renderer)
+        {
+            if (renderer != null)
+                player?.ExtraRenderers.Remove(renderer);
+        }
+
+        private void UpdateSpaceDust()
+        {
+            if (player == null)
+                return;
+
+            var dustDetail = Math.Clamp(Game.Config.Settings.SpaceDustDetail, 0f, 1f);
+            if (dustDetail <= 0.75f)
+            {
+                RemoveSpaceDustRenderer(previousSpaceDustRenderer);
+                RemoveSpaceDustRenderer(currentSpaceDustRenderer);
+                previousSpaceDustRenderer = null;
+                currentSpaceDustRenderer = null;
+                currentSpaceDustName = null;
+                previousSpaceDustMaxParticles = 0;
+                currentSpaceDustMaxParticles = 0;
+
+                var disabledSystemEffect = sys.Spacedust;
+                if (!StringComparer.OrdinalIgnoreCase.Equals(systemSpaceDustName, disabledSystemEffect))
+                {
+                    RemoveSpaceDustRenderer(systemSpaceDustRenderer);
+                    systemSpaceDustRenderer = CreateSpaceDustRenderer(disabledSystemEffect);
+                    systemSpaceDustName = disabledSystemEffect;
+                }
+                if (systemSpaceDustRenderer != null)
+                    systemSpaceDustRenderer.SParam =
+                        GameSettings.GetSpaceDustSystemParticleCount(dustDetail) * 0.002f;
+                return;
+            }
+
+            var position = GetCurrentCamera().Position;
+            Zone? dustZone = null;
+            if (world?.Zones is { } zones)
+            {
+                zones.ZonesAtPosition(position, zone =>
+                {
+                    if (string.IsNullOrWhiteSpace(zone.Spacedust))
+                        return;
+
+                    if (dustZone == null || zone.Sort > dustZone.Sort)
+                        dustZone = zone;
+                });
+            }
+
+            var effectName = dustZone?.Spacedust;
+            var maxParticles = Math.Max(0, dustZone?.SpacedustMaxParticles ?? 0);
+            var zoneWeight = dustZone == null ? 1f : GetSpaceDustZoneWeight(dustZone, position);
+
+            if (!StringComparer.OrdinalIgnoreCase.Equals(currentSpaceDustName, effectName))
+            {
+                RemoveSpaceDustRenderer(previousSpaceDustRenderer);
+                previousSpaceDustRenderer = currentSpaceDustRenderer;
+                previousSpaceDustMaxParticles = currentSpaceDustMaxParticles;
+                currentSpaceDustName = effectName;
+                currentSpaceDustMaxParticles = maxParticles;
+                currentSpaceDustRenderer = CreateSpaceDustRenderer(effectName);
+            }
+            else
+            {
+                currentSpaceDustMaxParticles = maxParticles;
+            }
+
+            if (previousSpaceDustRenderer != null)
+            {
+                previousSpaceDustRenderer.SParam = previousSpaceDustMaxParticles * 0.002f * (1f - zoneWeight);
+                if (previousSpaceDustRenderer.SParam <= 1e-5f)
+                {
+                    RemoveSpaceDustRenderer(previousSpaceDustRenderer);
+                    previousSpaceDustRenderer = null;
+                    previousSpaceDustMaxParticles = 0;
+                }
+            }
+
+            if (currentSpaceDustRenderer != null)
+                currentSpaceDustRenderer.SParam = currentSpaceDustMaxParticles * 0.002f * zoneWeight;
+
+            // Retail updates the system-level effect independently of the active
+            // property-filtered zone effect; both can be visible at once.
+            var systemEffectName = sys.Spacedust;
+            if (!StringComparer.OrdinalIgnoreCase.Equals(systemSpaceDustName, systemEffectName))
+            {
+                RemoveSpaceDustRenderer(systemSpaceDustRenderer);
+                systemSpaceDustRenderer = CreateSpaceDustRenderer(systemEffectName);
+                systemSpaceDustName = systemEffectName;
+            }
+
+            if (systemSpaceDustRenderer != null)
+                systemSpaceDustRenderer.SParam =
+                    GameSettings.GetSpaceDustSystemParticleCount(dustDetail) * 0.002f;
+        }
 
         public bool Dead = false;
         private readonly MouseTargetingGesture mouseTargeting = new();
@@ -172,7 +443,7 @@ namespace LibreLancer
             player.AddComponent(Directives);
 
             FLLog.Debug("Client", $"Spawning self with rotation {session.PlayerOrientation}");
-            player.SetLocalTransform(new Transform3D(session.PlayerPosition, session.PlayerOrientation));
+            player.SetTransform(new Transform3D(session.PlayerPosition, session.PlayerOrientation));
             playerHealth = new CHealthComponent(player)
             {
                 MaxHealth = session.PlayerShip.Hitpoints,
@@ -188,7 +459,8 @@ namespace LibreLancer
                 FLLog.Error("Ship", "Mass < 0");
             }
 
-            foreach (var equipment in session.Items.Where(x => !string.IsNullOrEmpty(x.Hardpoint)))
+            foreach (var equipment in session.Items.Where(x =>
+                         !string.IsNullOrEmpty(x.Hardpoint) || x.Equipment is PowerEquipment))
             {
                 EquipmentObjectManager.InstantiateEquipment(player, Game.ResourceManager, Game.Sound,
                     EquipmentType.LocalPlayer, equipment.Hardpoint, equipment.Equipment!);
@@ -199,9 +471,15 @@ namespace LibreLancer
                 player.DisableCmpPart(part, null, Game.ResourceManager, out _);
             }
 
-            if (!player.TryGetComponent(out powerCore!))
+            player.ResolveReferences();
+
+            if (player.CoreEquipment.Power == null)
             {
-                throw new Exception("Player launched without a powercore equipped!");
+                var receivedEquipment = string.Join(", ", session.Items.Select(x =>
+                    $"{x.Equipment?.Nickname ?? "<unresolved>"}@{x.Hardpoint ?? "<none>"}:{x.Equipment?.GetType().Name ?? "<unresolved>"}"));
+                FLLog.Error("Client", $"No powercore component after mounting player equipment. Ship: {session.PlayerShip.Nickname}; received equipment: {receivedEquipment}");
+                session.QuitToMenu();
+                return;
             }
 
             _chaseCamera = new ChaseCamera(Game.RenderContext.CurrentViewport, Game.GameData.Items.Ini.Cameras);
@@ -212,7 +490,7 @@ namespace LibreLancer
                 };
 
             _chaseCamera.ChasePosition = session.PlayerPosition;
-            _chaseCamera.ChaseOrientation = Matrix4x4.CreateFromQuaternion(player.LocalTransform.Orientation);
+            _chaseCamera.ChaseOrientation = Matrix4x4.CreateFromQuaternion(player.Transform.Orientation);
             var offset = session.PlayerShip.ChaseOffset;
 
             _chaseCamera.DesiredPositionOffset = offset;
@@ -240,11 +518,12 @@ namespace LibreLancer
             sysrender.ZOverride = true; // Draw all with regular Z
             world = new GameWorld(sysrender, Game.Sound, Game.ResourceManager, () => session.WorldTime);
             // Game.GameData.PreloadObjects(session.Preloads);
-            world.LoadSystem(sys, Game.ResourceManager, Game.Sound, false);
+            world.LoadSystem(sys, Game.ResourceManager, Game.Sound);
             session.WorldReady();
             world.AddObject(player);
             player.Register(world);
             world.Projectiles.Player = player; // For sending projectile spawns over the network
+            StartJumpArrival();
             RefreshActiveUserWaypoint(false);
             UpdateObjectiveRoute();
             cur_arrow = Game.ResourceManager.GetCursor("arrow")!;
@@ -264,10 +543,18 @@ namespace LibreLancer
                 systemAnnouncementDelay = 5;
             GC.Collect();
             updateStartDelay = 3;
+            if (Game.PauseAfterSpaceLoad && !session.Multiplayer && !Game.DeterministicSpaceFrameCapture)
+            {
+                paused = true;
+                session.Pause();
+                FLLog.Info("Game", "Paused standalone simulation after space load");
+            }
         }
 
         public override void OnSettingsChanged() =>
             sysrender.Settings = Game.Config.Settings;
+
+        public string ShadowMapStatus => sysrender.ShadowMapStatus;
 
         private bool CanRecharge()
         {
@@ -278,14 +565,14 @@ namespace LibreLancer
                 return false;
             }
 
-            var shield = player.GetFirstChildComponent<CShieldComponent>();
+            var shield = player.CoreEquipment.Shield;
 
             if (shield == null)
             {
                 return false;
             }
 
-            if (shield.Equip.Def.MaxCapacity - shield.Health < 100)
+            if (shield.Equipment.Def.MaxCapacity - shield.ShieldHealth < 100)
             {
                 return false;
             }
@@ -462,7 +749,7 @@ namespace LibreLancer
 
             private Contact GetContact(GameObject obj)
             {
-                var distance = Vector3.Distance(playerPos, obj.WorldTransform.Position);
+                var distance = Vector3.Distance(playerPos, obj.Transform.Position);
                 var name = obj.Name?.GetName(game.Game.GameData, playerPos);
 
                 ContactIcon icon = ContactIcon.WeaponPlatform;
@@ -565,12 +852,8 @@ namespace LibreLancer
 
             void UpdateList()
             {
-                playerPos = game.player.WorldTransform.Position;
-                Contacts = game.world.Objects.Where(x => x != game.player &&
-                                                         x.Kind is GameObjectKind.Ship or GameObjectKind.Solar
-                                                             or GameObjectKind.Waypoint or GameObjectKind.Loot &&
-                                                         !string.IsNullOrWhiteSpace(x.Name?.GetName(game.Game.GameData,
-                                                             Vector3.Zero)))
+                playerPos = game.player.Transform.Position;
+                Contacts = game.world.Objects.Where(game.IsContact)
                     .Where(contactFilter)
                     .Select(GetContact)
                     .OrderBy(x => x.Distance).ToArray();
@@ -691,9 +974,36 @@ namespace LibreLancer
             foreach (var effect in transientShipEffects)
                 player?.ExtraRenderers.Remove(effect);
             transientShipEffects.Clear();
+            RemoveSpaceDustRenderer(previousSpaceDustRenderer);
+            RemoveSpaceDustRenderer(currentSpaceDustRenderer);
+            previousSpaceDustRenderer = null;
+            currentSpaceDustRenderer = null;
+            StopAtmosphereBurn();
+            if (gateTunnelRenderer != null)
+            {
+                player?.ExtraRenderers.Remove(gateTunnelRenderer);
+                gateTunnelRenderer.Dispose();
+                gateTunnelRenderer = null;
+            }
+            jumpTunnelSound?.Stop();
+            jumpTunnelSound = null;
+            foreach (var (gate, renderer) in activeJumpRingEffects)
+                gate.ExtraRenderers.Remove(renderer);
+            activeJumpRingEffects.Clear();
+            pendingJumpRingEffects.Clear();
             StopTradelaneEffects(null);
             sysrender?.Dispose();
             world?.Dispose();
+        }
+
+        private void StopAtmosphereBurn()
+        {
+            atmosphereBurnActive = false;
+            if (atmosphereBurnEffect == null)
+                return;
+            player?.RemoveChild(atmosphereBurnEffect);
+            atmosphereBurnEffect.OnRemoved();
+            atmosphereBurnEffect = null;
         }
 
         private (ParticleEffectRenderer? Renderer, SoundInstance? Sound)
@@ -711,6 +1021,8 @@ namespace LibreLancer
                 : new ParticleEffectRenderer(particle);
             if (renderer != null)
             {
+                renderer.SetEffectLight(effect.DynamicLightAnimation, effect.LightRadius,
+                    effect.LightTimeScale);
                 player.ExtraRenderers.Add(renderer);
             }
 
@@ -731,11 +1043,170 @@ namespace LibreLancer
                 transientShipEffects.Add(attached.Renderer);
         }
 
+        public void StartJumpTunnel(string targetSystem)
+        {
+            if (jumpTunnelStarted || player == null || world == null || !Game.Config.Settings.RenderJumpGateEffects)
+                return;
+            jumpTunnelStarted = true;
+
+            var sourceGate = world.Objects
+                .Where(x => x.SystemObject?.Dock is { Kind: DockKinds.Jump, Target: not null } dock &&
+                            dock.Target.Equals(targetSystem, StringComparison.OrdinalIgnoreCase) &&
+                            x.SystemObject.JumpEffectData != null)
+                .OrderBy(x => Vector3.DistanceSquared(x.Transform.Position, player.Transform.Position))
+                .FirstOrDefault();
+            var jumpEffect = sourceGate?.SystemObject?.JumpEffectData;
+            if (sourceGate == null || jumpEffect == null)
+            {
+                FLLog.Debug("Jump", $"No configured jump effect profile for destination {targetSystem}");
+                return;
+            }
+
+            session.SetPendingJumpArrival(session.PlayerSystem, targetSystem, jumpEffect,
+                sourceGate.SystemObject.GateTunnelData);
+            jumpSequenceElapsed = 0;
+            ScheduleJumpRingEffects(sourceGate, jumpEffect);
+            StartGateTunnelRenderer(sourceGate.SystemObject.GateTunnelData, jumpEffect, outbound: true);
+            var tunnelEffectName = jumpEffect?.JumpTunnelEffect;
+            if (tunnelEffectName == null)
+            {
+                FLLog.Debug("Jump", $"No configured jump tunnel interior effect for destination {targetSystem}");
+                return;
+            }
+
+            var effect = Game.GameData.Items.Effects.Get(tunnelEffectName);
+            if (effect == null)
+            {
+                FLLog.Warning("Jump", $"Jump tunnel effect '{tunnelEffectName}' was not found");
+                return;
+            }
+
+            var attached = AttachShipEffect(effect, loopSound: true);
+            if (attached.Renderer != null)
+                transientShipEffects.Add(attached.Renderer);
+            jumpTunnelSound = attached.Sound;
+            jumpTunnelSoundRemaining = Math.Max(0.1,
+                jumpEffect!.JumpOutTime + jumpEffect.JumpOutTunnelTime);
+        }
+
+        private void StartGateTunnelRenderer(LibreLancer.Data.Schema.Effects.GateTunnel? tunnel,
+            LibreLancer.Data.Schema.Effects.JumpGateEffect profile, bool outbound)
+        {
+            if (tunnel == null || player == null || !Game.Config.Settings.RenderJumpGateEffects)
+                return;
+            if (gateTunnelRenderer != null)
+            {
+                player.ExtraRenderers.Remove(gateTunnelRenderer);
+                gateTunnelRenderer.Dispose();
+            }
+            var fadeIn = outbound ? profile.JumpOutTime : 0.25;
+            var fadeOut = outbound ? 0.5 : profile.JumpInTime;
+            var duration = outbound
+                ? profile.JumpOutTime + profile.JumpOutTunnelTime
+                : profile.JumpInTunnelTime + profile.JumpInTime;
+            gateTunnelRenderer = new GateTunnelRenderer(Game.RenderContext, Game.ResourceManager,
+                tunnel, duration, fadeIn, fadeOut);
+            player.ExtraRenderers.Add(gateTunnelRenderer);
+        }
+
+        private void StartJumpArrival()
+        {
+            if (!session.TryConsumeJumpArrival(session.PlayerSystem, out var sourceSystem,
+                    out var storedProfile, out var storedTunnel))
+                return;
+
+            var arrivalGate = world.Objects
+                .Where(x => x.SystemObject?.Dock is { Kind: DockKinds.Jump, Target: not null } dock &&
+                            dock.Target.Equals(sourceSystem, StringComparison.OrdinalIgnoreCase) &&
+                            x.SystemObject.JumpEffectData != null)
+                .OrderBy(x => Vector3.DistanceSquared(x.Transform.Position, player.Transform.Position))
+                .FirstOrDefault();
+            var profile = arrivalGate?.SystemObject?.JumpEffectData ?? storedProfile;
+            var tunnel = arrivalGate?.SystemObject?.GateTunnelData ?? storedTunnel;
+            if (profile == null)
+                return;
+
+            jumpSequenceElapsed = 0;
+            if (arrivalGate != null && Game.Config.Settings.RenderJumpGateEffects)
+                ScheduleJumpRingEffects(arrivalGate, profile);
+            StartGateTunnelRenderer(tunnel, profile, outbound: false);
+            if (profile.JumpTunnelEffect is { } effectName &&
+                Game.GameData.Items.Effects.Get(effectName) is { } effect)
+            {
+                var attached = AttachShipEffect(effect, loopSound: true);
+                if (attached.Renderer != null)
+                    transientShipEffects.Add(attached.Renderer);
+                jumpTunnelSound = attached.Sound;
+                jumpTunnelSoundRemaining = Math.Max(0.1, profile.JumpInTunnelTime + profile.JumpInTime);
+            }
+        }
+
+        private void ScheduleJumpRingEffects(GameObject gate, LibreLancer.Data.Schema.Effects.JumpGateEffect profile)
+        {
+            var effects = profile.GlowRingEffects ?? Array.Empty<string>();
+            var hardpoints = profile.GlowRingHardpoints ?? Array.Empty<string>();
+            if (effects.Length != hardpoints.Length)
+                FLLog.Warning("Jump", $"Jump gate profile '{profile.Nickname}' has {effects.Length} ring effects but {hardpoints.Length} hardpoints");
+            if (profile.GlowCreateTimes != null && profile.GlowCreateTimes.Length != effects.Length)
+                FLLog.Warning("Jump", $"Jump gate profile '{profile.Nickname}' has {profile.GlowCreateTimes.Length} ring times for {effects.Length} effects");
+            var count = Math.Min(effects.Length, hardpoints.Length);
+            for (var i = 0; i < count; i++)
+            {
+                var effect = Game.GameData.Items.Effects.Get(effects[i]);
+                if (effect == null)
+                {
+                    FLLog.Warning("Jump", $"Jump gate ring effect '{effects[i]}' was not found");
+                    continue;
+                }
+
+                var hardpoint = gate.GetHardpoint(hardpoints[i]);
+                if (hardpoint == null)
+                {
+                    FLLog.Warning("Jump", $"Jump gate hardpoint '{hardpoints[i]}' was not found on {gate.Nickname}");
+                    continue;
+                }
+
+                var configuredTime = profile.GlowCreateTimes != null && i < profile.GlowCreateTimes.Length
+                    ? profile.GlowCreateTimes[i]
+                    : 0f;
+                var startTime = float.IsFinite(configuredTime) ? Math.Max(0, configuredTime) : 0;
+                pendingJumpRingEffects.Add(new PendingJumpRingEffect(startTime, gate, effect, hardpoint));
+            }
+
+            pendingJumpRingEffects.Sort((a, b) => a.StartTime.CompareTo(b.StartTime));
+        }
+
+        private void StartPendingJumpRingEffects(double delta)
+        {
+            jumpSequenceElapsed += delta;
+            while (pendingJumpRingEffects.Count > 0 &&
+                   pendingJumpRingEffects[0].StartTime <= jumpSequenceElapsed)
+            {
+                var pending = pendingJumpRingEffects[0];
+                pendingJumpRingEffects.RemoveAt(0);
+                var particles = pending.Effect.GetEffect(Game.ResourceManager);
+                if (particles == null)
+                    continue;
+
+                var renderer = new ParticleEffectRenderer(particles) { Attachment = pending.Hardpoint };
+                renderer.SetEffectLight(pending.Effect.DynamicLightAnimation,
+                    pending.Effect.LightRadius, pending.Effect.LightTimeScale);
+                pending.Gate.ExtraRenderers.Add(renderer);
+                activeJumpRingEffects.Add((pending.Gate, renderer));
+                if (pending.Effect.Sound != null)
+                {
+                    var sound = Game.Sound.GetInstance(pending.Effect.Sound.Nickname, 0, -1, -1,
+                        pending.Gate.Transform.Position);
+                    sound?.Play();
+                }
+            }
+        }
+
         private TradelaneEquipment? GetTradelaneEquipment(ObjNetId ring)
         {
             var obj = world.GetObject(ring);
-            if (obj?.TryGetComponent<CTradelaneComponent>(out var lane) ?? false)
-                return lane.Def;
+            if (obj?.TryFindEquipment<Tradelane>(out var lane) ?? false)
+                return lane.Equipment;
 
             var fromLoadout = obj?.SystemObject?.Loadout?.Items
                 .Select(x => x.Equipment)
@@ -760,8 +1231,27 @@ namespace LibreLancer
                 AttachTransientShipEffect(endEffect);
         }
 
-        private void UpdateTransientShipEffects()
+        private void UpdateTransientShipEffects(double delta)
         {
+            if (gateTunnelRenderer != null &&
+                (!Game.Config.Settings.RenderJumpGateEffects || gateTunnelRenderer.Finished))
+            {
+                player?.ExtraRenderers.Remove(gateTunnelRenderer);
+                gateTunnelRenderer.Dispose();
+                gateTunnelRenderer = null;
+            }
+
+            StartPendingJumpRingEffects(delta);
+            if (jumpTunnelSound != null)
+            {
+                jumpTunnelSoundRemaining -= delta;
+                if (jumpTunnelSoundRemaining <= 0)
+                {
+                    jumpTunnelSound.Stop();
+                    jumpTunnelSound = null;
+                }
+            }
+
             for (var i = transientShipEffects.Count - 1; i >= 0; i--)
             {
                 if (!transientShipEffects[i].Finished)
@@ -769,10 +1259,34 @@ namespace LibreLancer
                 player.ExtraRenderers.Remove(transientShipEffects[i]);
                 transientShipEffects.RemoveAt(i);
             }
+
+            for (var i = activeJumpRingEffects.Count - 1; i >= 0; i--)
+            {
+                var (gate, renderer) = activeJumpRingEffects[i];
+                if (!renderer.Finished)
+                    continue;
+                gate.ExtraRenderers.Remove(renderer);
+                activeJumpRingEffects.RemoveAt(i);
+            }
         }
 
         private void Keyboard_KeyDown(KeyEventArgs e)
         {
+            if (e.Key == Keys.F9 && Game.Debug.TryStartManualProfileCapture(paused))
+                return;
+
+            var armedProfileCapture = Game.Config.Settings.RenderProfileCapture &&
+                                      Game.Config.Settings.RenderProfileCaptureManualStart;
+            if (armedProfileCapture && e.Key == Keys.F1 && !pausemenu)
+            {
+                pausemenu = true;
+                if (!session.Multiplayer)
+                    paused = true;
+                session.Pause();
+                ui.Event("Pause");
+                return;
+            }
+
             if (ui.KeyboardGrabbed)
             {
                 ui.OnKeyDown(e.Key, (e.Modifiers & KeyModifiers.Control) != 0);
@@ -883,16 +1397,17 @@ namespace LibreLancer
         {
             accum += delta;
             double updateInterval = 1 / 60.0 * session.AdjustedInterval;
+            var fixedUpdates = 0;
 
-            while (accum >= updateInterval)
+            while (accum >= updateInterval && fixedUpdates < MaxFixedUpdatesPerFrame)
             {
                 accum -= updateInterval;
+                fixedUpdates++;
                 double FixedDelta = 1 / 60.0;
 
                 world.Update(paused ? 0 : FixedDelta);
-                UpdateTransientShipEffects();
-
-                if (session.Update())
+                UpdateTransientShipEffects(FixedDelta);
+                if (session.Update(FixedDelta))
                 {
                     return;
                 }
@@ -922,10 +1437,23 @@ namespace LibreLancer
                 }
             }
 
+            if (accum >= updateInterval)
+            {
+                var droppedTicks = (long)(accum / updateInterval);
+                accum -= droppedTicks * updateInterval;
+                Game.RecordDroppedSimulationTicks(droppedTicks);
+                if (Game.TimerTick >= nextSimulationOverloadWarning)
+                {
+                    FLLog.Warning("Client", $"Simulation overload: dropped {droppedTicks} stale client simulation ticks to keep the game responsive.");
+                    nextSimulationOverloadWarning = Game.TimerTick + 5.0;
+                }
+            }
+
             var fraction = accum / updateInterval;
 
             world.UpdateInterpolation((float)fraction);
-            UpdateCamera(delta);
+            if (!Game.CaptureTimeFrozen && !Game.DeterministicCaptureWarmup)
+                UpdateCamera(delta);
         }
 
         private LookAtCamera undockCamera = new()
@@ -1039,6 +1567,9 @@ namespace LibreLancer
             ui.Update(Game, delta);
             Game.TextInputEnabled = ui.KeyboardGrabbed;
             TimeDilatedUpdate(delta);
+            UpdateEnvironmentalWarnings();
+            UpdateAtmosphereBurn();
+            UpdateSpaceDust();
             UpdateBestPathRoute(delta);
             UpdateUserWaypointRoute();
             sysrender.Camera = GetCurrentCamera();
@@ -1076,13 +1607,14 @@ namespace LibreLancer
             DrawSelectedFormationLine();
 
             // do tractor beam things
-            if (player.TryGetComponent<CTractorComponent>(out var tractor))
+            if (player.CoreEquipment.Tractor != null)
             {
+                var tractor = player.CoreEquipment.Tractor;
                 tractorOrigin = tractor.WorldOrigin;
                 maxTractorDistance = tractor.Equipment.Def.MaxLength;
                 canTractorAny = true;
 
-                if (tractor.BeamCount > 0)
+                if (tractor.ClientBeamCount > 0)
                 {
                     canTractorAll = false;
                 }
@@ -1098,7 +1630,6 @@ namespace LibreLancer
                 canTractorAll = false;
             }
             // query scanner
-            player.TryGetComponent(out scanner);
         }
 
         private void TractorSelected()
@@ -1146,15 +1677,15 @@ namespace LibreLancer
             {
                 if (UseDockCamera())
                 {
-                    var tr = dockCameraInfo.DockHardpoint.Transform * dockCameraInfo.Parent.WorldTransform;
-                    undockCamera.Update(Game.Width, Game.Height, tr.Position, player.LocalTransform.Position);
+                    var tr = dockCameraInfo.DockHardpoint.Transform * dockCameraInfo.Parent.Transform;
+                    undockCamera.Update(Game.Width, Game.Height, tr.Position, player.Transform.Position);
                 }
 
-                _turretViewCamera.ChasePosition = player.LocalTransform.Position;
-                _chaseCamera.ChaseOrientation = Matrix4x4.CreateFromQuaternion(player.LocalTransform.Orientation);
+                _turretViewCamera.ChasePosition = player.Transform.Position;
+                _chaseCamera.ChaseOrientation = Matrix4x4.CreateFromQuaternion(player.Transform.Orientation);
                 var cruiseLag = CalculateCruiseCameraLag(delta);
-                var playerForward = Vector3.Transform(-Vector3.UnitZ, player.LocalTransform.Orientation);
-                _chaseCamera.ChasePosition = player.LocalTransform.Position - (playerForward * cruiseLag);
+                var playerForward = Vector3.Transform(-Vector3.UnitZ, player.Transform.Orientation);
+                _chaseCamera.ChasePosition = player.Transform.Position - (playerForward * cruiseLag);
             }
 
             _turretViewCamera.Update(delta);
@@ -1174,6 +1705,62 @@ namespace LibreLancer
                 ((ThnCamera)Thn.CameraHandle).DefaultZ(); // using Thn Z here is just asking for trouble
             }
         }
+
+        internal void ResumeAfterCapture()
+        {
+            if (!captureSimulationPaused)
+                return;
+            captureSimulationPaused = false;
+            paused = false;
+            session.Resume();
+            FLLog.Info("Game", "Resumed standalone simulation after particle capture");
+        }
+
+        internal string CaptureDiagnosticSummary()
+        {
+            var ship = player.Transform;
+            var camera = _chaseCamera;
+            var atka = world.Objects.FirstOrDefault(x =>
+                string.Equals(x.Nickname, "Iw02_planet_Atka", StringComparison.OrdinalIgnoreCase));
+            var atkaModel = atka?.RenderComponent as ModelRenderer;
+            var atmosphereBurnEquipment = atmosphereBurnEffect?.Equipment as EffectEquipment;
+            var atmosphereBurnParticles = atmosphereBurnEquipment?.Effect?.GetEffect(Game.ResourceManager);
+            var nearby = world.Objects
+                .Where(x => x != player && Vector3.DistanceSquared(x.Transform.Position, camera.Position) < 5000f * 5000f)
+                .OrderBy(x => Vector3.DistanceSquared(x.Transform.Position, camera.Position))
+                .Take(12)
+                .Select(x => $"{x.Nickname ?? x.Kind.ToString()}@{FormatCaptureVector(x.Transform.Position)}")
+                .ToArray();
+            return $"ship pos={FormatCaptureVector(ship.Position)} rot={FormatCaptureQuaternion(ship.Orientation)}; " +
+                   $"fade=[{CaptureFadeSummary()}]; " +
+                   $"colorPipeline=[{sysrender.CaptureColorPipelineSummary()}]; " +
+                   $"sunProbes=[{string.Join("|", world.Objects.Select(x => x.RenderComponent).OfType<SunRenderer>().Select(x => x.CaptureProbeSummary()))}]; " +
+                   $"atmosphereBurn(active={atmosphereBurnActive}, attached={atmosphereBurnEffect != null}, " +
+                   $"effect={atmosphereBurnEquipment?.Effect?.AlePath ?? "missing"}, " +
+                   $"emitters={atmosphereBurnParticles?.Emitters.Count ?? 0}); " +
+                   $"camera pos={FormatCaptureVector(camera.Position)} forward={FormatCaptureVector(camera.CameraForward)} " +
+                   $"up={FormatCaptureVector(camera.CameraUp)} targetPos={FormatCaptureVector(camera.ChasePosition)} " +
+                   $"targetRot={FormatCaptureMatrix(camera.ChaseOrientation)}; " +
+                   $"Atka pos={FormatCaptureVector(atka?.Transform.Position ?? Vector3.Zero)} " +
+                   $"rot={FormatCaptureQuaternion(atka?.Transform.Orientation ?? Quaternion.Identity)} " +
+                   $"spin={FormatCaptureVector(atkaModel?.Spin ?? Vector3.Zero)} " +
+                   $"spinAngles={FormatCaptureVector(atkaModel?.SpinAngles ?? Vector3.Zero)}; " +
+                   $"worldObjects={world.Objects.Count} nearby=[{string.Join("|", nearby)}]";
+        }
+
+        private static string FormatCaptureVector(Vector3 value) =>
+            $"({FormatCaptureFloat(value.X)},{FormatCaptureFloat(value.Y)},{FormatCaptureFloat(value.Z)})";
+
+        private static string FormatCaptureQuaternion(Quaternion value) =>
+            $"({FormatCaptureFloat(value.X)},{FormatCaptureFloat(value.Y)},{FormatCaptureFloat(value.Z)},{FormatCaptureFloat(value.W)})";
+
+        private static string FormatCaptureMatrix(Matrix4x4 value) =>
+            $"({FormatCaptureFloat(value.M11)},{FormatCaptureFloat(value.M12)},{FormatCaptureFloat(value.M13)};" +
+            $"{FormatCaptureFloat(value.M21)},{FormatCaptureFloat(value.M22)},{FormatCaptureFloat(value.M23)};" +
+            $"{FormatCaptureFloat(value.M31)},{FormatCaptureFloat(value.M32)},{FormatCaptureFloat(value.M33)})";
+
+        private static string FormatCaptureFloat(float value) =>
+            value.ToString("F4", System.Globalization.CultureInfo.InvariantCulture);
 
         protected override void OnActionUp(InputAction action)
         {
@@ -1252,7 +1839,16 @@ namespace LibreLancer
             {
                 return;
             }
-            world.SpawnTempFx(df.Explosion.Effect, obj.WorldTransform.Position);
+            world.SpawnTempFx(df.Explosion.Effect, obj.Transform.Position);
+        }
+
+        public void Explode(EquipmentObject obj)
+        {
+            if (obj.Equipment.Explosion?.Effect == null)
+            {
+                return;
+            }
+            world.SpawnTempFx(obj.Equipment.Explosion.Effect, obj.GetTransform().Position);
         }
 
         public void StopShip()
@@ -1285,17 +1881,16 @@ namespace LibreLancer
                 return false;
             }
 
-            var myPos = player.WorldTransform.Position;
+            var myPos = player.Transform.Position;
             var myVel = player.PhysicsComponent!.Body.LinearVelocity;
             var otherPos = GetSelectedTargetPosition();
             var otherVel = Selection.Selected.PhysicsComponent.Body.LinearVelocity;
-            var offset = otherPos - Selection.Selected.WorldTransform.Position;
+            var offset = otherPos - Selection.Selected.Transform.Position;
             otherVel += Vector3.Cross(Selection.Selected.PhysicsComponent.Body.AngularVelocity, offset);
             var speed = weapons.GetAverageGunSpeed();
             if (speed <= float.Epsilon)
-            {
                 return false;
-            }            Aiming.GetTargetLeading(otherPos - myPos, otherVel - myVel, speed, out var t);
+            Aiming.GetTargetLeading(otherPos - myPos, otherVel - myVel, speed, out var t);
             worldPos = (otherPos + otherVel * t);
             bool vis;
             (screenPos, vis) = ScreenPosition(worldPos);
@@ -1311,11 +1906,11 @@ namespace LibreLancer
             {
                 var part = collisionGroup.ModelPart;
                 var localPosition = part.LocalTransform.Transform(part.Mesh?.Center ?? Vector3.Zero);
-                return selected.WorldTransform.Transform(localPosition);
+                return selected.Transform.Transform(localPosition);
             }
 
             Selection.SelectedPart = null;
-            return selected.WorldTransform.Position;
+            return selected.Transform.Position;
         }
 
         private Vector3 GetAimPoint()
@@ -1675,40 +2270,67 @@ namespace LibreLancer
 
         private (Vector2 pos, bool visible) ScreenPosition(GameObject obj)
         {
-            return ScreenPosition(obj.WorldTransform.Position);
+            return ScreenPosition(obj.Transform.Position);
         }
 
         private GameObject? GetMouseSelection()
         {
-            return GetWaypointScreenSelection(Game.Mouse.X, Game.Mouse.Y) ??
+            return GetReticleScreenSelection(Game.Mouse.X, Game.Mouse.Y) ??
                    world.GetSelection(activeCamera, player, Game.Mouse.X, Game.Mouse.Y, Game.Width, Game.Height);
         }
 
-        private GameObject? GetWaypointScreenSelection(float mouseX, float mouseY)
+        private bool IsContact(GameObject obj) =>
+            obj != player &&
+            obj.Kind is GameObjectKind.Ship or GameObjectKind.Solar or GameObjectKind.Waypoint
+                or GameObjectKind.Loot &&
+            !string.IsNullOrWhiteSpace(obj.Name?.GetName(Game.GameData, Vector3.Zero));
+
+        private bool IsSelectionCandidate(GameObject obj) =>
+            obj != player &&
+            (obj.Flags & GameObjectFlags.Hidden) == 0 &&
+            (obj.Kind == GameObjectKind.Waypoint || IsContact(obj));
+
+        private float PickHalfSize(GameObject obj) => obj.Kind switch
+        {
+            GameObjectKind.Ship => ShipPickHalfSize,
+            GameObjectKind.Loot => LootPickHalfSize,
+            GameObjectKind.Waypoint => WaypointPickHalfSize,
+            _ => SolarPickHalfSize
+        };
+
+        private bool TryGetPickRect(GameObject obj, out RectangleF rect)
+        {
+            var (pos, visible) = ScreenPosition(obj);
+            if (!visible)
+            {
+                rect = default;
+                return false;
+            }
+
+            var halfSize = PickHalfSize(obj) * ui.PointsToPixelsF(Vector2.One).X;
+            rect = new RectangleF(pos.X - halfSize, pos.Y - halfSize, halfSize * 2, halfSize * 2);
+            return true;
+        }
+
+        private GameObject? GetReticleScreenSelection(float mouseX, float mouseY)
         {
             GameObject? result = null;
             var bestDistance = float.MaxValue;
-            var playerPosition = player.WorldTransform.Position;
+            var cameraPosition = activeCamera.Position;
             foreach (var obj in world.Objects)
             {
-                if (obj.Kind != GameObjectKind.Waypoint)
+                if (!IsSelectionCandidate(obj) ||
+                    !TryGetPickRect(obj, out var rect) ||
+                    !rect.Contains(mouseX, mouseY))
                 {
                     continue;
                 }
 
-                var (pos, visible) = ScreenPosition(obj);
-                if (!visible)
-                {
-                    continue;
-                }
-
-                var distance = Vector3.Distance(playerPosition, obj.WorldTransform.Position);
-                var pickRadius = MathHelper.Clamp(distance / 220f, 18f, 90f);
-                var mouseDistance = Vector2.Distance(new Vector2(mouseX, mouseY), pos);
-                if (mouseDistance <= pickRadius && mouseDistance < bestDistance)
+                var distance = Vector3.DistanceSquared(cameraPosition, obj.Transform.Position);
+                if (distance < bestDistance)
                 {
                     result = obj;
-                    bestDistance = mouseDistance;
+                    bestDistance = distance;
                 }
             }
 
@@ -1745,8 +2367,8 @@ namespace LibreLancer
 
         private bool ComputeBestPathToSelection(StarSystem system, Vector3 pos)
         {
-            var cruiseSpeed = player.GetFirstChildComponent<CEngineComponent>()?.Engine.CruiseSpeed ?? 300f;
-            if (!session.ComputeBestPathToSelection(sys, player.WorldTransform.Position, system, pos, cruiseSpeed))
+            var cruiseSpeed = player.CoreEquipment.Engine?.Equipment.CruiseSpeed ?? 300f;
+            if (!session.ComputeBestPathToSelection(sys, player.Transform.Position, system, pos, cruiseSpeed))
                 return false;
             RefreshActiveUserWaypoint(false, false);
             return true;
@@ -1767,7 +2389,7 @@ namespace LibreLancer
                 Nickname = $"user_waypoint_{userWaypointCounter++}",
                 Name = new ObjectName(1090) // Waypoint
             };
-            userWaypoint.SetLocalTransform(new Transform3D(pos, Quaternion.Identity));
+            userWaypoint.SetTransform(new Transform3D(pos, Quaternion.Identity));
             world.AddObject(userWaypoint);
             userWaypoint.Register(world);
 
@@ -1793,8 +2415,8 @@ namespace LibreLancer
                 return;
             }
 
-            var playerPosition = player.WorldTransform.Position;
-            var waypointPosition = userWaypoint.WorldTransform.Position;
+            var playerPosition = player.Transform.Position;
+            var waypointPosition = userWaypoint.Transform.Position;
             if (Vector3.Distance(playerPosition, waypointPosition) > UserWaypointReachDistance)
             {
                 return;
@@ -1819,14 +2441,14 @@ namespace LibreLancer
                 return;
             bestPathRecheckTimer = 0;
 
-            var cruiseSpeed = player.GetFirstChildComponent<CEngineComponent>()?.Engine.CruiseSpeed ?? 300f;
-            if (session.RecalculateBestPath(sys, player.WorldTransform.Position, cruiseSpeed))
+            var cruiseSpeed = player.CoreEquipment.Engine?.Equipment.CruiseSpeed ?? 300f;
+            if (session.RecalculateBestPath(sys, player.Transform.Position, cruiseSpeed))
                 RefreshActiveUserWaypoint(false, false);
         }
 
         private void UpdateWaypointRenderStyle()
         {
-            var playerPosition = player.WorldTransform.Position;
+            var playerPosition = player.Transform.Position;
             foreach (var obj in world.Objects)
             {
                 if (obj.Kind != GameObjectKind.Waypoint)
@@ -1835,7 +2457,7 @@ namespace LibreLancer
                 }
 
                 var selected = obj == Selection.Selected;
-                var distance = Vector3.Distance(playerPosition, obj.WorldTransform.Position);
+                var distance = Vector3.Distance(playerPosition, obj.Transform.Position);
                 var scale = selected ? MathHelper.Clamp(distance / 5000f, 1.5f, 18f) : 1f;
                 if (obj.RenderComponent is ModelRenderer renderer)
                 {
@@ -1869,7 +2491,7 @@ namespace LibreLancer
                     {
                         Name = new ObjectName(1091) // Mission Waypoint
                     };
-                    missionWaypoint.SetLocalTransform(new Transform3D(pos, Quaternion.Identity));
+                    missionWaypoint.SetTransform(new Transform3D(pos, Quaternion.Identity));
                     world.AddObject(missionWaypoint);
                     missionWaypoint.Register(world);
                 }
@@ -1895,10 +2517,10 @@ namespace LibreLancer
                 return;
             }
 
-            var cruiseSpeed = player.GetFirstChildComponent<CEngineComponent>()?.Engine.CruiseSpeed ?? 300f;
+            var cruiseSpeed = player.CoreEquipment.Engine?.Equipment.CruiseSpeed ?? 300f;
             if (session.ComputeBestPathToSelection(
                     sys,
-                    player.WorldTransform.Position,
+                    player.Transform.Position,
                     destination,
                     objective.Position,
                     cruiseSpeed))
@@ -1919,7 +2541,7 @@ namespace LibreLancer
                 var currentObject = world.GetObject(objective.Object);
                 if (currentObject != null)
                 {
-                    position = currentObject.WorldTransform.Position;
+                    position = currentObject.Transform.Position;
                     return true;
                 }
             }
@@ -1932,7 +2554,7 @@ namespace LibreLancer
             {
                 position = objective.Kind == ObjectiveKind.NavMarker
                     ? objective.Position
-                    : (world.GetObject(objective.Object)?.WorldTransform ?? Transform3D.Identity).Position;
+                    : (world.GetObject(objective.Object)?.Transform ?? Transform3D.Identity).Position;
                 return position != Vector3.Zero;
             }
 
@@ -1949,7 +2571,7 @@ namespace LibreLancer
             if (jumpObject == null)
                 return false;
 
-            position = world.GetObject(jumpObject.Nickname)?.WorldTransform.Position ?? jumpObject.Position;
+            position = world.GetObject(jumpObject.Nickname)?.Transform.Position ?? jumpObject.Position;
             return position != Vector3.Zero;
         }
 
@@ -1964,6 +2586,7 @@ namespace LibreLancer
 
         // RigidBody debugDrawBody;
         private int waitObjectiveFrames = 120;
+        private bool captureSimulationPaused;
 
         public override unsafe void Draw(double delta)
         {
@@ -1991,10 +2614,10 @@ namespace LibreLancer
             if (Selection.Selected?.Model != null)
             {
                 targetWireframe.Model = Selection.Selected.Model.RigidModel;
-                var lookAt = Matrix4x4.CreateLookAt(player.LocalTransform.Position,
-                    Vector3.Transform(Vector3.UnitZ * 4, player.LocalTransform.Matrix()), Vector3.UnitY);
+                var lookAt = Matrix4x4.CreateLookAt(player.Transform.Position,
+                    Vector3.Transform(Vector3.UnitZ * 4, player.Transform.Matrix()), Vector3.UnitY);
 
-                targetWireframe.Matrix = (lookAt * Selection.Selected.LocalTransform.Matrix()).ClearTranslation();
+                targetWireframe.Matrix = (lookAt * Selection.Selected.Transform.Matrix()).ClearTranslation();
                 targetWireframe.ChildModels.Clear();
                 targetWireframe.Parts.Clear();
 
@@ -2017,28 +2640,27 @@ namespace LibreLancer
                     Selection.SelectedPart = null;
                 }
 
-                foreach (var child in Selection.Selected.Children)
+                foreach (var child in Selection.Selected.AllEquipment)
                 {
-                    if (child.Model == null ||
-                        !GameObject.IsCargoPodChild(child))
+                    if (!child.TryGetModel(out var model))
                     {
                         continue;
                     }
 
-                    var childMatrix = child.LocalTransform.Matrix();
+                    var childMatrix = child.GetTransform().Matrix();
                     if (child.Attachment != null)
                     {
                         childMatrix *= child.Attachment.Transform.Matrix();
                     }
 
                     var healthPct = 1f;
-                    if (child.TryGetComponent<CHealthComponent>(out var health) && health.MaxHealth > 0)
+                    if (!child.Invincible)
                     {
-                        healthPct = MathHelper.Clamp(health.CurrentHealth / health.MaxHealth, 0, 1);
+                        healthPct = MathHelper.Clamp(child.Health / child.MaxHealth, 0, 1);
                     }
 
                     targetWireframe.ChildModels.Add(new TargetShipWireframe.ChildModel(
-                        child.Model.RigidModel,
+                        model,
                         childMatrix * targetWireframe.Matrix,
                         healthPct));
                 }
@@ -2061,6 +2683,16 @@ namespace LibreLancer
                 }
             }
 
+            if (Game.DeterministicSpaceFrameCapture && !paused && updateStartDelay == 0)
+            {
+                paused = true;
+                captureSimulationPaused = true;
+                session.Pause();
+                accum = 0;
+                Game.BeginCaptureWarmup();
+                FLLog.Info("Game", "Paused standalone simulation before deterministic particle capture warm-up");
+            }
+
             if (waitObjectiveFrames > 0)
             {
                 waitObjectiveFrames--;
@@ -2073,7 +2705,14 @@ namespace LibreLancer
             }
 
             UpdateWaypointRenderStyle();
-            world.RenderUpdate(delta);
+            var renderDelta = Game.CaptureTimeFrozen
+                ? 0
+                : Game.DeterministicSpaceFrameCapture ? 1.0 / 60.0 : delta;
+            world.RenderUpdate(renderDelta);
+            if (Game.DeterministicSpaceFrameCapture && Game.RecordCaptureParticleFrame())
+            {
+                FLLog.Info("Game", $"Froze particle capture scene after {Game.CaptureParticleFrames} fixed render updates");
+            }
             sysrender.DebugRenderer.StartFrame(Game.RenderContext);
 
             sysrender.Draw(Game.RenderContext.CurrentViewport.Width, Game.RenderContext.CurrentViewport.Height);

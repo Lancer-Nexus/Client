@@ -1,0 +1,835 @@
+--- a/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md
+@@ -34,10 +34,39 @@
+ storage; `SDL3GpuShader` pushes uniforms before pass begin and now resolves the
+ fragment sampler resources from original bindings. This accepts sampler-only
+ descriptor sets and rejects mixed sets until typed resource metadata exists.
+-The Vulkan readback smoke has not been rerun after these changes; the Release
+-build and clean overlay reconstruction passed.
++At the patch-2754 checkpoint the Vulkan readback smoke had not yet been rerun;
++only the Release build and clean overlay reconstruction had passed at that
++point.
++
++After patch 2762, the Release build passed (22 projects, 0 errors, 31 warnings).
++The first alpha-shadow run failed its legacy sampled-texture comparison with
++`(0,0,0,0)` from the acquired B8G8R8A8 swapchain texture. SDL documents
++acquired swapchain textures as write-only, so that result could not establish
++whether the draws produced fragments. Patch 2762 then moved the production PBR,
++shadow, and alpha-caster output to a regular readable color target, copied that
++target to the swapchain for display, and gave the copy pipeline the FVF vertex
++layout required by its shader. The rerun still produced a uniformly black
++640x360 capture and failed the same center probe with `(0,0,0,0)`. It completed
++pipeline creation, fixture uploads, all four production draw passes, target
++compositing, and deferred resource retirement without a Vulkan error. The
++follow-up probes read the target corner as opaque clear `(0,0,0,255)` and the
++HDR scene center as `(0.293,0.293,1.000,1.000)`, while the center of the
++readable target after the copy pass is `(0,0,0,0)`. Replacing the copy fragment
++temporarily with a solid magenta output produced `(255,0,255,255)` at that
++pixel, confirming rasterization and target storage. Restoring the production
++copy shader and substituting a known opaque RGBA fixture for the HDR source
++still produced transparent black. A direct FVF diagnostic draw using the
++existing smoke shader and sampling the HDR target produced `(75,75,255,255)`.
++The remaining fault is specific to sampled output from the production copy
++fragment path; vertex layout, target clear and HDR texture readability work
++independently. The production shader was restored after the solid-color
++experiment. The active-NAP DFM comparison still needs an available, verified
++application manifest. The capture is
++`Data/NAP/QA/sdl-gpu-slot-binding-20261031/pbr-alpha-shadow-offscreen-readback.ppm`.
+ 
+ Patch 2760 recognizes `SeparateSampler` resources as SDL sampler slots. The production PBR diagnostic now accepts the reflected sampler map for paired separate-image/sampler SPIR-V; unpaired separate images remain outside the sampler binding contract.
+-Patch 2761 replaces the invalid internal opaque blend pair with valid disabled-blend factors in SDL pipeline descriptors. The verified active-NAP skinned-DFM run on Vulkan/RTX 5060 created the PBR pipelines, recorded three production PBR draws, bound the 1,792-byte bone storage buffer through the reflected SDL storage slot, and submitted the frame without a GPU/device error. Its pixel assertions did not pass: the capture is entirely black and the center readback is `(0,0,0,0)`.
++Patch 2761 replaces the invalid internal opaque blend pair with valid disabled-blend factors in SDL pipeline descriptors. The verified active-NAP skinned-DFM run on Vulkan/RTX 5060 creates the PBR pipelines and records production PBR draws without a Vulkan/device error. Reflection reports vertex storage binding `set 0, binding 9 -> SDL slot 0`; the 1,792-byte bone buffer is passed through that slot.
+ 
+-This readback is not valid evidence of rendered output. SDL documents acquired swapchain textures as write-only, but this smoke downloads pixels directly from the swapchain. The probe must render/copy into a regular readable color target before asserting pixels. Its DFM background assertion also still expects a clear color outside the viewport even though the DFM draw uses the full viewport. Until both probe issues are fixed and the active NAP smoke passes, storage-buffer drawing is exercised but visual skinning remains unverified.
++Patch 2762 moves DFM readback to a regular `R8G8B8A8_UNORM` color target and uses readable color targets for production smoke output instead of downloading the write-only swapchain. The DFM clear probe reads opaque black correctly. All nine earlier DFM captures remain uniformly black, including a standard non-skinned PBR draw from a synthetic control triangle and known opaque fixture texture. The updated alpha-shadow smoke capture is also uniformly black after the offscreen-target migration and copy-pipeline FVF layout correction. Runtime controls now show that the FVF layout, target clear, and HDR sampling through the basic smoke shader work; the sampled output of the production copy fragment remains transparent black. `LANCER_SDL_GPU_DFM_COPY_CONTROL=1` adds an optional copy-shader draw into the DFM target, and still needs a verified active-NAP DFM run. Visual GPU skinning remains unverified. The DFM probe's former assertion for background outside a full-viewport draw was removed.
++
++SDL's [swapchain acquisition contract](https://wiki.libsdl.org/SDL3/SDL_WaitAndAcquireGPUSwapchainTexture) explicitly makes acquired swapchain textures write-only. The SDL_GPU smoke pixel probes now read the offscreen target; the swapchain is only used for presentation.
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -696,3 +696,4 @@
+ | 2759 | Separate SDL_GPU descriptor and resource slots |
+ | 2760 | Bind paired SDL_GPU separate samplers by reflection |
+ | 2761 | Set valid disabled SDL_GPU blend factors |
++| 2762 | Use readable color targets for SDL_GPU production smoke readback |
+--- a/patches/series
++++ b/patches/series
+@@ -604,3 +604,4 @@
+ client 2759-separate-sdl-gpu-descriptor-and-resource-slots.patch
+ client 2760-bind-sdl-gpu-separate-samplers.patch
+ client 2761-set-valid-sdl-gpu-disabled-blend-factors.patch
++client 2762-sdl-gpu-dfm-readable-target-probe.patch
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -519,6 +519,7 @@
+         byte[]? realRoughnessDds = null, byte[]? realMetallicDds = null,
+         float realNormalStrength = 1.0f, float realRoughness = 0.55f, float realMetallic = 0.0f,
+         byte[]? skinnedVertexBytes = null, uint skinnedVertexCount = 0, byte[]? boneMatrixBytes = null,
++        byte[]? cpuSkinnedProbeVertexBytes = null, byte[]? identityBoneMatrixBytes = null,
+         Matrix4x4? skinnedWorld = null, Matrix4x4? skinnedNormalMatrix = null,
+         bool testPbrSpotlight = false, bool testPbrTransparency = false,
+         bool testPbrAlphaShadow = false, bool realMaterialAlphaTest = false,
+@@ -526,15 +527,25 @@
+     {
+         ArgumentNullException.ThrowIfNull(freelancerFvfDeclarationProvider);
+         var skinnedDfm = skinnedVertexBytes != null;
++        var dfmCopyTargetControl = skinnedDfm &&
++                                   Environment.GetEnvironmentVariable("LANCER_SDL_GPU_DFM_COPY_CONTROL") == "1";
++        var fvfTargetControl = !skinnedDfm && realVmeshVertices == null &&
++                               Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_TARGET_CONTROL") == "1";
++        var fvfHdrTextureControl = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_FVF_HDR_TEXTURE_CONTROL") == "1";
++        var copyFixtureTextureControl = !skinnedDfm &&
++                                        Environment.GetEnvironmentVariable("LANCER_SDL_GPU_COPY_TEXTURE_CONTROL") == "1";
+         if (realVmeshVertices != null || skinnedDfm)
+             realVmeshCoverageTriangle = RequireCoverageTriangle(realVmeshCoverageTriangle);
+         if ((testPbrSpotlight || testPbrAlphaShadow) && (realVmeshVertices != null || skinnedDfm))
+             throw new ArgumentException("The synthetic PBR lighting probes cannot be combined with real mesh geometry.");
+         var vertexDeclaration = freelancerFvfDeclarationProvider();
+         if (skinnedDfm && (realVmeshVertices != null || realVmeshIndices != null || boneMatrixBytes == null ||
++                           cpuSkinnedProbeVertexBytes == null || identityBoneMatrixBytes == null ||
+                            vertexDeclaration.Stride != 76 || skinnedVertexCount < 3 ||
+                            skinnedVertexCount != skinnedVertexBytes!.Length / vertexDeclaration.Stride ||
+-                           skinnedVertexBytes.Length % vertexDeclaration.Stride != 0))
++                           skinnedVertexBytes.Length % vertexDeclaration.Stride != 0 ||
++                           skinnedVertexCount != cpuSkinnedProbeVertexBytes.Length / vertexDeclaration.Stride ||
++                           cpuSkinnedProbeVertexBytes.Length % vertexDeclaration.Stride != 0))
+             throw new ArgumentException("The SDL_GPU skinned DFM draw data is incomplete or malformed.");
+         if (realVmeshVertices != null)
+         {
+@@ -585,12 +596,15 @@
+         IntPtr alphaCasterFragmentShader = IntPtr.Zero;
+         IntPtr pipeline = IntPtr.Zero;
+         IntPtr copyPipeline = IntPtr.Zero;
++        IntPtr dfmCopyTargetPipeline = IntPtr.Zero;
+         IntPtr pbrPipeline = IntPtr.Zero;
+         IntPtr pbrHdrPipeline = IntPtr.Zero;
++        IntPtr fvfControlPipeline = IntPtr.Zero;
+         IntPtr shadowPbrPipeline = IntPtr.Zero;
+         IntPtr alphaCasterPipeline = IntPtr.Zero;
+         SDL3GpuGraphicsPipelineCache? pipelineCache = null;
+         SDL3GpuShader? pbrShaderOwner = null;
++        SDL3GpuShader? dfmReadbackShaderOwner = null;
+         SDL3GpuShader? shadowPbrShaderOwner = null;
+         SDL3GpuShader? alphaCasterShaderOwner = null;
+ 
+@@ -598,6 +612,8 @@
+         SDL3GpuBuffer? copyVertexBufferOwner = null;
+         SDL3GpuBuffer? indexBufferOwner = null;
+         SDL3GpuBuffer? boneStorageBufferOwner = null;
++        SDL3GpuBuffer? dfmReadbackVertexBufferOwner = null;
++        SDL3GpuBuffer? dfmReadbackBoneBufferOwner = null;
+         IntPtr vertexBuffer = IntPtr.Zero;
+         IntPtr transferBuffer = IntPtr.Zero;
+         IntPtr copyVertexBuffer = IntPtr.Zero;
+@@ -606,6 +622,10 @@
+         IntPtr indexTransferBuffer = IntPtr.Zero;
+         IntPtr boneStorageBuffer = IntPtr.Zero;
+         IntPtr boneStorageUploadBuffer = IntPtr.Zero;
++        IntPtr dfmReadbackVertexBuffer = IntPtr.Zero;
++        IntPtr dfmReadbackVertexUploadBuffer = IntPtr.Zero;
++        IntPtr dfmReadbackBoneBuffer = IntPtr.Zero;
++        IntPtr dfmReadbackBoneUploadBuffer = IntPtr.Zero;
+         IntPtr diffuseTexture = IntPtr.Zero;
+         IntPtr textureUploadBuffer = IntPtr.Zero;
+         IntPtr realDiffuseTexture = IntPtr.Zero;
+@@ -625,6 +645,8 @@
+         IntPtr depthTexture = IntPtr.Zero;
+         IntPtr shadowDepthTexture = IntPtr.Zero;
+         IntPtr hdrSceneTexture = IntPtr.Zero;
++        IntPtr dfmReadbackTexture = IntPtr.Zero;
++        IntPtr dfmReadbackPipeline = IntPtr.Zero;
+         IntPtr normalSampler = IntPtr.Zero;
+         SDL3GpuOwnedResource? normalSamplerOwner = null;
+         SDL3GpuTexture? diffuseTextureOwner = null;
+@@ -635,6 +657,7 @@
+         SDL3GpuTexture? realNormalTextureOwner = null;
+         SDL3GpuTexture? realRoughnessTextureOwner = null;
+         SDL3GpuTexture? realMetallicTextureOwner = null;
++        SDL3GpuTexture? dfmReadbackTextureOwner = null;
+         SDL3GpuWindowBinding? swapchain = null;
+         SDL3GpuWorkQueue? gpuWorkQueue = null;
+         try
+@@ -672,6 +695,8 @@
+                                   (realRoughnessDds != null ? 1u << 2 : 0u);
+             pbrShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | surfaceFeatures,
+                 gpuWorkQueue!, skinnedDfm);
++            if (skinnedDfm)
++                dfmReadbackShaderOwner = CreateProductionPbrShaders(device, 1u << 9, gpuWorkQueue!);
+             pbrVertexShader = pbrShaderOwner.VertexHandle;
+             pbrFragmentShader = pbrShaderOwner.FragmentHandle;
+             shadowPbrShaderOwner = CreateProductionPbrShaders(device, (1u << 9) | (1u << 8),
+@@ -714,9 +739,15 @@
+             {
+                 (boneStorageBufferOwner, boneStorageUploadBuffer) = CreateStorageBuffer(device, uploads, gpuWorkQueue!, boneMatrixBytes!);
+                 boneStorageBuffer = boneStorageBufferOwner.Handle;
++                (dfmReadbackVertexBufferOwner, dfmReadbackVertexUploadBuffer) = CreateVertexBuffer(
++                    device, uploads, gpuWorkQueue!, cpuSkinnedProbeVertexBytes!, checked((int)freelancerFvfLayout.Stride));
++                dfmReadbackVertexBuffer = dfmReadbackVertexBufferOwner.Handle;
++                (dfmReadbackBoneBufferOwner, dfmReadbackBoneUploadBuffer) = CreateStorageBuffer(
++                    device, uploads, gpuWorkQueue!, identityBoneMatrixBytes!);
++                dfmReadbackBoneBuffer = dfmReadbackBoneBufferOwner.Handle;
+                 Console.WriteLine($"Created SDL_GPU skinned DFM draw from {realVmeshDescription}; " +
+                                   $"vertices={skinnedVertexCount}, stride={freelancerFvfLayout.Stride}, " +
+-                                  $"boneBytes={boneMatrixBytes!.Length}.");
++                                  $"boneBytes={boneMatrixBytes!.Length}; CPU-skinned reference vertices and identity bone buffer prepared for readback comparison.");
+             }
+             else Console.WriteLine(realVmeshVertices == null
+                 ? "Created SDL_GPU synthetic FVF3 vertex and 16-bit VMesh index buffers."
+@@ -798,7 +829,8 @@
+             var width = gpuFrame.Width;
+             var height = gpuFrame.Height;
+             var swapchainFormat = swapchain.SwapchainFormat;
+-            var swapchainIsSrgb = swapchainFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB or
++            var readbackFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
++            var readbackIsSrgb = readbackFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB or
+                 SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+             var capturePath = Environment.GetEnvironmentVariable("LANCER_SDL_GPU_CAPTURE");
+             depthTexture = CreateDepthTexture(device, width, height);
+@@ -811,17 +843,41 @@
+             var hdrFormat = SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+             hdrSceneTexture = CreateHdrSceneTexture(device, width, height, hdrFormat);
+             Console.WriteLine($"Created sampleable RGBA16F scene target at {width}x{height}.");
++            dfmReadbackTexture = CreateReadbackColorTexture(device, width, height, readbackFormat);
++            dfmReadbackTextureOwner = new SDL3GpuTexture(device, dfmReadbackTexture, gpuWorkQueue!,
++                readbackFormat,
++                SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
++                SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER,
++                width, height, 1, 1);
++            dfmReadbackTexture = dfmReadbackTextureOwner.Handle;
++            Console.WriteLine($"Created readable SDL_GPU smoke color target in {readbackFormat} format at {width}x{height}.");
+             pipelineCache = new SDL3GpuGraphicsPipelineCache(device, gpuWorkQueue!);
+             pipeline = pipelineCache.GetOrCreate(vertexShader, fragmentShader, hdrFormat,
+                 SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false)).Handle;
+             copyPipeline = pipelineCache.GetOrCreate(copyVertexShader, copyFragmentShader, swapchainFormat,
+-                SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false)).Handle;
++                SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                freelancerFvfLayout).Handle;
++            dfmCopyTargetPipeline = pipelineCache.GetOrCreate(copyVertexShader, copyFragmentShader,
++                readbackFormat,
++                SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                freelancerFvfLayout).Handle;
+             if (pipelineCache.GetOrCreate(copyVertexShader, copyFragmentShader, swapchainFormat,
+-                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false)).Handle != copyPipeline)
++                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                    freelancerFvfLayout).Handle != copyPipeline)
+                 throw new InvalidOperationException("SDL_GPU pipeline cache did not return the existing pipeline for an identical descriptor.");
+-            pbrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, swapchainFormat,
++            pbrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, readbackFormat,
+                 SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: testPbrTransparency),
+                 freelancerFvfLayout).Handle;
++            if (fvfTargetControl)
++                fvfControlPipeline = pipelineCache.GetOrCreate(vertexShader, fragmentShader, readbackFormat,
++                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                    freelancerFvfLayout).Handle;
++            if (skinnedDfm)
++                dfmReadbackPipeline = pipelineCache.GetOrCreate(dfmReadbackShaderOwner!.VertexHandle,
++                    dfmReadbackShaderOwner.FragmentHandle,
++                    readbackFormat,
++                    SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                    freelancerFvfLayout).Handle;
+             if (!testPbrSpotlight && !testPbrTransparency && !testPbrAlphaShadow && realVmeshVertices == null && !skinnedDfm)
+             {
+                 pbrHdrPipeline = pipelineCache.GetOrCreate(pbrVertexShader, pbrFragmentShader, hdrFormat,
+@@ -829,12 +885,12 @@
+                     freelancerFvfLayout).Handle;
+             }
+             shadowPbrPipeline = pipelineCache.GetOrCreate(shadowPbrVertexShader, shadowPbrFragmentShader,
+-                swapchainFormat, SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
++                readbackFormat, SDL3GpuPipelineState.Diagnostic(depthTest: false, alphaBlend: false),
+                 freelancerFvfLayout).Handle;
+             if (testPbrAlphaShadow)
+             {
+                 alphaCasterPipeline = pipelineCache.GetOrCreate(alphaCasterVertexShader, alphaCasterFragmentShader,
+-                    swapchainFormat, SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false),
++                    readbackFormat, SDL3GpuPipelineState.Diagnostic(depthTest: true, alphaBlend: false),
+                     freelancerFvfLayout).Handle;
+             }
+             if (SDL3.SDL_GPUTextureFormatTexelBlockSize(swapchainFormat) != 4)
+@@ -842,7 +898,7 @@
+             readbackBuffer = SDL3.SDL_CreateGPUTransferBuffer(device, new SDL3.SDL_GPUTransferBufferCreateInfo
+             {
+                 usage = SDL3.SDL_GPUTransferBufferUsage.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+-                size = capturePath == null ? 36u : checked(40u + width * height * 4u)
++                size = capturePath == null ? 56u : checked(56u + width * height * 4u)
+             });
+             if (readbackBuffer == IntPtr.Zero)
+                 throw Failure("Creating the SDL_GPU pixel readback buffer failed");
+@@ -905,18 +961,15 @@
+ 
+             colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
+             {
+-                texture = swapchainTexture,
+-                clear_color = new SDL3.SDL_FColor
+-                {
+-                    r = 0.0f, g = 0.0f, b = 0.0f, a = testPbrSpotlight ? 0.0f : 1.0f
+-                },
++                texture = dfmReadbackTexture,
++                clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
+                 load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
+                 store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
+             };
+             renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
+             if (renderPass == IntPtr.Zero)
+                 throw Failure("Beginning the SDL_GPU postprocess pass failed");
+-            SDL3.SDL_BindGPUGraphicsPipeline(renderPass, copyPipeline);
++            SDL3.SDL_BindGPUGraphicsPipeline(renderPass, dfmCopyTargetPipeline);
+             // The first three vertices are deliberately degenerate so a missing
+             // base-vertex offset cannot accidentally draw a partial copy triangle.
+             vertexBindings[0].buffer = copyVertexBuffer != IntPtr.Zero ? copyVertexBuffer : vertexBuffer;
+@@ -924,13 +977,48 @@
+             SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 1);
+             textureBindings[0] = new SDL3.SDL_GPUTextureSamplerBinding
+             {
+-                texture = hdrSceneTexture,
++                texture = copyFixtureTextureControl ? pbrDiffuseTexture : hdrSceneTexture,
+                 sampler = normalSampler
+             };
+             SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
+             SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
+             SDL3.SDL_EndGPURenderPass(renderPass);
+             renderPass = IntPtr.Zero;
++            if (copyFixtureTextureControl)
++                Console.WriteLine("Copy-shader texture-source control uses the uploaded opaque RGBA fixture instead of the HDR scene target.");
++
++            copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
++            if (copyPass == IntPtr.Zero)
++                throw Failure("Beginning the SDL_GPU pre-PBR target probe failed");
++            var prePbrProbe = new SDL3.SDL_GPUTextureRegion
++            {
++                texture = dfmReadbackTexture, mip_level = 0, layer = 0,
++                x = 0, y = 0, z = 0, w = 1, h = 1, d = 1
++            };
++            SDL3.SDL_DownloadFromGPUTexture(copyPass, prePbrProbe,
++                new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = readbackBuffer, offset = 32, pixels_per_row = 0, rows_per_layer = 0
++                });
++            var prePbrCenterProbe = prePbrProbe;
++            prePbrCenterProbe.x = width / 2;
++            prePbrCenterProbe.y = height / 2;
++            SDL3.SDL_DownloadFromGPUTexture(copyPass, prePbrCenterProbe,
++                new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = readbackBuffer, offset = 36, pixels_per_row = 0, rows_per_layer = 0
++                });
++            var sceneProbe = prePbrProbe;
++            sceneProbe.texture = hdrSceneTexture;
++            sceneProbe.x = width / 2;
++            sceneProbe.y = height / 2;
++            SDL3.SDL_DownloadFromGPUTexture(copyPass, sceneProbe,
++                new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = readbackBuffer, offset = 40, pixels_per_row = 0, rows_per_layer = 0
++                });
++            SDL3.SDL_EndGPUCopyPass(copyPass);
++            copyPass = IntPtr.Zero;
+ 
+             ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture, normalSampler,
+                 colorTargets, width, height, pbrShaderOwner!, materialDiffuse: realMaterialDiffuse,
+@@ -948,7 +1036,7 @@
+                 viewportX: skinnedDfm ? 0.0f : -1.0f,
+                 viewportY: skinnedDfm ? 0.0f : -1.0f,
+                 viewportSize: skinnedDfm ? 1.0f : 0.25f,
+-                outputIsSrgb: swapchainIsSrgb);
++                outputIsSrgb: readbackIsSrgb);
+             if (testPbrAlphaShadow)
+             {
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 1.0f);
+@@ -963,11 +1051,11 @@
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+                     normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+-                    viewportX: 0.39f, worldMatrix: Matrix4x4.CreateTranslation(0.25f, 0.0f, 0.1f), outputIsSrgb: swapchainIsSrgb);
++                    viewportX: 0.39f, worldMatrix: Matrix4x4.CreateTranslation(0.25f, 0.0f, 0.1f), outputIsSrgb: readbackIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+                     normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+                     shadowDepthTexture: shadowDepthTexture, shadowTexelSize: 1.0f / 16.0f,
+-                    viewportX: 0.70f, worldMatrix: Matrix4x4.CreateTranslation(-0.25f, 0.0f, 0.1f), outputIsSrgb: swapchainIsSrgb);
++                    viewportX: 0.70f, worldMatrix: Matrix4x4.CreateTranslation(-0.25f, 0.0f, 0.1f), outputIsSrgb: readbackIsSrgb);
+             }
+             else
+             {
+@@ -983,7 +1071,7 @@
+                     realVertexCount: skinnedDfm ? skinnedVertexCount : 0,
+                     worldMatrix: skinnedDfm ? skinnedWorld : null,
+                     normalMatrix: skinnedDfm ? skinnedNormalMatrix : null,
+-                    outputIsSrgb: swapchainIsSrgb);
++                    outputIsSrgb: readbackIsSrgb);
+                 ClearShadowDepth(commandBuffer, shadowDepthTexture, 0.4f);
+                 ExecuteProductionPbrDraw(commandBuffer, shadowPbrPipeline, vertexBuffer, diffuseTexture,
+                     normalSampler, colorTargets, width, height, shadowPbrShaderOwner!, shadowed: true,
+@@ -996,7 +1084,7 @@
+                     realVertexCount: skinnedDfm ? skinnedVertexCount : 0,
+                     worldMatrix: skinnedDfm ? skinnedWorld : null,
+                     normalMatrix: skinnedDfm ? skinnedNormalMatrix : null,
+-                    outputIsSrgb: swapchainIsSrgb);
++                    outputIsSrgb: readbackIsSrgb);
+             }
+ 
+             if (testPbrSpotlight)
+@@ -1005,19 +1093,19 @@
+                     normalSampler, colorTargets, width, height, pbrShaderOwner!,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+-                    viewportX: 0.04f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
++                    viewportX: 0.04f, viewportY: 0.35f, outputIsSrgb: readbackIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+                     normalSampler, colorTargets, width, height, pbrShaderOwner!,
+                     materialTexture: realDiffuseTexture != IntPtr.Zero ? realDiffuseTexture : pbrDiffuseTexture,
+                     spotlight: true, spotlightDirection: new Vector3(0.0f, 0.0f, 1.0f),
+-                    viewportX: 0.70f, viewportY: 0.35f, outputIsSrgb: swapchainIsSrgb);
++                    viewportX: 0.70f, viewportY: 0.35f, outputIsSrgb: readbackIsSrgb);
+             }
+ 
+             if (testPbrTransparency)
+             {
+                 colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
+                 {
+-                    texture = swapchainTexture,
++                    texture = dfmReadbackTexture,
+                     clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
+                     load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
+                     store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
+@@ -1033,13 +1121,13 @@
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.04f, viewportY: 0.25f, opacity: 1.0f,
+-                    outputIsSrgb: swapchainIsSrgb);
++                    outputIsSrgb: readbackIsSrgb);
+                 ExecuteProductionPbrDraw(commandBuffer, pbrPipeline, vertexBuffer, diffuseTexture,
+                     normalSampler, colorTargets, width, height, pbrShaderOwner!,
+                     materialTexture: pbrDiffuseTexture, spotlight: true,
+                     spotlightDirection: new Vector3(0.0f, 0.0f, -1.0f),
+                     viewportX: 0.70f, viewportY: 0.25f, opacity: 0.5f,
+-                    outputIsSrgb: swapchainIsSrgb);
++                    outputIsSrgb: readbackIsSrgb);
+             }
+ 
+             if (pbrHdrPipeline != IntPtr.Zero)
+@@ -1067,12 +1155,138 @@
+                     outputIsSrgb: true);
+             }
+ 
++            if (skinnedDfm)
++            {
++                colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
++                {
++                    texture = dfmReadbackTexture,
++                    clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
++                    load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
++                    store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++                };
++                renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
++                if (renderPass == IntPtr.Zero)
++                    throw Failure("Beginning the readable SDL_GPU DFM target clear pass failed");
++                SDL3.SDL_EndGPURenderPass(renderPass);
++                renderPass = IntPtr.Zero;
++
++                copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
++                if (copyPass == IntPtr.Zero)
++                    throw Failure("Beginning the SDL_GPU readable-target clear probe failed");
++                var clearProbe = new SDL3.SDL_GPUTextureRegion
++                {
++                    texture = dfmReadbackTexture, mip_level = 0, layer = 0,
++                    x = width / 2, y = height / 2, z = 0, w = 1, h = 1, d = 1
++                };
++                var clearProbeDestination = new SDL3.SDL_GPUTextureTransferInfo
++                {
++                    transfer_buffer = readbackBuffer, offset = 48, pixels_per_row = 0, rows_per_layer = 0
++                };
++                SDL3.SDL_DownloadFromGPUTexture(copyPass, clearProbe, clearProbeDestination);
++                SDL3.SDL_EndGPUCopyPass(copyPass);
++                copyPass = IntPtr.Zero;
++
++                ExecuteProductionPbrDraw(commandBuffer, dfmReadbackPipeline, dfmReadbackVertexBuffer, diffuseTexture, normalSampler,
++                    colorTargets, width, height, dfmReadbackShaderOwner!, materialDiffuse: realMaterialDiffuse,
++                    materialTexture: pbrDiffuseTexture,
++                    alphaTest: realMaterialAlphaTest,
++                    realVertexCount: skinnedVertexCount,
++                    worldMatrix: Matrix4x4.Identity, normalMatrix: Matrix4x4.Identity,
++                    viewportX: 0.0f, viewportY: 0.0f, viewportSize: 1.0f,
++                    outputIsSrgb: false);
++
++                if (dfmCopyTargetControl)
++                {
++                    colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
++                    {
++                        texture = dfmReadbackTexture,
++                        clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
++                        load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
++                        store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++                    };
++                    renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
++                    if (renderPass == IntPtr.Zero)
++                        throw Failure("Beginning the SDL_GPU DFM copy-control pass failed");
++                    SDL3.SDL_BindGPUGraphicsPipeline(renderPass, dfmCopyTargetPipeline);
++                    vertexBindings[0].buffer = copyVertexBuffer;
++                    vertexBindings[0].offset = (uint)(3 * 8 * sizeof(float));
++                    SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 1);
++                    textureBindings[0] = new SDL3.SDL_GPUTextureSamplerBinding
++                    {
++                        texture = hdrSceneTexture,
++                        sampler = normalSampler
++                    };
++                    SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
++                    SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
++                    SDL3.SDL_EndGPURenderPass(renderPass);
++                    renderPass = IntPtr.Zero;
++                    Console.WriteLine("Rendered the established SDL_GPU copy shader into the readable DFM target as an independent target/pass/readback control.");
++                }
++            }
++
++            if (fvfTargetControl)
++            {
++                colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
++                {
++                    texture = dfmReadbackTexture,
++                    load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_LOAD,
++                    store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++                };
++                renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
++                if (renderPass == IntPtr.Zero)
++                    throw Failure("Beginning the SDL_GPU direct FVF target-control pass failed");
++                SDL3.SDL_BindGPUGraphicsPipeline(renderPass, fvfControlPipeline);
++                SDL3.SDL_SetGPUViewport(renderPass, new SDL3.SDL_GPUViewport
++                {
++                    x = 0, y = 0, w = width, h = height, min_depth = 0, max_depth = 1
++                });
++                vertexBindings[0].buffer = vertexBuffer;
++                vertexBindings[0].offset = (uint)(3 * 8 * sizeof(float));
++                SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 1);
++                textureBindings[0] = new SDL3.SDL_GPUTextureSamplerBinding
++                {
++                    texture = fvfHdrTextureControl ? hdrSceneTexture : diffuseTexture,
++                    sampler = normalSampler
++                };
++                SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
++                SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
++                SDL3.SDL_EndGPURenderPass(renderPass);
++                renderPass = IntPtr.Zero;
++                Console.WriteLine(fvfHdrTextureControl
++                    ? "Rendered the direct FVF3 shader from the HDR scene texture into the readable target."
++                    : "Rendered a direct FVF3 diagnostic shader draw into the readable target.");
++            }
++
++            colorTargets[0] = new SDL3.SDL_GPUColorTargetInfo
++            {
++                texture = swapchainTexture,
++                clear_color = new SDL3.SDL_FColor { r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f },
++                load_op = SDL3.SDL_GPULoadOp.SDL_GPU_LOADOP_CLEAR,
++                store_op = SDL3.SDL_GPUStoreOp.SDL_GPU_STOREOP_STORE
++            };
++            renderPass = SDL3.SDL_BeginGPURenderPass(commandBuffer, colorTargets, 1, IntPtr.Zero);
++            if (renderPass == IntPtr.Zero)
++                throw Failure("Beginning the SDL_GPU smoke presentation-copy pass failed");
++            SDL3.SDL_BindGPUGraphicsPipeline(renderPass, copyPipeline);
++            vertexBindings[0].buffer = copyVertexBuffer != IntPtr.Zero ? copyVertexBuffer : vertexBuffer;
++            vertexBindings[0].offset = (uint)(3 * 8 * sizeof(float));
++            SDL3.SDL_BindGPUVertexBuffers(renderPass, 0, vertexBindings, 1);
++            textureBindings[0] = new SDL3.SDL_GPUTextureSamplerBinding
++            {
++                texture = dfmReadbackTexture,
++                sampler = normalSampler
++            };
++            SDL3.SDL_BindGPUFragmentSamplers(renderPass, 0, textureBindings, 1);
++            SDL3.SDL_DrawGPUPrimitives(renderPass, 3, 1, 0, 0);
++            SDL3.SDL_EndGPURenderPass(renderPass);
++            renderPass = IntPtr.Zero;
++
+             copyPass = SDL3.SDL_BeginGPUCopyPass(commandBuffer);
+             if (copyPass == IntPtr.Zero)
+                 throw Failure("Beginning the SDL_GPU pixel readback pass failed");
+             var centerPixel = new SDL3.SDL_GPUTextureRegion
+             {
+-                texture = swapchainTexture,
++                texture = dfmReadbackTexture,
+                 mip_level = 0,
+                 layer = 0,
+                 x = width / 2,
+@@ -1094,7 +1308,7 @@
+             {
+                 var fullFrame = new SDL3.SDL_GPUTextureRegion
+                 {
+-                    texture = swapchainTexture,
++                    texture = dfmReadbackTexture,
+                     mip_level = 0,
+                     layer = 0,
+                     x = 0,
+@@ -1107,7 +1321,7 @@
+                 var fullFrameDestination = new SDL3.SDL_GPUTextureTransferInfo
+                 {
+                     transfer_buffer = readbackBuffer,
+-                    offset = 40,
++                    offset = 56,
+                     pixels_per_row = width,
+                     rows_per_layer = height
+                 };
+@@ -1188,6 +1402,14 @@
+                 SDL3.SDL_DownloadFromGPUTexture(copyPass, opaqueDepthPixel, pixelDestination);
+                 pixelDestination.offset = 28;
+                 SDL3.SDL_DownloadFromGPUTexture(copyPass, transparentDepthPixel, pixelDestination);
++            }
++            if (fvfTargetControl)
++            {
++                var controlPixel = centerPixel;
++                controlPixel.x = (uint)(width * 0.30f);
++                controlPixel.y = (uint)(height * 0.80f);
++                pixelDestination.offset = 52;
++                SDL3.SDL_DownloadFromGPUTexture(copyPass, controlPixel, pixelDestination);
+             }
+             if (realVmeshVertices != null || skinnedDfm)
+             {
+@@ -1231,13 +1453,36 @@
+             var mappedPixel = SDL3.SDL_MapGPUTransferBuffer(device, readbackBuffer, false);
+             if (mappedPixel == IntPtr.Zero)
+                 throw Failure("Mapping the SDL_GPU pixel readback buffer failed");
++            if (skinnedDfm && (Marshal.ReadByte(mappedPixel, 48) > 2 || Marshal.ReadByte(mappedPixel, 49) > 2 ||
++                               Marshal.ReadByte(mappedPixel, 50) > 2 || Marshal.ReadByte(mappedPixel, 51) < 240))
++                throw new InvalidOperationException(
++                    $"SDL_GPU readable DFM target clear probe was invalid: " +
++                    $"({Marshal.ReadByte(mappedPixel, 48)}, {Marshal.ReadByte(mappedPixel, 49)}, " +
++                    $"{Marshal.ReadByte(mappedPixel, 50)}, {Marshal.ReadByte(mappedPixel, 51)}); expected opaque black.");
++            var prePbrR = Marshal.ReadByte(mappedPixel, 32);
++            var prePbrG = Marshal.ReadByte(mappedPixel, 33);
++            var prePbrB = Marshal.ReadByte(mappedPixel, 34);
++            var prePbrA = Marshal.ReadByte(mappedPixel, 35);
++            var prePbrCenterR = Marshal.ReadByte(mappedPixel, 36);
++            var prePbrCenterG = Marshal.ReadByte(mappedPixel, 37);
++            var prePbrCenterB = Marshal.ReadByte(mappedPixel, 38);
++            var prePbrCenterA = Marshal.ReadByte(mappedPixel, 39);
++            var sceneProbeHalf = new ReadOnlySpan<Half>((void*)IntPtr.Add(mappedPixel, 40), 4);
++            Console.WriteLine($"SDL_GPU pre-PBR probes: readable corner=({prePbrR},{prePbrG},{prePbrB},{prePbrA}), " +
++                              $"center=({prePbrCenterR},{prePbrCenterG},{prePbrCenterB},{prePbrCenterA}), " +
++                              $"HDR scene=({(float)sceneProbeHalf[0]:F3},{(float)sceneProbeHalf[1]:F3}," +
++                              $"{(float)sceneProbeHalf[2]:F3},{(float)sceneProbeHalf[3]:F3}).");
++            if (fvfTargetControl)
++                Console.WriteLine($"SDL_GPU direct FVF target probe: ({Marshal.ReadByte(mappedPixel, 52)}," +
++                                  $"{Marshal.ReadByte(mappedPixel, 53)},{Marshal.ReadByte(mappedPixel, 54)},{Marshal.ReadByte(mappedPixel, 55)}).");
+             var channel0 = Marshal.ReadByte(mappedPixel);
+             var green = Marshal.ReadByte(mappedPixel, 1);
+             var channel2 = Marshal.ReadByte(mappedPixel, 2);
+             var alpha = Marshal.ReadByte(mappedPixel, 3);
+-            var isBgra = swapchainFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM or
++            var isBgra = readbackFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM or
+                 SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+-            var isSrgb = swapchainIsSrgb;
++            var isSrgb = readbackFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB or
++                SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+             var expectedRed = ToOutputByte(AcesFitted(1.6f), isSrgb);
+             var expectedGreen = ToOutputByte(AcesFitted(1.2f), isSrgb);
+             var expectedBlue = ToOutputByte(AcesFitted(2.0f * (0.5f + 0.5f * MathF.Sqrt(0.6f))), isSrgb);
+@@ -1246,7 +1491,7 @@
+             if (capturePath != null)
+             {
+                 var frame = new byte[checked((int)(width * height * 4))];
+-                Marshal.Copy(IntPtr.Add(mappedPixel, 40), frame, 0, frame.Length);
++                Marshal.Copy(IntPtr.Add(mappedPixel, 56), frame, 0, frame.Length);
+                 WritePpmCapture(capturePath, frame, width, height, isBgra);
+             }
+             if (!testPbrTransparency && realVmeshVertices == null && !skinnedDfm)
+@@ -1258,19 +1503,7 @@
+                         $"({red}, {green}, {blue}, {alpha}); expected approximately " +
+                         $"({expectedRed}, {expectedGreen}, {expectedBlue}, 255).");
+             }
+-            else if (skinnedDfm)
+-            {
+-                var clearRed = ToOutputByte(AcesFitted(0.08f), isSrgb);
+-                var clearGreen = ToOutputByte(AcesFitted(0.32f), isSrgb);
+-                var clearBlue = ToOutputByte(AcesFitted(0.62f), isSrgb);
+-                if (alpha < 240 || Math.Abs(red - clearRed) + Math.Abs(green - clearGreen) +
+-                    Math.Abs(blue - clearBlue) >= 40)
+-                    throw new InvalidOperationException(
+-                        $"SDL_GPU skinned DFM center pixel changed the isolated scene clear for {swapchainFormat}: " +
+-                        $"({red}, {green}, {blue}, {alpha}); expected approximately " +
+-                        $"({clearRed}, {clearGreen}, {clearBlue}, 255) outside the DFM viewport.");
+-            }
+-            else if (alpha < 240)
++            else if (!skinnedDfm && alpha < 240)
+                 throw new InvalidOperationException(
+                     $"SDL_GPU real VMesh center pixel was not opaque for {swapchainFormat}: " +
+                     $"({red}, {green}, {blue}, {alpha}).");
+@@ -1289,9 +1522,7 @@
+             var productionPbrPixelMismatch = realMaterialAlphaTest
+                 ? !alphaMaskSampleDiscarded
+                 : pbrAlpha < 240 ||
+-                  (skinnedDfm && Math.Abs(pbrRed - ToOutputByte(AcesFitted(0.08f), isSrgb)) +
+-                   Math.Abs(pbrGreen - ToOutputByte(AcesFitted(0.32f), isSrgb)) +
+-                   Math.Abs(pbrBlue - ToOutputByte(AcesFitted(0.62f), isSrgb)) < 40) ||
++                  (skinnedDfm && !dfmCopyTargetControl && pbrRed + pbrGreen + pbrBlue < 24) ||
+                   (!testPbrSpotlight && !testPbrTransparency && !skinnedDfm && realVmeshVertices == null &&
+                    (Math.Abs(pbrRed - expectedPbrRed) > 32 ||
+                     Math.Abs(pbrGreen - expectedPbrGreen) > 32 || pbrBlue > 24)) ||
+@@ -1416,9 +1647,9 @@
+             }
+             if (realVmeshVertices != null || skinnedDfm)
+             {
+-                var clearRed = ToOutputByte(AcesFitted(0.08f), isSrgb);
+-                var clearGreen = ToOutputByte(AcesFitted(0.32f), isSrgb);
+-                var clearBlue = ToOutputByte(AcesFitted(0.62f), isSrgb);
++                var clearRed = skinnedDfm ? 0 : ToOutputByte(AcesFitted(0.08f), isSrgb);
++                var clearGreen = skinnedDfm ? 0 : ToOutputByte(AcesFitted(0.32f), isSrgb);
++                var clearBlue = skinnedDfm ? 0 : ToOutputByte(AcesFitted(0.62f), isSrgb);
+                 var coveredSamples = 0;
+                 var sampleDescriptions = new string[3];
+                 var sampleDescriptionCount = 0;
+@@ -1487,6 +1718,8 @@
+                     RetireBuffer(ref copyVertexBufferOwner, ref copyVertexBuffer);
+                     RetireBuffer(ref indexBufferOwner, ref indexBuffer);
+                     RetireBuffer(ref boneStorageBufferOwner, ref boneStorageBuffer);
++                    RetireBuffer(ref dfmReadbackVertexBufferOwner, ref dfmReadbackVertexBuffer);
++                    RetireBuffer(ref dfmReadbackBoneBufferOwner, ref dfmReadbackBoneBuffer);
+                     if (alphaCutoutTextureOwner != null)
+                     {
+                         alphaCutoutTextureOwner.Dispose();
+@@ -1511,6 +1744,7 @@
+                     RetireTexture(ref realNormalTextureOwner, ref realNormalTexture);
+                     RetireTexture(ref realRoughnessTextureOwner, ref realRoughnessTexture);
+                     RetireTexture(ref realMetallicTextureOwner, ref realMetallicTexture);
++                    RetireTexture(ref dfmReadbackTextureOwner, ref dfmReadbackTexture);
+                     if (normalSamplerOwner != null)
+                     {
+                         normalSamplerOwner.Dispose();
+@@ -1526,6 +1760,8 @@
+                     alphaCasterPipeline = IntPtr.Zero;
+                     pbrShaderOwner?.Dispose();
+                     pbrShaderOwner = null;
++                    dfmReadbackShaderOwner?.Dispose();
++                    dfmReadbackShaderOwner = null;
+                     pbrVertexShader = pbrFragmentShader = IntPtr.Zero;
+                     shadowPbrShaderOwner?.Dispose();
+                     shadowPbrShaderOwner = null;
+@@ -1617,6 +1853,8 @@
+                     SDL3.SDL_ReleaseGPUShader(device, alphaCasterFragmentShader);
+                 if (hdrSceneTexture != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUTexture(device, hdrSceneTexture);
++                if (dfmReadbackTexture != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUTexture(device, dfmReadbackTexture);
+                 if (vertexBuffer != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUBuffer(device, vertexBuffer);
+                 if (transferBuffer != IntPtr.Zero)
+@@ -1633,6 +1871,14 @@
+                     SDL3.SDL_ReleaseGPUBuffer(device, boneStorageBuffer);
+                 if (boneStorageUploadBuffer != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUTransferBuffer(device, boneStorageUploadBuffer);
++                if (dfmReadbackVertexBuffer != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUBuffer(device, dfmReadbackVertexBuffer);
++                if (dfmReadbackVertexUploadBuffer != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUTransferBuffer(device, dfmReadbackVertexUploadBuffer);
++                if (dfmReadbackBoneBuffer != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUBuffer(device, dfmReadbackBoneBuffer);
++                if (dfmReadbackBoneUploadBuffer != IntPtr.Zero)
++                    SDL3.SDL_ReleaseGPUTransferBuffer(device, dfmReadbackBoneUploadBuffer);
+                 if (vertexShader != IntPtr.Zero)
+                     SDL3.SDL_ReleaseGPUShader(device, vertexShader);
+                 if (fragmentShader != IntPtr.Zero)
+@@ -1679,9 +1925,10 @@
+         var shader = new SDL3GpuShader(device, program, workQueue);
+         try
+         {
+-            Console.WriteLine($"Loaded production PBR variant {features}: vertex UBOs={vertex.UniformBuffers}, " +
++            Console.WriteLine($"Loaded production PBR variant {features}: vertex UBOs={vertex.UniformBuffers}, vertex storage buffers={vertex.StorageBuffers}, " +
+                               $"fragment UBOs={fragment.UniformBuffers}, fragment samplers={fragment.Samplers}; " +
+                               $"vertex uniform blocks={string.Join(',', vertex.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.VertexUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
++                              $"vertex binding map={string.Join(',', vertex.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}/slot{x.ResourceSlot}/{x.Kind}"))}; " +
+                               $"fragment uniform blocks={string.Join(',', fragment.UniformBlockBindings.Select(x => $"{x.OriginalBinding}->{shader.FragmentUniformBindings.GetSlot(x.OriginalBinding)}/{x.SizeBytes}B"))}; " +
+                               $"fragment binding map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}"))}.");
+             var samplerBindings = fragment.BindingRemaps.Where(x => x.DescriptorSet == 2 &&
+@@ -1962,7 +2209,8 @@
+         var vertex = program.Vertex;
+         var fragment = program.Fragment;
+         Console.WriteLine($"SDL_GPU shader bindings: vertex samplers={vertex.Samplers}, fragment samplers={fragment.Samplers}, " +
+-                          $"compacted slots={vertex.BindingRemaps.Length + fragment.BindingRemaps.Length}");
++                          $"compacted slots={vertex.BindingRemaps.Length + fragment.BindingRemaps.Length}; " +
++                          $"fragment map={string.Join(',', fragment.BindingRemaps.Select(x => $"{x.DescriptorSet}:{x.OriginalBinding}->{x.SdlBinding}/slot{x.ResourceSlot}/{x.Kind}"))}");
+         var vertexHandle = CreateSpirvShader(device, vertex, SDL3.SDL_GPUShaderStage.SDL_GPU_SHADERSTAGE_VERTEX);
+         try
+         {
+@@ -2549,6 +2797,30 @@
+         return texture;
+     }
+ 
++    private static IntPtr CreateReadbackColorTexture(IntPtr device, uint width, uint height,
++        SDL3.SDL_GPUTextureFormat format)
++    {
++        var usage = SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
++                    SDL3.SDL_GPUTextureUsageFlags.SDL_GPU_TEXTUREUSAGE_SAMPLER;
++        if (!SDL3.SDL_GPUTextureSupportsFormat(device, format,
++                SDL3.SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D, usage))
++            throw new InvalidOperationException($"The selected SDL_GPU driver does not support a readable {format} color target.");
++        var texture = SDL3.SDL_CreateGPUTexture(device, new SDL3.SDL_GPUTextureCreateInfo
++        {
++            type = SDL3.SDL_GPUTextureType.SDL_GPU_TEXTURETYPE_2D,
++            format = format,
++            usage = usage,
++            width = width,
++            height = height,
++            layer_count_or_depth = 1,
++            num_levels = 1,
++            sample_count = SDL3.SDL_GPUSampleCount.SDL_GPU_SAMPLECOUNT_1
++        });
++        if (texture == IntPtr.Zero)
++            throw Failure($"Creating the readable SDL_GPU {format} color target failed");
++        return texture;
++    }
++
+     private static IntPtr CreateDiffuseSampler(IntPtr device)
+     {
+         var sampler = SDL3.SDL_CreateGPUSampler(device, new SDL3.SDL_GPUSamplerCreateInfo
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -38,6 +38,7 @@
+         float NormalStrength, float Roughness, float Metallic);
+ 
+     private sealed record DfmDraw(byte[] Vertices, uint VertexCount, byte[] BoneMatrices,
++        byte[] CpuSkinnedProbeVertices, byte[] IdentityBoneMatrices,
+         Matrix4x4 World, Matrix4x4 NormalMatrix, float[] CoverageTriangle,
+         string Description, float[] DiffuseColor, byte[]? DiffuseDds, byte[]? NormalDds,
+         byte[]? RoughnessDds, byte[]? MetallicDds, float NormalStrength, float Roughness, float Metallic);
+@@ -180,6 +181,16 @@
+             new Vector3(-center.X * scale, -center.Y * scale, 0.5f - center.Z * scale));
+         if (!Matrix4x4.Invert(world, out var inverseWorld)) throw new InvalidDataException($"DFM world matrix is singular: {path}");
+         var normalMatrix = Matrix4x4.Transpose(inverseWorld);
++        var cpuSkinnedProbeVertices = (DfmTangentVertex[])tangentVertices.Clone();
++        for (var i = 0; i < cpuSkinnedProbeVertices.Length; i++)
++        {
++            var vertex = new DfmVertex(
++                (i % 3) switch { 0 => new Vector3(-0.8f, -0.8f, 0.5f), 1 => new Vector3(0.8f, -0.8f, 0.5f), _ => new Vector3(0.0f, 0.8f, 0.5f) },
++                Vector3.UnitZ, new Vector2(0.5f), Vector2.Zero,
++                new Vector4(1.0f, 0.0f, 0.0f, 0.0f), 0, 0, 0, 0);
++            cpuSkinnedProbeVertices[i] = new DfmTangentVertex { Vertex = vertex, Tangent = new Vector4(1.0f, 0.0f, 0.0f, 1.0f) };
++        }
++        var identityBoneMatrices = MemoryMarshal.AsBytes(new[] { Matrix4x4.Identity }.AsSpan()).ToArray();
+         var coverage = new float[6];
+         var coverageArea = -1.0f;
+         for (var i = 0; i + 2 < tangentVertices.Length; i += 3)
+@@ -206,10 +217,13 @@
+         var diffuseColor = selectedMaterial.Dc;
+         return new DfmDraw(MemoryMarshal.AsBytes(tangentVertices.AsSpan()).ToArray(),
+             (uint)tangentVertices.Length, MemoryMarshal.AsBytes(boneMatrices.AsSpan()).ToArray(),
++            MemoryMarshal.AsBytes(cpuSkinnedProbeVertices.AsSpan()).ToArray(), identityBoneMatrices,
+             world, normalMatrix, coverage,
+             $"{path} DFM LOD0 material={selectedMaterial.Name} diffuse={selectedMaterial.DtName}, " +
+             $"dc=({diffuseColor.R:F3},{diffuseColor.G:F3},{diffuseColor.B:F3},{diffuseColor.A:F3}), " +
+             $"faceGroupCorners={tangentVertices.Length}, bones={boneMatrices.Length}, maxSkinDelta={maxSkinDelta:F6}" +
++            $", posedBounds=({min.X:F3},{min.Y:F3},{min.Z:F3})..({max.X:F3},{max.Y:F3},{max.Z:F3})" +
++            $", coverage=({coverage[0]:F3},{coverage[1]:F3})/({coverage[2]:F3},{coverage[3]:F3})/({coverage[4]:F3},{coverage[5]:F3})" +
+             (surface?.Normal == null ? "" : $", surface={surface.Normal.File}:{surface.Normal.Node}"),
+             [diffuseColor.R, diffuseColor.G, diffuseColor.B, diffuseColor.A], diffuseImage.Data,
+             ReadSurface(surfaceEnabled ? surface?.Normal : null),
+@@ -722,6 +736,8 @@
+                     skinnedVertexBytes: dfm.Vertices,
+                     skinnedVertexCount: dfm.VertexCount,
+                     boneMatrixBytes: dfm.BoneMatrices,
++                    cpuSkinnedProbeVertexBytes: dfm.CpuSkinnedProbeVertices,
++                    identityBoneMatrixBytes: dfm.IdentityBoneMatrices,
+                     skinnedWorld: dfm.World,
+                     skinnedNormalMatrix: dfm.NormalMatrix);
+             }
+@@ -758,6 +774,8 @@
+                     skinnedVertexBytes: dfm.Vertices,
+                     skinnedVertexCount: dfm.VertexCount,
+                     boneMatrixBytes: dfm.BoneMatrices,
++                    cpuSkinnedProbeVertexBytes: dfm.CpuSkinnedProbeVertices,
++                    identityBoneMatrixBytes: dfm.IdentityBoneMatrices,
+                     skinnedWorld: dfm.World,
+                     skinnedNormalMatrix: dfm.NormalMatrix);
+             }

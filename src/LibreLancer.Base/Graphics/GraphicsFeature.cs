@@ -5,6 +5,8 @@ public enum GraphicsFeature
     GLES,
     Anisotropy,
     S3TC,
+    RGTC,
     DebugInfo,
-    LargeStorageBuffers
+    LargeStorageBuffers,
+    ZeroToOneClipDepth
 }

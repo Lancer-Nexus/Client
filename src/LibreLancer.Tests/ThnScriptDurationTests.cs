@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Numerics;
 using LibreLancer.Thn;
 using LibreLancer.Thn.Events;
@@ -112,7 +112,7 @@ public class ThnScriptDurationTests
         path.Translate = new Vector3(100, 0, 0);
         child.Update();
         Assert.Equal(new Vector3(10, 0, 0), child.GetTransform().Position);
-        Assert.Equal(new Vector3(10, 0, 0), child.Object!.WorldTransform.Position);
+        Assert.Equal(new Vector3(10, 0, 0), child.Object!.Transform.Position);
     }
 
     [Fact]
@@ -152,7 +152,7 @@ public class ThnScriptDurationTests
         parent.Translate = new Vector3(100, 0, 0);
         child.Update();
         Assert.Equal(new Vector3(10, 0, 0), child.GetTransform().Position);
-        Assert.Equal(new Vector3(10, 0, 0), child.Object!.WorldTransform.Position);
+        Assert.Equal(new Vector3(10, 0, 0), child.Object!.Transform.Position);
     }
 
     private sealed class ProbeEvent : ThnEvent

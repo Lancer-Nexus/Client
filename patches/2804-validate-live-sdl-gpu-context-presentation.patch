@@ -1,0 +1,258 @@
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTexture2D.cs
+@@ -113,7 +113,7 @@
+         var elementSize = Marshal.SizeOf<T>();
+         if (count != required / elementSize)
+             throw new ArgumentException($"Texture upload contains {count} elements; the requested region requires {required / elementSize}.", nameof(count));
+-        if (formatInfo.Compressed ? elementSize != 1 : elementSize != formatInfo.BytesPerPixel)
++        if (formatInfo.Compressed ? elementSize != 1 : elementSize != 1 && elementSize != formatInfo.BytesPerPixel)
+             throw new ArgumentException($"Element size {elementSize} does not match the {Format} texture format.", nameof(data));
+         if (bytes.Length != required)
+             throw new ArgumentException($"Texture upload contains {bytes.Length} bytes; the {region.Width}x{region.Height} {Format} region requires {required}.", nameof(count));
+@@ -184,15 +184,13 @@
+             throw new ArgumentOutOfRangeException(nameof(start));
+         var bytesPerElement = Marshal.SizeOf<T>();
+         var required = RequiredBytes(region.Width, region.Height, formatInfo);
+-        if (bytesPerElement != formatInfo.BytesPerPixel || required % bytesPerElement != 0 ||
+-            count < checked(region.Width * region.Height))
++        if ((bytesPerElement != 1 && bytesPerElement != formatInfo.BytesPerPixel) ||
++            required % bytesPerElement != 0 || count < required / bytesPerElement)
+             throw new ArgumentException("Texture readback destination is too small or has the wrong element size.", nameof(data));
+         var bytes = Readback(level, region);
+         bytes = ConvertPackedChannelOrder(bytes, Format) ?? bytes;
+-        var destination = MemoryMarshal.AsBytes(data.AsSpan(start, checked(region.Width * region.Height)));
+-        var rowBytes = checked(region.Width * bytesPerElement);
+-        for (var row = 0; row < region.Height; row++)
+-            bytes.AsSpan(row * rowBytes, rowBytes).CopyTo(destination.Slice(row * rowBytes, rowBytes));
++        var destination = MemoryMarshal.AsBytes(data.AsSpan(start, required / bytesPerElement));
++        bytes.AsSpan().CopyTo(destination);
+     }
+ 
+     private unsafe byte[] Readback(int level, Rectangle region)
+diff --git a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
+--- a/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuTextureCube.cs
+@@ -112,7 +112,8 @@
+             throw new ArgumentOutOfRangeException(nameof(rect), "Cubemap upload region is outside the selected mip face.");
+         var required = SDL3GpuTexture2D.RequiredBytes(region.Width, region.Height, formatInfo);
+         var elementSize = Marshal.SizeOf<T>();
+-        if (count != required / elementSize || elementSize != (formatInfo.Compressed ? 1 : formatInfo.BytesPerPixel))
++        if (count != required / elementSize ||
++            (formatInfo.Compressed ? elementSize != 1 : elementSize != 1 && elementSize != formatInfo.BytesPerPixel))
+             throw new ArgumentException($"Cubemap upload has {count} elements; the {region.Width}x{region.Height} {Format} face region requires {required} bytes with {elementSize}-byte elements.", nameof(count));
+         var bytes = MemoryMarshal.AsBytes(data.AsSpan(start, count));
+         if (bytes.Length != required)
+diff --git a/src/LibreLancer.Base/Graphics/DrawList2D.cs b/src/LibreLancer.Base/Graphics/DrawList2D.cs
+--- a/src/LibreLancer.Base/Graphics/DrawList2D.cs
++++ b/src/LibreLancer.Base/Graphics/DrawList2D.cs
+@@ -188,6 +188,7 @@
+             rc.BlendMode = call.BlendMode;
+             var swizzle = tex.Format != SurfaceFormat.R8 ? 1 : 0;
+             ren.ImgShader.SetUniformBlock(3, ref swizzle);
++            rc.Apply();
+             vbo.VertexBuffer?.Draw(PrimitiveTypes.TriangleList, call.BaseVertex, call.StartIndex, call.PrimitiveCount);
+             if (call.Clip != null)
+             {
+diff --git a/src/lancer/SdlGpuContextSmoke.cs b/src/lancer/SdlGpuContextSmoke.cs
+new file mode 100644
+--- /dev/null
++++ b/src/lancer/SdlGpuContextSmoke.cs
+@@ -0,0 +1,103 @@
++using System;
++using LibreLancer;
++using LibreLancer.Graphics;
++using LibreLancer.Platforms;
++
++namespace lancer;
++
++/// <summary>Exercises the selected SDL_GPU IRenderContext, presentation target and screenshot readback.</summary>
++internal static class SdlGpuContextSmoke
++{
++    public static int Run()
++    {
++        try
++        {
++            var game = new ContextSmokeGame();
++            game.ScreenshotSave = game.OnScreenshot;
++            game.Run();
++            return game.ExitCode;
++        }
++        catch (Exception exception)
++        {
++            Console.Error.WriteLine($"SDL_GPU render-context smoke failed: {exception}");
++            return 1;
++        }
++    }
++
++    private sealed class ContextSmokeGame() : Game(96, 64, false,
++        GameConfiguration.SDL(GraphicsBackend.SDLGpuVulkan))
++    {
++        private static readonly Color4 expected = Color4.Magenta;
++        private int phase;
++        private int resizeWaitFrames;
++        public int ExitCode { get; private set; } = 1;
++
++        protected override void Load()
++        {
++            if (!string.Equals(Renderer, "vulkan", StringComparison.OrdinalIgnoreCase))
++                throw new InvalidOperationException($"SDL_GPU Vulkan was requested but the active renderer is '{Renderer}'.");
++            RenderContext.ClearColor = expected;
++            Console.WriteLine($"Live SDL_GPU IRenderContext renderer: {Renderer}.");
++        }
++
++        protected override void Draw(double elapsed)
++        {
++            if (phase == 0)
++            {
++                RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
++                RenderContext.ClearColor = expected;
++                RenderContext.ClearAll();
++                DrawUiProbe();
++                Screenshot("sdl-gpu-context-smoke-initial");
++                return;
++            }
++            if (phase != 1)
++                return;
++            if (++resizeWaitFrames > 120)
++                throw new TimeoutException($"SDL_GPU presentation target resize timed out at {Width}x{RenderContext.DrawableSize.Y}.");
++            if (Width != 128 || RenderContext.DrawableSize.Y != 80)
++                return;
++            RenderContext.ReplaceViewport(0, 0, Width, RenderContext.DrawableSize.Y);
++            RenderContext.ClearColor = expected;
++            RenderContext.ClearAll();
++            DrawUiProbe();
++            phase = 2;
++            Screenshot("sdl-gpu-context-smoke-resized");
++        }
++
++        public void OnScreenshot(string? filename, int width, int height, Bgra8[] pixels)
++        {
++            if (width < 1 || height < 1 || pixels.Length < checked(width * height))
++                throw new InvalidOperationException($"SDL_GPU screenshot returned invalid dimensions {width}x{height}.");
++            var center = pixels[checked((height / 2) * width + width / 2)];
++            var corner = pixels[0];
++            if (center.R > 5 || center.G < 250 || center.B > 5 || center.A != 255 ||
++                corner.R < 250 || corner.G > 5 || corner.B < 250 || corner.A != 255)
++                throw new InvalidOperationException(
++                    $"SDL_GPU 2D UI draw/readback returned center {center}, corner {corner} at {width}x{height}; expected green over opaque magenta.");
++            if (phase == 0)
++            {
++                if (width != 96 || height != 64)
++                    throw new InvalidOperationException($"Initial SDL_GPU screenshot size was {width}x{height}, expected 96x64.");
++                Console.WriteLine($"SDL_GPU Renderer2D draw and screenshot readback passed at {width}x{height}: center {center}, corner {corner}.");
++                phase = 1;
++                resizeWaitFrames = 0;
++                SetWindowSizeForSmoke(128, 80);
++                return;
++            }
++            if (phase != 2 || width != 128 || height != 80)
++                throw new InvalidOperationException($"Resized SDL_GPU screenshot size was {width}x{height}, expected 128x80.");
++            Console.WriteLine($"SDL_GPU resized Renderer2D/readback passed at {width}x{height}: center {center}, corner {corner}.");
++            ExitCode = 0;
++            Exit();
++        }
++
++        private void DrawUiProbe()
++        {
++            var drawList = RenderContext.Renderer2D.CreateDrawList();
++            drawList.FillRectangle(new Rectangle(Width / 2 - 12,
++                RenderContext.DrawableSize.Y / 2 - 8, 24, 16), Color4.Lime);
++            drawList.Render();
++        }
++    }
++}
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -610,6 +610,11 @@
+     [STAThread]
+     public static void Main(string[] args)
+     {
++        if (args.Length == 1 && args[0] == "--sdl-gpu-context-smoke")
++        {
++            Environment.ExitCode = SdlGpuContextSmoke.Run();
++            return;
++        }
+         if (args.Length == 1 && args[0] == "--sdl-gpu-smoke")
+         {
+             Environment.ExitCode = SDL3GpuSmoke.Run(() => new FVFVertex(
+@@ -825,6 +830,7 @@
+             Console.WriteLine("       Standalone capture option: --pause-after-space-load (freeze simulation without opening the pause menu)");
+             Console.WriteLine("       Screenshot option: --capture-space-frame=<output.png> (standalone capture after 120 fixed particle-render updates with deterministic per-effect randomness)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-smoke (SDL3 GPU shader, pipeline, draw, and swapchain test)");
++            Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-context-smoke (live IRenderContext clear, presentation, and screenshot readback)");
+             Console.WriteLine("       Renderer backend diagnostic: --sdl-gpu-dds-upload-smoke (compressed two-mip DDS upload and retirement test)");
+             Console.WriteLine("       Renderer lighting diagnostic: --sdl-gpu-pbr-spotlight-smoke (production PBR in-cone/out-of-cone pixel check)");
+             Console.WriteLine("       Renderer alpha diagnostic: --sdl-gpu-pbr-transparency-smoke (production PBR alpha-blend pixel check)");
+diff --git a/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md b/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
+new file mode 100644
+--- /dev/null
++++ b/docs/evidence/renderer/sdl-gpu-context-presentation-smoke-20261101.md
+@@ -0,0 +1,30 @@
++# Live SDL_GPU context presentation smoke (2026-11-01)
++
++The asset-free `lancer --sdl-gpu-context-smoke` command selected the live
++`SDL3GpuRenderContext` through `--renderer-backend=sdl-gpu-vulkan`'s shared
++`GameConfiguration` path. It initialized `RenderContext`, including its
++embedded SMAA texture uploads, rendered a green `Renderer2D` rectangle over an
++opaque magenta clear into the owned presentation target, and captured pixels
++through `Game.ScreenshotSave`.
++
++Command:
++
++```sh
++LD_LIBRARY_PATH=/home/masterbee/.steam/debian-installation/steamrt64 \
++  dotnet src/lancer/bin/Release/net10.0/lancer.dll --sdl-gpu-context-smoke
++```
++
++The initial frame read back opaque green `(0, 255, 0, 255)` at the center and
++opaque magenta `(255, 0, 255, 255)` at the corner at 96×64. The smoke then
++resized the SDL window to 128×80, replaced the active viewport, rendered again,
++and confirmed both pixels at 128×80. The renderer reported `vulkan`; the
++process exited with status 0.
++
++This validates the live backend context, embedded uncompressed DDS byte uploads,
++the shared `Renderer2D` shader and dynamic geometry path, presentation-target
++resize, screenshot readback and BGRA channel order on the Steam Runtime SDL3
++Vulkan driver. SDL_GPU draws now apply the assembled `RenderContext` state before
++submitting geometry; the smoke exposed and verified this missing state handoff.
++The smoke uses no game-data assets and does not establish Retail/UI parity,
++post-processing or compatibility with other Vulkan drivers. No NAP archive was
++available under `Data/NAP` for a full client run.
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1843,3 +1843,16 @@
+ This rechecks the diagnostic GPU path only; it does not exercise the new live
+ `SDL3GpuRenderContext`. `Data/NAP` currently contains QA reports but no `.nap`
+ archives, so an asset-backed client launch was not performed.
++Patch 2804 fixes SDL_GPU uploads of uncompressed DDS data supplied as raw byte
++arrays, including the embedded SMAA textures required during `RenderContext`
++startup. It also applies the assembled `RenderContext` state before each
++`DrawList2D` geometry submission, so SDL_GPU receives its selected shader and
++pipeline state. The asset-free `--sdl-gpu-context-smoke` selects Vulkan through
++`GameConfiguration`, initializes the real shared `RenderContext`, draws a green
++rectangle over an opaque magenta clear, captures pixels through the engine
++callback, resizes the window, and repeats the pixel check. Center pixels were
++exact green and corner pixels exact magenta at 96×64 and 128×80. This covers
++context startup, shared 2D shader/dynamic geometry, presentation-target
++replacement and screenshot channel order on Steam Runtime SDL3/Vulkan. Retail
++assets, full UI/game rendering, post-processing and other Vulkan drivers remain
++unverified.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -738,3 +738,4 @@
+ | 2801 | Render SDL_GPU screen frames through an owned presentation target |
+ | 2802 | Add experimental SDL_GPU Vulkan client selection |
+ | 2803 | Record Steam Runtime SDL_GPU MSAA and swapchain-blit smoke |
++| 2804 | Validate live SDL_GPU context presentation and screenshot readback |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -646,3 +646,4 @@
+ client 2801-render-sdl-gpu-screen-frames-through-owned-target.patch
+ client 2802-add-experimental-sdl-gpu-vulkan-client-selection.patch
+ client 2803-record-steam-runtime-sdl-gpu-msaa-smoke.patch
++client 2804-validate-live-sdl-gpu-context-presentation.patch

@@ -15,7 +15,7 @@ internal static class ALUtils
             if (channels == 1)
                 return Al.AL_FORMAT_MONO8;
             else if (channels == 2)
-                return Al.AL_FORMAT_MONO16;
+                return Al.AL_FORMAT_STEREO8;
             else
                 throw new NotSupportedException(channels + "-channel data");
         }

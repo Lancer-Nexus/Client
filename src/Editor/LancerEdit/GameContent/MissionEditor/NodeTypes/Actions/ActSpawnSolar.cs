@@ -1,4 +1,5 @@
 ﻿using System.Linq;
+using ImGuiNET;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
@@ -24,7 +25,11 @@ public sealed class ActSpawnSolar : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Solar", undoBuffer, () => ref Data.Solar, lookups.Solars);
+        if (Controls.BeginEditorTable("ActSpawnSolarFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Solar", undoBuffer, () => ref Data.Solar, lookups.Solars);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

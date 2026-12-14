@@ -1,0 +1,302 @@
+diff --git a/src/LibreLancer.Base/Graphics/GraphicsBackend.cs b/src/LibreLancer.Base/Graphics/GraphicsBackend.cs
+new file mode 100644
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/GraphicsBackend.cs
+@@ -0,0 +1,8 @@
++namespace LibreLancer.Graphics;
++
++/// <summary>Selects the graphics API used by a platform window.</summary>
++public enum GraphicsBackend
++{
++    OpenGL,
++    SDLGpuVulkan
++}
+diff --git a/src/LibreLancer.Base/GameConfiguration.cs b/src/LibreLancer.Base/GameConfiguration.cs
+--- a/src/LibreLancer.Base/GameConfiguration.cs
++++ b/src/LibreLancer.Base/GameConfiguration.cs
+@@ -1,4 +1,5 @@
+ using System;
++using LibreLancer.Graphics;
+ using LibreLancer.Platforms;
+ 
+ namespace LibreLancer;
+@@ -6,6 +7,7 @@
+ public class GameConfiguration
+ {
+     public bool IsSDL { get; private set; }
++    public GraphicsBackend Backend { get; private set; } = GraphicsBackend.OpenGL;
+     private Action? onTick;
+     private int maxIterations;
+ 
+@@ -13,7 +15,8 @@
+     {
+     }
+ 
+-    public static GameConfiguration SDL() => new GameConfiguration() { IsSDL = true };
++    public static GameConfiguration SDL(GraphicsBackend graphicsBackend = GraphicsBackend.OpenGL) =>
++        new GameConfiguration() { IsSDL = true, Backend = graphicsBackend };
+     public static GameConfiguration HeadlessTest() => new GameConfiguration() { IsSDL = false };
+ 
+     public GameConfiguration WithTick(Action tick)
+@@ -37,9 +40,11 @@
+             return new NullGame() { OnTick = onTick, MaxIterations = maxIterations };
+         }
+ 
+-        return SDL3.Supported
+-            ? new SDL3Game(width, height, allowScreensaver)
+-            : new SDL2Game(width, height, allowScreensaver);
++        if (SDL3.Supported)
++            return new SDL3Game(width, height, allowScreensaver, Backend);
++        if (Backend != GraphicsBackend.OpenGL)
++            FLLog.Warning("Graphics", "SDL_GPU Vulkan requires SDL3; this installation only provides SDL2, falling back to OpenGL.");
++        return new SDL2Game(width, height, allowScreensaver);
+ 
+     }
+ }
+diff --git a/src/LibreLancer/FreelancerGame.cs b/src/LibreLancer/FreelancerGame.cs
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -126,7 +126,8 @@
+         }
+ 
+         private GameConfig _cfg;
+-		public FreelancerGame(GameConfig config) : base(config.BufferWidth, config.BufferHeight, false)
++		public FreelancerGame(GameConfig config, GraphicsBackend graphicsBackend = GraphicsBackend.OpenGL) :
++			base(config.BufferWidth, config.BufferHeight, false, GameConfiguration.SDL(graphicsBackend))
+ 		{
+ 			// DO NOT RUN CODE HERE. IT CAUSES THE STUPIDEST CRASH ON OSX KNOWN TO MAN
+ 			_cfg = config;
+diff --git a/src/LibreLancer.Base/Platforms/SDL3Game.cs b/src/LibreLancer.Base/Platforms/SDL3Game.cs
+--- a/src/LibreLancer.Base/Platforms/SDL3Game.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3Game.cs
+@@ -11,6 +11,7 @@
+ using LibreLancer.Graphics;
+ using LibreLancer.Graphics.Backends;
+ using LibreLancer.Graphics.Backends.OpenGL;
++using LibreLancer.Graphics.Backends.SDL3Gpu;
+ 
+ namespace LibreLancer.Platforms;
+ 
+@@ -19,6 +20,7 @@
+     private int height;
+     private double totalTime;
+     private readonly bool allowScreensaver;
++    private readonly GraphicsBackend requestedGraphicsBackend;
+     private bool running = false;
+     private string title = "LibreLancer";
+     private IntPtr windowptr;
+@@ -46,12 +48,14 @@
+         *((IntPtr*)(IntPtr)_mimeTypes) = (IntPtr)_arrayMimeType;
+     }
+ 
+-    public unsafe SDL3Game(int w, int h, bool allowScreensaver)
++    public unsafe SDL3Game(int w, int h, bool allowScreensaver,
++        GraphicsBackend graphicsBackend = GraphicsBackend.OpenGL)
+     {
+         Width = w;
+         height = h;
+         mythread = Environment.CurrentManagedThreadId;
+         this.allowScreensaver = allowScreensaver;
++        requestedGraphicsBackend = graphicsBackend;
+         windowsCb = WindowsCallback;
+     }
+ 
+@@ -371,7 +375,7 @@
+ 
+         wakeEvent = SDL3.SDL_RegisterEvents(1);
+         SDL3.SDL_SetHint(SDL3.SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
+-        //Set GL states
++        // SDL GL attributes apply only when the corresponding GL window flag is used.
+         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_RED_SIZE, 8);
+         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_GREEN_SIZE, 8);
+         SDL3.SDL_GL_SetAttribute(SDL3.SDL_GLAttr.SDL_GL_BLUE_SIZE, 8);
+@@ -379,14 +383,20 @@
+         //Create Window
+ 
+         var hiddenFlag = loop.Splash ? SDL3.SDL_WindowFlags.SDL_WINDOW_HIDDEN : 0;
+-        var flags = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL | SDL3.SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
+-                    SDL3.SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY |
+-                    hiddenFlag;
++        var windowFlags = SDL3.SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
++                          SDL3.SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY | hiddenFlag;
+         if (IsFullScreen)
+-            flags |= SDL3.SDL_WindowFlags.SDL_WINDOW_FULLSCREEN;
+-        var sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, flags);
+-        if(Platform.RunningOS != OS.Windows)
+-            FileDialog.Sdl3Handle = sdlWin; //NFD currently handles windows better than SDL3. May change in future.
++            windowFlags |= SDL3.SDL_WindowFlags.SDL_WINDOW_FULLSCREEN;
++        var windowGraphicsFlag = requestedGraphicsBackend == GraphicsBackend.SDLGpuVulkan
++            ? SDL3.SDL_WindowFlags.SDL_WINDOW_VULKAN
++            : SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
++        var sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
++        if (sdlWin == IntPtr.Zero && requestedGraphicsBackend == GraphicsBackend.SDLGpuVulkan)
++        {
++            FLLog.Warning("Graphics", $"SDL_GPU Vulkan window creation failed; falling back to OpenGL: {SDL3.SDL_GetError()}");
++            windowGraphicsFlag = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
++            sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
++        }
+         Platform.Init(SDL3.SDL_GetCurrentVideoDriver());
+         //Cursors
+         curArrow = SDL3.SDL_CreateSystemCursor(SDL3.SDL_SystemCursor.SDL_SYSTEM_CURSOR_DEFAULT);
+@@ -412,11 +422,35 @@
+ 
+         SDL3.SDL_SetEventEnabled((uint)SDL3.SDL_EventType.SDL_EVENT_DROP_FILE, true);
+         windowptr = sdlWin;
+-        IRenderContext? renderBackend = GLRenderContext.Create(sdlWin);
++        IRenderContext? renderBackend;
++        if (windowGraphicsFlag == SDL3.SDL_WindowFlags.SDL_WINDOW_VULKAN)
++        {
++            try
++            {
++                renderBackend = SDL3GpuRenderContext.Create(sdlWin, debugMode: false, driver: "vulkan");
++            }
++            catch (Exception exception)
++            {
++                FLLog.Warning("Graphics", $"SDL_GPU Vulkan initialization failed; falling back to OpenGL: {exception.Message}");
++                SDL3.SDL_DestroyWindow(sdlWin);
++                windowGraphicsFlag = SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL;
++                sdlWin = SDL3.SDL_CreateWindow(Title, Width, height, windowFlags | windowGraphicsFlag);
++                windowptr = sdlWin;
++                if (sdlWin != IntPtr.Zero && minWindowSize != Point.Zero)
++                    SDL3.SDL_SetWindowMinimumSize(sdlWin, minWindowSize.X, minWindowSize.Y);
++                renderBackend = sdlWin == IntPtr.Zero ? null : GLRenderContext.Create(sdlWin);
++            }
++        }
++        else
++        {
++            renderBackend = GLRenderContext.Create(sdlWin);
++        }
++        if (sdlWin != IntPtr.Zero && Platform.RunningOS != OS.Windows)
++            FileDialog.Sdl3Handle = sdlWin; //NFD currently handles windows better than SDL3. May change in future.
+         if (renderBackend == null)
+         {
+-            CrashWindow.Run("Librelancer", "Failed to create OpenGL context",
+-                "Your driver or gpu does not support at least OpenGL 3.2 or OpenGL ES 3.1\n" +
++            CrashWindow.Run("Librelancer", "Failed to create graphics context",
++                "Your driver or gpu does not support the selected renderer or the OpenGL fallback\n" +
+                 SDL3.SDL_GetError() ?? "");
+             return;
+         }
+@@ -450,7 +484,7 @@
+             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 750);
+             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 250);
+             SDL3.SDL_SetNumberProperty(props, SDL3.SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (long)(
+-                SDL3.SDL_WindowFlags.SDL_WINDOW_OPENGL | SDL3.SDL_WindowFlags.SDL_WINDOW_BORDERLESS
++                windowGraphicsFlag | SDL3.SDL_WindowFlags.SDL_WINDOW_BORDERLESS
+             ));
+             var win2 = SDL3.SDL_CreateWindowWithProperties(props);
+             SDL3.SDL_DestroyProperties(props);
+diff --git a/src/lancer/Program.cs b/src/lancer/Program.cs
+--- a/src/lancer/Program.cs
++++ b/src/lancer/Program.cs
+@@ -882,6 +882,7 @@
+             Console.WriteLine("         --render-weapon-muzzle-lights=on|off");
+             Console.WriteLine("         --render-antialias=none|smaa-low|smaa-medium|smaa-high|smaa-ultra|msaa-2x|msaa-4x|msaa-8x");
+             Console.WriteLine("         --render-anisotropy=0|2|4|8|16");
++            Console.WriteLine("         --renderer-backend=opengl|sdl-gpu-vulkan (experimental; falls back to OpenGL if unavailable)");
+ #if DEBUG
+             Console.WriteLine("       lancer [configuration-path] --email=... --password=... [--character=...]");
+             Console.WriteLine("       lancer [configuration-path] --credentials-file=...");
+@@ -890,7 +891,7 @@
+         }
+         if (!TryParseStartupArguments(args, out var startupArgs, out var startNewGame,
+                 out var loadSavePath, out var startInvulnerable, out var pauseAfterSpaceLoad, out var screenshotOnSpaceFrame, out var renderOverrides,
+-                out var startupError))
++                out var graphicsBackend, out var startupError))
+         {
+             Console.Error.WriteLine(startupError);
+             Environment.ExitCode = 2;
+@@ -957,7 +958,7 @@
+                 return;
+             }
+ #endif
+-            game = new FreelancerGame(cfg)
++            game = new FreelancerGame(cfg, graphicsBackend)
+             {
+                 StartNewGameOnLaunch = startNewGame,
+                 LoadSaveOnLaunch = loadSavePath,
+@@ -1014,7 +1015,8 @@
+ 
+     private static bool TryParseStartupArguments(string[] args, out string[] remainingArgs,
+         out bool startNewGame, out string? loadSavePath, out bool startInvulnerable,
+-        out bool pauseAfterSpaceLoad, out string? screenshotOnSpaceFrame, out RenderStartupOverrides renderOverrides, out string? error)
++        out bool pauseAfterSpaceLoad, out string? screenshotOnSpaceFrame,
++        out RenderStartupOverrides renderOverrides, out GraphicsBackend graphicsBackend, out string? error)
+     {
+         var remaining = new System.Collections.Generic.List<string>();
+         startNewGame = false;
+@@ -1022,13 +1024,35 @@
+         startInvulnerable = false;
+         pauseAfterSpaceLoad = false;
+         screenshotOnSpaceFrame = null;
++        graphicsBackend = GraphicsBackend.OpenGL;
++        GraphicsBackend? selectedBackend = null;
+         bool? invulnerable = null;
+         renderOverrides = new RenderStartupOverrides();
+         error = null;
+         for (var i = 0; i < args.Length; i++)
+         {
+             var arg = args[i];
+-            if (arg == "--new-game")
++            if (arg.StartsWith("--renderer-backend=", StringComparison.Ordinal))
++            {
++                if (selectedBackend.HasValue)
++                {
++                    error = "--renderer-backend may be specified only once.";
++                    remainingArgs = Array.Empty<string>();
++                    return false;
++                }
++                var value = arg["--renderer-backend=".Length..];
++                if (value.Equals("opengl", StringComparison.OrdinalIgnoreCase))
++                    selectedBackend = GraphicsBackend.OpenGL;
++                else if (value.Equals("sdl-gpu-vulkan", StringComparison.OrdinalIgnoreCase))
++                    selectedBackend = GraphicsBackend.SDLGpuVulkan;
++                else
++                {
++                    error = "--renderer-backend accepts only 'opengl' or 'sdl-gpu-vulkan'.";
++                    remainingArgs = Array.Empty<string>();
++                    return false;
++                }
++            }
++            else if (arg == "--new-game")
+             {
+                 if (startNewGame || loadSavePath is not null)
+                 {
+@@ -1126,6 +1150,7 @@
+             }
+         }
+         startInvulnerable = invulnerable ?? false;
++        graphicsBackend = selectedBackend ?? GraphicsBackend.OpenGL;
+         remainingArgs = remaining.ToArray();
+         return true;
+     }
+diff --git a/docs/renderer-roadmap.md b/docs/renderer-roadmap.md
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1830,3 +1830,10 @@
+ swapchain-format behavior, and screenshot channel order have not had a native
+ SDL_GPU window smoke. `SDL3Game` still selects OpenGL; opt-in backend selection
+ and full live-client pass/asset validation remain open.
++Patch 2802 adds `--renderer-backend=sdl-gpu-vulkan` as an experimental launcher
++selection. It creates a Vulkan-capable SDL window, selects the SDL_GPU context,
++and logs then falls back to OpenGL if window/device initialization fails or the
++runtime only has SDL2. This makes the SDL_GPU renderer reachable in the live
++client, but it is not yet visually or functionally accepted: retail asset
++coverage, post-processing, shader parity, screenshot output, and multiplayer UI
++rendering still need a native Vulkan run. OpenGL remains the default.
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -736,3 +736,4 @@
+ | 2799 | Centralize SDL_GPU texture creation by access mode |
+ | 2800 | Implement the SDL_GPU render-context contract over swapchain frames |
+ | 2801 | Render SDL_GPU screen frames through an owned presentation target |
++| 2802 | Add experimental SDL_GPU Vulkan client selection |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -644,3 +644,4 @@
+ client 2799-centralize-sdl-gpu-texture-creation.patch
+ client 2800-implement-sdl-gpu-render-context.patch
+ client 2801-render-sdl-gpu-screen-frames-through-owned-target.patch
++client 2802-add-experimental-sdl-gpu-vulkan-client-selection.patch

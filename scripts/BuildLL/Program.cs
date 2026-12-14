@@ -7,6 +7,8 @@ using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
 using static Bullseye.Targets;
 using static BuildLL.Runtime;
 
@@ -152,6 +154,9 @@ namespace BuildLL
                 CopyFile("deps/openal-soft-license.txt", outdir);
                 CopyFile("deps/openal-soft-sourceurl.txt", outdir);
             }
+            if (rid == "linux-x64")
+                File.Copy("obj/sdl3-source/SDL3-3.2.0/LICENSE.txt",
+                    Path.Combine(outdir, "SDL3-LICENSE.txt"), true);
             CopyFile("LICENSE", outdir);
             var unixTime = (long)((Invoked - new DateTime(1970, 1, 1, 0, 0, 0)).TotalSeconds);
             if (sdk && withUpdates) {
@@ -278,6 +283,88 @@ namespace BuildLL
             File.CreateSymbolicLink(Path.GetFullPath("bin/builddeps/bin/dxc"), Path.GetFullPath("obj/dxc-build/bin/dxc"));
         }
 
+        static void BuildSDL3LinuxX64()
+        {
+            const string sourceUrl = "https://www.libsdl.org/release/SDL3-3.2.0.tar.gz";
+            const string sourceSha256 = "bf308f92c5688b1479faf5cfe24af72f3cd4ce08d0c0670d6ce55bc2ec1e9a5e";
+            const string archivePath = "obj/sdl3-3.2.0.tar.gz";
+            const string sourceRoot = "obj/sdl3-source";
+            const string sourcePath = "obj/sdl3-source/SDL3-3.2.0";
+            const string extractionMarker = "obj/sdl3-source/.sdl3-3.2.0-extracted";
+            const string buildPath = "obj/sdl3-linux-x64";
+            const string outputPath = "bin/natives/x64/libSDL3.so.0";
+
+            if (!File.Exists(archivePath))
+                DownloadFile(sourceUrl, archivePath);
+
+            using (var archive = File.OpenRead(archivePath))
+            {
+                var actualHash = Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant();
+                if (!actualHash.Equals(sourceSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"SDL3 source archive SHA-256 mismatch: {actualHash}");
+            }
+
+            if (!File.Exists(extractionMarker) ||
+                File.ReadAllText(extractionMarker) != sourceSha256)
+            {
+                if (Directory.Exists(sourcePath))
+                    Directory.Delete(sourcePath, true);
+                Directory.CreateDirectory(sourceRoot);
+                RunCommand("tar", $"-xzf {Quote(Path.GetFullPath(archivePath))} -C {Quote(Path.GetFullPath(sourceRoot))}");
+                if (!File.Exists(Path.Combine(sourcePath, "CMakeLists.txt")))
+                    throw new InvalidDataException("SDL3 source archive did not contain the expected source root");
+                File.WriteAllText(extractionMarker, sourceSha256);
+            }
+
+            var sdlOptions = new List<string>
+            {
+                "-DSDL_SHARED=ON", "-DSDL_STATIC=OFF", "-DSDL_TEST_LIBRARY=OFF",
+                "-DSDL_TESTS=OFF", "-DSDL_EXAMPLES=OFF", "-DSDL_INSTALL=OFF",
+                "-DSDL_GPU=ON", "-DSDL_VULKAN=ON", "-DSDL_OPENGL=ON",
+                "-DSDL_X11=ON", "-DSDL_X11_SHARED=ON", "-DSDL_WAYLAND=OFF",
+                "-DSDL_OFFSCREEN=ON", "-DSDL_ALSA=ON", "-DSDL_ALSA_SHARED=ON"
+            };
+            var alsaInclude = new[] { "/usr/include", "/usr/local/include" }
+                .FirstOrDefault(path => File.Exists(Path.Combine(path, "alsa", "asoundlib.h")));
+            var asoundLibrary = new[]
+                {
+                    "/lib/x86_64-linux-gnu/libasound.so.2", "/usr/lib/x86_64-linux-gnu/libasound.so.2",
+                    "/lib64/libasound.so.2", "/usr/lib64/libasound.so.2",
+                    "/lib/libasound.so.2", "/usr/lib/libasound.so.2"
+                }
+                .FirstOrDefault(File.Exists);
+            if (alsaInclude != null && asoundLibrary != null)
+            {
+                // SDL's dynamic ALSA driver only needs the versioned runtime
+                // library. Some Linux images ship headers and libasound.so.2
+                // without the unversioned libasound.so development symlink.
+                sdlOptions.Add($"-DALSA_INCLUDE_DIR={alsaInclude}");
+                sdlOptions.Add($"-DALSA_LIBRARY={asoundLibrary}");
+                sdlOptions.Add($"-DASOUND_LIB={asoundLibrary}");
+            }
+            else
+            {
+                Console.WriteLine("SDL3 ALSA audio driver unavailable: ALSA headers or libasound.so.2 were not found");
+            }
+
+            CMake.Run(sourcePath, new CMakeSettings
+            {
+                OutputPath = buildPath,
+                Generator = genTool,
+                BuildType = "Release",
+                Options = sdlOptions.ToArray()
+            });
+
+            var buildArgs = parallel > 0 ? "-j" + parallel : "";
+            RunCommand(buildTool, buildArgs, buildPath);
+
+            var builtLibrary = Path.Combine(buildPath, "libSDL3.so.0.2.0");
+            if (!File.Exists(builtLibrary))
+                throw new FileNotFoundException("SDL3 build did not produce the pinned Linux x64 library", builtLibrary);
+            File.Copy(builtLibrary, outputPath, true);
+            Console.WriteLine($"Bundled SDL3 runtime: {outputPath}");
+        }
+
         private static string VersionString = "";
         public static void Targets()
         {
@@ -346,7 +433,13 @@ namespace BuildLL
                 Dotnet.BuildDebug("src/LLShaderCompiler/LLShaderCompiler.csproj");
             });
 
-            Target("BuildNatives", () =>
+            Target("BuildSDL3", () =>
+            {
+                if (!IsWindows && GetLinuxRid() == "linux-x64")
+                    BuildSDL3LinuxX64();
+            });
+
+            Target("BuildNatives", DependsOn("BuildSDL3"), () =>
             {
                 if (buildDebug) Console.WriteLine("Building natives with debug info");
                 if (buildO0) Console.WriteLine("Building natives with O0 level debug");
@@ -581,8 +674,19 @@ namespace BuildLL
                 }
                 //Timestamp
                 var unixTime = (long)((Invoked - new DateTime(1970, 1, 1, 0, 0, 0)).TotalSeconds);
-                File.WriteAllText("packaging/packages/timestamp", unixTime.ToString());
+                var manifest = new JsonUpdates();
+                manifest.Builds["linux-x64"] =
+                    new("https://librelancer.net/builds/librelancer-sdk-daily-ubuntu-amd64.tar.gz", unixTime);
+                manifest.Builds["win-x64"] =
+                    new("https://librelancer.net/builds/librelancer-sdk-daily-win64.zip", unixTime);
+                File.WriteAllBytes("packaging/packages/daily.json", JsonSerializer.SerializeToUtf8Bytes(manifest));
+                File.WriteAllText("packaging/packages/windows-timestamp.txt", unixTime.ToString());
             });
         }
+    }
+    class JsonUpdates
+    {
+        public record Build(string URL, long Timestamp);
+        public Dictionary<string, Build> Builds { get; set; } = new Dictionary<string, Build>();
     }
 }

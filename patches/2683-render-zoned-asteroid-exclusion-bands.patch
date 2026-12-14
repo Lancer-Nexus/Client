@@ -1,0 +1,422 @@
+--- a/src/LibreLancer.Data/Schema/Universe/AsteroidField.cs
++++ b/src/LibreLancer.Data/Schema/Universe/AsteroidField.cs
+@@ -22,7 +22,7 @@
+     [Section("band")]
+     public Band? Band;
+     [Section("exclusionband")]
+-    public Band? ExclusionBand;
++    public List<Band> ExclusionBands = [];
+     [Section("asteroidbillboards")]
+     public AsteroidBillboards? AsteroidBillboards;
+ 
+--- a/src/LibreLancer.Data/GameData/World/AsteroidBand.cs
++++ b/src/LibreLancer.Data/GameData/World/AsteroidBand.cs
+@@ -3,12 +3,14 @@
+ // LICENSE, which is part of this source code package
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Numerics;
+ 
+ namespace LibreLancer.Data.GameData.World;
+ 
+ public class AsteroidBand : IDataEquatable<AsteroidBand>
+ {
++    public Zone? Zone;
+     public int RenderParts;
+     public string? Shape;
+     public int Height;
+@@ -17,8 +19,15 @@
+     public float TextureAspect;
+     public float OffsetDistance;
+ 
+-    public AsteroidBand Clone() => (AsteroidBand) MemberwiseClone();
++    public AsteroidBand Clone(Dictionary<string, Zone>? newZones = null)
++    {
++        var o = (AsteroidBand) MemberwiseClone();
++        if (Zone != null && newZones != null)
++            o.Zone = newZones.GetValueOrDefault(Zone.Nickname);
++        return o;
++    }
+     public bool DataEquals(AsteroidBand other) =>
++        DataEquality.IdEquals(Zone?.Nickname, other.Zone?.Nickname) &&
+         RenderParts == other.RenderParts &&
+         string.Equals(Shape, other.Shape, StringComparison.OrdinalIgnoreCase) &&
+         Height == other.Height &&
+--- a/src/LibreLancer.Data/GameData/World/AsteroidField.cs
++++ b/src/LibreLancer.Data/GameData/World/AsteroidField.cs
+@@ -32,6 +32,7 @@
+     public Vector2 BillboardSize;
+     public Color3f BillboardTint;
+     public AsteroidBand? Band;
++    public List<AsteroidBand> ExclusionBands = [];
+ 
+     public List<DynamicAsteroids> DynamicAsteroids = [];
+     public List<AsteroidExclusionZone> ExclusionZones = [];
+@@ -53,7 +54,8 @@
+         o.Zone = Zone == null
+             ? null
+             : newZones!.GetValueOrDefault(Zone.Nickname);
+-        o.Band = Band?.Clone();
++        o.Band = Band?.Clone(newZones);
++        o.ExclusionBands = ExclusionBands.Select(x => x.Clone(newZones)).ToList();
+         o.CubeRotation = CubeRotation?.Clone();
+         o.Cube = Cube.CloneCopy();
+         o.ExclusionZones = ExclusionZones.Select(x => x.Clone(newZones)).ToList();
+@@ -82,6 +84,7 @@
+         BillboardSize == other.BillboardSize &&
+         BillboardTint == other.BillboardTint &&
+         DataEquality.ObjectEquals(Band, other.Band) &&
++        DataEquality.ListEquals(ExclusionBands, other.ExclusionBands) &&
+         DataEquality.ListEquals(DynamicAsteroids, other.DynamicAsteroids) &&
+         DataEquality.ListEquals(ExclusionZones, other.ExclusionZones) &&
+         DataEquality.ObjectEquals(FieldLoot, other.FieldLoot) &&
+--- a/src/LibreLancer.Data/GameItemDb.cs
++++ b/src/LibreLancer.Data/GameItemDb.cs
+@@ -1843,20 +1843,42 @@
+             }
+         }
+ 
++        AsteroidBand? ConvertBand(Schema.Universe.Band source)
++        {
++            Zone? bandZone = null;
++            if (!string.IsNullOrWhiteSpace(source.Zone) &&
++                !sys.ZoneDict.TryGetValue(source.Zone, out bandZone))
++            {
++                FLLog.Error("System", $"{sys.Nickname}: {source.Zone} zone missing in asteroid band");
++                return null;
++            }
++
++            var result = new AsteroidBand
++            {
++                Zone = bandZone,
++                RenderParts = source.RenderParts!.Value,
++                Height = source.Height!.Value,
++                Shape = source.Shape!,
++                Fade = new Vector4(source.Fade![0], source.Fade[1], source.Fade[2], source.Fade[3])
++            };
++
++            var colorShift = source.ColorShift ?? Vector3.One;
++            result.ColorShift = new Color4(colorShift.X, colorShift.Y, colorShift.Z, 1f);
++            result.TextureAspect = source.TextureAspect ?? 1f;
++            result.OffsetDistance = source.OffsetDist ?? 0f;
++            return result;
++        }
++
+         if (ast.Band != null)
+         {
+-            field.Band = new AsteroidBand
+-            {
+-                RenderParts = ast.Band.RenderParts!.Value,
+-                Height = ast.Band.Height!.Value,
+-                Shape = ast.Band.Shape!,
+-                Fade = new Vector4(ast.Band.Fade![0], ast.Band.Fade[1], ast.Band.Fade[2], ast.Band.Fade[3])
+-            };
+-
+-            var cs = ast.Band.ColorShift ?? Vector3.One;
+-            field.Band.ColorShift = new Color4(cs.X, cs.Y, cs.Z, 1f);
+-            field.Band.TextureAspect = ast.Band.TextureAspect ?? 1f;
+-            field.Band.OffsetDistance = ast.Band.OffsetDist ?? 0f;
++            field.Band = ConvertBand(ast.Band);
++        }
++
++        foreach (var exclusionBand in ast.ExclusionBands)
++        {
++            var convertedBand = ConvertBand(exclusionBand);
++            if (convertedBand != null)
++                field.ExclusionBands.Add(convertedBand);
+         }
+ 
+         field.Cube = [];
+--- a/src/LibreLancer/Render/AsteroidFieldRenderer.cs
++++ b/src/LibreLancer/Render/AsteroidFieldRenderer.cs
+@@ -22,16 +22,20 @@
+     {
+         private const int SIDES = 20;
+ 
++        private sealed class BandRenderData
++        {
++            public required AsteroidBand Band;
++            public required Zone Zone;
++            public required AsteroidBandMaterial Material;
++        }
++
+         private AsteroidField field;
+-        private bool renderBand = false;
+-        private Matrix4x4 bandTransform;
++        private readonly List<BandRenderData> bands = [];
+         private OpenCylinder bandCylinder = null!;
+         private Vector3 cameraPos;
+-        private float lightingRadius;
+         private float renderDistSq;
+         private Random rand = new();
+         private SystemRenderer sys;
+-        private AsteroidBandMaterial bandMaterial = null!;
+         private AsteroidCubeMesh cubeMesh = null!;
+ 
+         private TextureShape billboardShape;
+@@ -61,22 +65,28 @@
+                 cubeMesh = new AsteroidCubeMeshBuilder().CreateMesh(sys.RenderContext, field, sys.ResourceManager);
+             }
+ 
+-            // Set up band
+-            if (field.Band == null ||
+-                (field.Zone.Shape != ShapeKind.Sphere && field.Zone.Shape != ShapeKind.Ellipsoid))
+-            {
++            // Set up the main band and any zone-specific exclusion bands.
++            AddBand(field.Band, field.Band?.Zone ?? field.Zone);
++            foreach (var band in field.ExclusionBands)
++                AddBand(band, band.Zone);
++            if (bands.Count > 0)
++                bandCylinder = sys.ResourceManager.GetOpenCylinder(SIDES);
++        }
++
++        private void AddBand(AsteroidBand? band, Zone? zone)
++        {
++            if (band == null || zone == null ||
++                (zone.Shape != ShapeKind.Sphere && zone.Shape != ShapeKind.Ellipsoid))
+                 return;
+-            }
+-
+-            bandMaterial = new AsteroidBandMaterial(sys.ResourceManager)
+-            {
+-                Texture = field.Band.Shape!,
+-                ColorShift = field.Band.ColorShift,
+-                TextureAspect = field.Band.TextureAspect
++
++            var material = new AsteroidBandMaterial(sys.ResourceManager)
++            {
++                Texture = band.Shape!,
++                ColorShift = band.ColorShift,
++                TextureAspect = band.TextureAspect
+             };
+ 
+-            renderBand = true;
+-            bandCylinder = sys.ResourceManager.GetOpenCylinder(SIDES);
++            bands.Add(new BandRenderData { Band = band, Zone = zone, Material = material });
+         }
+ 
+         private void SetBillboardShape()
+@@ -466,59 +476,57 @@
+ 
+             }
+ 
+-            // Band is last
+-            if (renderBand)
+-            {
+-                CalculateBandTransform();
+-
+-                if (!_camera.FrustumCheck(new BoundingSphere(field.Zone.Position, lightingRadius)))
+-                {
+-                    return;
+-                }
+-
+-                var bandHandle = buffer.WorldBuffer.SubmitMatrix(ref bandTransform);
+-
+-                for (var i = 0; i < SIDES; i++)
+-                {
+-                    var p = bandCylinder.GetSidePosition(i);
+-                    var zcoord = RenderHelpers.GetZ(bandTransform, cameraPos, p);
+-                    p = Vector3.Transform(p, bandTransform);
+-                    var lt = RenderHelpers.ApplyLights(lighting, 0, p, lightingRadius, nr);
+-
+-                    var canFogCullBand = lt.FogMode == FogModes.Linear &&
+-                                         (nr == null || nr.FogTransitionOpacity() >= 1f);
+-
+-                    if (!canFogCullBand || Vector3.DistanceSquared(cameraPos, p) <=
+-                        (lightingRadius + lt.FogRange.Y) * (lightingRadius + lt.FogRange.Y))
+-                    {
+-                        buffer.AddCommand(bandMaterial, null, bandHandle, lt, bandCylinder.VertexBuffer, 1.0f,
+-                            PrimitiveTypes.TriangleList, 0, i * 6, 2, SortLayers.OBJECT, zcoord);
+-                    }
+-                }
+-            }
+-        }
+-
+-        private void CalculateBandTransform()
+-        {
+-            Vector3 sz = Vector3.Zero;
+-
+-            if (field.Zone!.Shape == ShapeKind.Sphere)
+-            {
+-                sz = new Vector3(field.Zone.Size.X);
++            // Bands are last
++            foreach (var band in bands)
++                DrawBand(band, lighting, buffer, nr);
++        }
++
++        private void DrawBand(BandRenderData bandData, SystemLighting lighting, CommandBuffer buffer,
++            NebulaRenderer nr)
++        {
++            var band = bandData.Band;
++            var zone = bandData.Zone;
++            var transform = CalculateBandTransform(band, zone, out var lightingRadius);
++            if (!_camera.FrustumCheck(new BoundingSphere(zone.Position, lightingRadius)))
++                return;
++
++            var bandHandle = buffer.WorldBuffer.SubmitMatrix(ref transform);
++            for (var i = 0; i < SIDES; i++)
++            {
++                var p = bandCylinder.GetSidePosition(i);
++                var zcoord = RenderHelpers.GetZ(transform, cameraPos, p);
++                p = Vector3.Transform(p, transform);
++                var lt = RenderHelpers.ApplyLights(lighting, 0, p, lightingRadius, nr);
++
++                var canFogCullBand = lt.FogMode == FogModes.Linear &&
++                                     (nr == null || nr.FogTransitionOpacity() >= 1f);
++
++                if (!canFogCullBand || Vector3.DistanceSquared(cameraPos, p) <=
++                    (lightingRadius + lt.FogRange.Y) * (lightingRadius + lt.FogRange.Y))
++                {
++                    buffer.AddCommand(bandData.Material, null, bandHandle, lt, bandCylinder.VertexBuffer, 1.0f,
++                        PrimitiveTypes.TriangleList, 0, i * 6, 2, SortLayers.OBJECT, zcoord);
++                }
++            }
++        }
++
++        private static Matrix4x4 CalculateBandTransform(AsteroidBand band, Zone zone,
++            out float lightingRadius)
++        {
++            Vector3 sz;
++            if (zone.Shape == ShapeKind.Sphere)
++            {
++                sz = new Vector3(zone.Size.X);
+             }
+             else
+-            {
+-                sz = field.Zone.Size;
+-            }
+-
+-            sz.X -= field.Band!.OffsetDistance;
+-            sz.Z -= field.Band.OffsetDistance;
++                sz = zone.Size;
++
++            sz.X -= band.OffsetDistance;
++            sz.Z -= band.OffsetDistance;
+             lightingRadius = Math.Max(sz.X, sz.Z);
+-            bandTransform = (
+-                Matrix4x4.CreateScale(sz.X, field.Band.Height / 2f, sz.Z) *
+-                field.Zone.RotationMatrix *
+-                Matrix4x4.CreateTranslation(field.Zone.Position)
+-            );
++            return Matrix4x4.CreateScale(sz.X, band.Height / 2f, sz.Z) *
++                   zone.RotationMatrix *
++                   Matrix4x4.CreateTranslation(zone.Position);
+         }
+ 
+         private float BillboardAlpha(float dist)
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -135,8 +135,10 @@
+   `fade_dist_percent` erreichen Laufzeitverbraucher. Retail nutzt
+   `Band.render_parts` und `Band.fade` beim Geometrieaufbau; der Client-
+   Renderer ignoriert beide Werte. Retail legt `ExclusionBand` als separates
+-  zonengebundenes Objekt ab, aber dessen späterer Renderpfad bleibt offen. Der
+-  Client überträgt `ExclusionBand` nicht ins Laufzeitmodell. Weitere
++  zonengebundenes Objekt ab und rendert es über dieselbe Bandroutine, sobald
++  dessen Partbereich an der Reihe ist. Der Client überträgt und zeichnet
++  Exclusion-Bänder jetzt zonengebunden, verwendet dafür aber den festen
++  Zylinderpfad ohne Retail-Partauswahl, `render_parts` oder `fade`. Weitere
+   ungeverbrauchte Felder und das Exclusion-Verhalten stehen im nachfolgenden
+   Befund; visuelle Abnahme bleibt offen.
+ - [x] Parser-Inventar für `Data/SDK/solar/SolarArch.ini` erstellt: alle 28
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -54,11 +54,13 @@
+   `fade_dist_percent` werden verwendet. Retail nutzt `Band.render_parts` und
+   `Band.fade` beim Aufbau der Ringgeometrie; der Client zeichnet dagegen einen
+   festen 20-seitigen Zylinder und ignoriert beide Werte. Retail speichert
+-  `ExclusionBand` als separates zonengebundenes Objekt; der spätere Retail-
+-  Renderpfad ist noch nicht verfolgt. Der Client überträgt `ExclusionBand`
+-  nicht ins Laufzeitmodell. Mehrere Band-/Billboard-Felder sowie weitere
+-  Exclusion-Steuerwerte sind nicht oder nur teilweise angebunden. Details
+-  stehen im [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung).
++  `ExclusionBand` als separates zonengebundenes Objekt und rendert es über
++  dieselbe Bandroutine, sobald dessen Partbereich an der Reihe ist. Der Client
++  überträgt Exclusion-Bänder nun zonengebunden ins Laufzeitmodell und zeichnet
++  sie mit dem vorhandenen Zylinderpfad. Die Retail-Partauswahl, `render_parts`
++  und `fade` sind weiter nicht nachgebildet. Mehrere Band-/Billboard-Felder
++  sowie weitere Exclusion-Steuerwerte sind nicht oder nur teilweise
++  angebunden. Details stehen im [Client-Umsetzungsplan](data-client-plan.md#phase-1--parser--und-datenflussprüfung).
+ - [x] Retail-Statikabgleich der Exclusion-Zonen in `common.dll`: der Feldparser
+   verknüpft Universe-Zonen und übernimmt getrennte Einstellungen für
+   Billboards, dynamische Asteroiden, Billboard-Anzahl und Würfelhäufigkeit.
+--- a/docs/evidence/renderer/asteroid-band-retail-static-20261030.md
++++ b/docs/evidence/renderer/asteroid-band-retail-static-20261030.md
+@@ -8,8 +8,8 @@
+ `RenderParts` and `Fade` are retained in the data model but are not read by the
+ renderer. This confirms a source-level gap, but does not establish exact visual
+ parity or the meaning of each `fade` component. Retail `[ExclusionBand]`
+-records are also stored as separate zone-associated band objects; whether each
+-one reaches the Retail geometry and draw path remains unresolved.
++records are stored as separate zone-associated band objects and the field draw
++dispatcher sends matching part ranges through the shared band draw routine.
+ 
+ ## Retail evidence
+ 
+@@ -39,9 +39,16 @@
+   and `ev_e0d114a39945bcc59a45f82f5af8fa476fde84e4e47915fca060468917b171fd`).
+   The primary `[Band]` branch calls geometry preparation `FUN_0054c8b0`
+   directly (Evidence `ev_1a92e81295a322ab7b883f814396a59a4037b12a0e9988fd19a060cfb5ce99d6`);
+-  no corresponding call from the `[ExclusionBand]` parsing branch was
+-  observed. Follow the stored collection through later Retail consumers before
+-  claiming that exclusion-band geometry is rendered.
++  the `[ExclusionBand]` parse branch does not prepare geometry immediately.
++  The later field draw dispatcher `FUN_00522850` selects primary band parts
++  by the current part index, then iterates the stored exclusion-band vector.
++  For each item it checks the item's start index at offset `+0x5c` and count at
++  `+0x58`; a matching range calls the shared `FUN_0054d4e0` band draw
++  routine. That routine prepares its geometry through `FUN_0054cfb0` if needed
++  and submits the generated triangles (Evidence
++  `ev_1ae3d5ce212e1cdb19ec0b41fafd0e0f41901c31443cac92edbfec86d2e17f91`,
++  `ev_2a5e7890ba01929bfca6edeaa410a53abaace2d6484b59b5ba340d59d8058cfa`,
++  and `ev_83f89e79ea12b478de172461e6bfe448266e963576bb7181d33856e4d0bd3aa1`).
+ - SDK example `Data/SDK/solar/asteroids/Br01CornwallRockAsteroidField.ini`
+   sets `render_parts = 6` and `fade = 1, 1.35, 15, 17`. These are SDK values;
+   the exact INI was not available in the local retail DATA installation.
+@@ -55,6 +62,8 @@
+ The focused follow-up bundle for exclusion-band parsing and geometry data
+ (eight Evidence records) is
+ `/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-30-asteroid-band-exclusionband-followup.json`.
++The draw-dispatch follow-up bundle (seven Evidence records) is
++`/home/masterbee/Dokumente/FL/reverse-engineering/librelancer/exports/2026-10-30-retail-exclusion-band-draw-dispatch.json`.
+ 
+ ## Client source comparison
+ 
+@@ -64,13 +73,13 @@
+ 
+ ## Client comparison and remaining work
+ 
+-`AsteroidFieldRenderer` supports one `AsteroidBand` on a spherical or
+-ellipsoid field zone. It draws a fixed 20-sided `OpenCylinder` and consumes
+-`Height`, `OffsetDistance`, `Shape`, `ColorShift`, and `TextureAspect`.
+-It does not consume `RenderParts` or `Fade`, has no separate
+-`ExclusionBand` list, and does not resolve a band-specific `Zone`.
++`AsteroidFieldRenderer` supports a primary band and zoned exclusion bands on
++spherical or ellipsoid zones. It draws each with a fixed 20-sided
++`OpenCylinder` and consumes `Height`, `OffsetDistance`, `Shape`,
++`ColorShift`, and `TextureAspect`. It still does not consume
++`RenderParts` or `Fade`, nor does it reproduce Retail's part-range
++selection.
+ 
+-Trace how the Retail field's stored exclusion-band collection is finalized and
+-drawn, determine the four `fade` values' visual effect and compare matched
+-Retail and Client captures before implementing geometry changes. No runtime or
+-visual parity claim is made by this static analysis.
++Determine the four `fade` values' visual effect and compare matched Retail and
++Client captures before implementing the remaining geometry changes. No runtime
++or visual parity claim is made by this static analysis.
+--- a/patches/series
++++ b/patches/series
+@@ -525,3 +525,4 @@
+ client 2680-match-retail-empty-cube-frequency-priority.patch
+ client 2681-correct-retail-client-asteroid-cutoff-evidence.patch
+ client 2682-trace-retail-exclusion-band-render-data.patch
++client 2683-render-zoned-asteroid-exclusion-bands.patch
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -617,3 +617,4 @@
+ | 2680 | Match Retail empty-cube frequency priority |
+ | 2681 | Correct Retail client-asteroid cutoff evidence |
+ | 2682 | Trace Retail exclusion-band render data |
++| 2683 | Render zoned asteroid exclusion bands |

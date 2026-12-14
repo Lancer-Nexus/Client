@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ImGuiNET;
+using LibreLancer;
 using LibreLancer.ContentEdit;
 using LibreLancer.Dialogs;
 using LibreLancer.ImUI;
@@ -704,7 +705,7 @@ public class BulkAudioImportPopup : PopupWindow
                     continue;
                 }
 
-                e.Data = File.ReadAllBytes(path);
+                e.Data = SDLIOStream.ReadAllBytes(path);
             }
 
             onImport(importList.Where(e => e.Action is ImportAction.Import && e.Data != null).ToList());

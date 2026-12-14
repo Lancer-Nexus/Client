@@ -9,11 +9,13 @@ using System.Runtime.InteropServices;
 using System.Numerics;
 using LibreLancer.Graphics;
 using LibreLancer.Render;
+using LibreLancer.Render.Materials;
 using LibreLancer.Resources;
 using LibreLancer.Utf;
 using LibreLancer.Utf.Anm;
 using LibreLancer.Utf.Mat;
 using LibreLancer.Utf.Cmp;
+using LibreLancer.Utf.Vms;
 using LibreLancer.World;
 
 namespace LibreLancer
@@ -24,6 +26,7 @@ namespace LibreLancer
         public int PrimitiveCount;
         public int BaseVertex;
         public uint MaterialCrc;
+        public int MeshIndex;
 
         private Material? cached;
         private MaterialAnim? cachedAnim;
@@ -92,7 +95,7 @@ namespace LibreLancer
 
         public void DrawBuffer(int level, ResourceManager res, CommandBuffer buffer, Matrix4x4 world,
             ref Lighting lights, MaterialAnimCollection? mc, int userData = 0, Material? overrideMat = null,
-            float opacity = 1.0f, string? envMap = null)
+            float opacity = 1.0f, string? envMap = null, bool opaqueOnly = false)
         {
             if (Levels == null || Levels.Length <= level)
             {
@@ -144,6 +147,10 @@ namespace LibreLancer
                     }
                 }
 
+                if (opaqueOnly && (opacity < 1.0f ||
+                                   (mat.Render.IsTransparent && mat.Render is not BasicMaterial { CanCastShadow: true })))
+                    continue;
+
                 float z = 0;
 
                 if (mat.Render.IsTransparent)
@@ -151,15 +158,40 @@ namespace LibreLancer
                     z = RenderHelpers.GetZ(world, buffer.Camera!.Position, Center);
                 }
 
+                var drawVertexResource = l.Resource.VertexResource!;
+                var drawBaseVertex = drawVertexResource.BaseVertex + dc.BaseVertex;
+                var drawStartIndex = drawVertexResource.StartIndex + dc.StartIndex;
+                var surfaceBinding = mat.Render switch
+                {
+                    BasicMaterial basic when string.IsNullOrWhiteSpace(basic.NmSampler) => basic.SurfaceBinding,
+                    DetailMapMaterial detail => detail.SurfaceBinding,
+                    _ => null
+                };
+                if (!opaqueOnly && res.SurfaceNormalMapsEnabled && res.SurfaceGeneratedTangentsEnabled &&
+                    surfaceBinding?.Normal != null &&
+                    l.Resource.SourceData is { } sourceData && VMeshTangentBuilder.Supports(sourceData.VertexFormat) &&
+                    dc.MeshIndex >= 0 && dc.MeshIndex < sourceData.Meshes.Length)
+                {
+                    var tangentBaseVertex = dc.BaseVertex - sourceData.Meshes[dc.MeshIndex].StartVertex;
+                    var uvChannel = surfaceBinding.NormalUvChannel;
+                    var tangentResource = l.Resource.TryGetTangentResource(dc.MeshIndex, tangentBaseVertex, uvChannel, res);
+                    if (tangentResource is { IsDisposed: false })
+                    {
+                        drawVertexResource = tangentResource;
+                        drawBaseVertex = tangentResource.BaseVertex;
+                        drawStartIndex = tangentResource.StartIndex;
+                    }
+                }
+
                 buffer.AddCommand(mat.Render,
                     ma,
                     wm,
                     lights,
-                    l.Resource.VertexResource!.VertexBuffer!,
+                    drawVertexResource.VertexBuffer!,
                     opacity,
                     PrimitiveTypes.TriangleList,
-                    l.Resource.VertexResource.BaseVertex + dc.BaseVertex,
-                    l.Resource.VertexResource.StartIndex + dc.StartIndex,
+                    drawBaseVertex,
+                    drawStartIndex,
                     dc.PrimitiveCount,
                     SortLayers.OBJECT,
                     z, null, 0, userData, envMap
@@ -234,12 +266,19 @@ namespace LibreLancer
                 mat.Render.World = handle;
                 mat.Render.MaterialAnim = ma;
                 mat.Render.OpacityMultiplier = opacity;
-                mat.Render.Use(renderContext, l.Resource.VertexResource!.VertexBuffer!.VertexType, ref lights, userData);
-                l.Resource.VertexResource.VertexBuffer.Draw(
-                    PrimitiveTypes.TriangleList,
-                    dc.BaseVertex + l.Resource.VertexResource.BaseVertex,
-                    dc.StartIndex + l.Resource.VertexResource.StartIndex,
-                    dc.PrimitiveCount);
+                try
+                {
+                    mat.Render.Use(renderContext, l.Resource.VertexResource!.VertexBuffer!.VertexType, ref lights, userData);
+                    l.Resource.VertexResource.VertexBuffer.Draw(
+                        PrimitiveTypes.TriangleList,
+                        dc.BaseVertex + l.Resource.VertexResource.BaseVertex,
+                        dc.StartIndex + l.Resource.VertexResource.StartIndex,
+                        dc.PrimitiveCount);
+                }
+                finally
+                {
+                    mat.Render.AfterDraw(renderContext);
+                }
             }
         }
     }
@@ -363,6 +402,21 @@ namespace LibreLancer
             }
         }
 
+        public void MarkUpdated()
+        {
+            foreach (var hp in Hardpoints)
+            {
+                hp.ParentVersion++;
+            }
+            if (Children != null)
+            {
+                foreach (var mp in Children)
+                {
+                    mp.MarkUpdated();
+                }
+            }
+        }
+
         internal void CalculateBoundingBox(ref Vector3 min, ref Vector3 max)
         {
             if (Mesh == null)
@@ -462,7 +516,8 @@ namespace LibreLancer
         }
 
         public void DrawBuffer(int level, CommandBuffer buffer, ResourceManager res, Matrix4x4 world,
-            ref Lighting lights, int userData = 0, Material? overrideMat = null, float opacity = 1.0f)
+            ref Lighting lights, int userData = 0, Material? overrideMat = null, float opacity = 1.0f,
+            string? envMap = null)
         {
             for (int i = 0; i < AllParts.Length; i++)
             {
@@ -470,7 +525,7 @@ namespace LibreLancer
                 {
                     var w = AllParts[i].LocalTransform.Matrix() * world;
                     AllParts[i].Mesh!.DrawBuffer(level, res, buffer, w, ref lights, MaterialAnims, userData,
-                        overrideMat, opacity);
+                        overrideMat, opacity, envMap);
                 }
             }
         }
@@ -494,7 +549,7 @@ namespace LibreLancer
         }
 
         public void DrawBufferSwitch2(float dist, CommandBuffer buffer, ResourceManager res, Matrix4x4 world,
-            ref Lighting lights, int userData = 0, Material? overrideMat = null)
+            ref Lighting lights, int userData = 0, Material? overrideMat = null, string? envMap = null)
         {
             for (int i = 0; i < AllParts.Length; i++)
             {
@@ -502,7 +557,7 @@ namespace LibreLancer
                 {
                     var w = AllParts[i].LocalTransform.Matrix() * world;
                     AllParts[i].Mesh!.DrawBuffer(GetLevel(AllParts[i].Mesh!.Switch2, dist), res, buffer, w, ref lights,
-                        MaterialAnims, userData, overrideMat);
+                        MaterialAnims, userData, overrideMat, 1.0f, envMap);
                 }
             }
         }

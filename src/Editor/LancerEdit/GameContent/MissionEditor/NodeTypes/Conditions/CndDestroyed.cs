@@ -24,10 +24,14 @@ public class CndDestroyed : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Label, lookups.ShipsSolarsAndLabels);
+        if (Controls.BeginEditorTable("OnDestroyedFields", ImGui.GetContentRegionAvail().X))
+        {
+            nodePopups.StringCombo("Target", undoBuffer, () => ref Data.Label, lookups.ShipsSolarsAndLabels);
+            Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count);
+            nodePopups.Combo("Kind", undoBuffer, () => ref Data.Kind);
+            Controls.EndEditorTable();
+        }
 
-        Controls.InputIntUndo("Count", undoBuffer, () => ref Data.Count);
-        nodePopups.Combo("Kind", undoBuffer, () => ref Data.Kind);
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

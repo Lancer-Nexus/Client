@@ -25,10 +25,14 @@ public sealed class ActNnPath : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.ObjectId);
-        nodePopups.StringCombo("System", undoBuffer, () => ref Data.SystemId, gameData.SystemsByName);
-        Controls.IdsInputStringUndo("IDS 1", gameData, popup, undoBuffer, () => ref Data.Ids1);
-        Controls.IdsInputStringUndo("IDS 2", gameData, popup, undoBuffer, () => ref Data.Ids2);
+        if (Controls.BeginEditorTable("ActNnPathFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Object", undoBuffer, () => ref Data.ObjectId);
+            nodePopups.StringCombo("System", undoBuffer, () => ref Data.SystemId, gameData.SystemsByName);
+            Controls.IdsInputStringUndo("IDS 1", gameData, popup, undoBuffer, () => ref Data.Ids1);
+            Controls.IdsInputStringUndo("IDS 2", gameData, popup, undoBuffer, () => ref Data.Ids2);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)

@@ -1,0 +1,164 @@
+--- /dev/null
++++ b/src/LibreLancer.Base/Graphics/Backends/SDL3/SDL3GpuFrame.cs
+@@ -0,0 +1,78 @@
++using System;
++using LibreLancer.Platforms;
++
++namespace LibreLancer.Graphics.Backends.SDL3Gpu;
++
++/// <summary>Owns one drawable SDL_GPU frame from swapchain acquisition through submission or cancellation.</summary>
++internal sealed class SDL3GpuFrame : IDisposable
++{
++    private SDL3GpuCommandBuffer? commandBuffer;
++
++    public IntPtr CommandBuffer => commandBuffer?.Handle ??
++        throw new ObjectDisposedException(nameof(SDL3GpuFrame));
++    private readonly IntPtr swapchainTexture;
++    private readonly uint width;
++    private readonly uint height;
++
++    public IntPtr SwapchainTexture
++    {
++        get { EnsureActive(); return swapchainTexture; }
++    }
++    public uint Width
++    {
++        get { EnsureActive(); return width; }
++    }
++    public uint Height
++    {
++        get { EnsureActive(); return height; }
++    }
++
++    private SDL3GpuFrame(SDL3GpuCommandBuffer commandBuffer, IntPtr swapchainTexture, uint width, uint height)
++    {
++        this.commandBuffer = commandBuffer;
++        this.swapchainTexture = swapchainTexture;
++        this.width = width;
++        this.height = height;
++    }
++
++    /// <summary>Returns null when SDL has no drawable swapchain image, such as while minimized.</summary>
++    public static SDL3GpuFrame? TryAcquire(IntPtr device, SDL3GpuWindowBinding window)
++    {
++        ArgumentNullException.ThrowIfNull(window);
++        var commandBuffer = SDL3GpuCommandBuffer.Acquire(device);
++        try
++        {
++            if (!window.TryAcquire(commandBuffer.Handle, out var texture, out var width, out var height))
++            {
++                commandBuffer.Dispose();
++                return null;
++            }
++            return new SDL3GpuFrame(commandBuffer, texture, width, height);
++        }
++        catch
++        {
++            commandBuffer.Dispose();
++            throw;
++        }
++    }
++
++    private void EnsureActive()
++    {
++        ObjectDisposedException.ThrowIf(commandBuffer == null, this);
++    }
++
++    public IntPtr SubmitAndAcquireFence()
++    {
++        var owned = commandBuffer ?? throw new ObjectDisposedException(nameof(SDL3GpuFrame));
++        var fence = owned.SubmitAndAcquireFence();
++        commandBuffer = null;
++        return fence;
++    }
++
++    public void Dispose()
++    {
++        var owned = commandBuffer;
++        commandBuffer = null;
++        owned?.Dispose();
++    }
++}
+--- a/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
++++ b/src/LibreLancer.Base/Platforms/SDL3GpuSmoke.cs
+@@ -568,7 +568,7 @@
+         SDL3GpuDeviceOwner? deviceOwner = null;
+         SDL3GpuUploadBatch? uploadBatch = null;
+         IntPtr commandBuffer = IntPtr.Zero;
+-        SDL3GpuCommandBuffer? frameCommands = null;
++        SDL3GpuFrame? gpuFrame = null;
+         IntPtr renderPass = IntPtr.Zero;
+         IntPtr copyPass = IntPtr.Zero;
+         IntPtr readbackBuffer = IntPtr.Zero;
+@@ -787,14 +787,16 @@
+                 Thread.Sleep(100);
+             }
+ 
+-            frameCommands = SDL3GpuCommandBuffer.Acquire(device);
+-            commandBuffer = frameCommands.Handle;
+-
+-            if (!swapchain.TryAcquire(commandBuffer, out var swapchainTexture, out var width, out var height))
++            gpuFrame = SDL3GpuFrame.TryAcquire(device, swapchain!);
++            if (gpuFrame == null)
+             {
+                 Console.WriteLine("SDL_GPU swapchain is not drawable; skipping the frame (window may be minimized).");
+                 return 0;
+             }
++            commandBuffer = gpuFrame.CommandBuffer;
++            var swapchainTexture = gpuFrame.SwapchainTexture;
++            var width = gpuFrame.Width;
++            var height = gpuFrame.Height;
+             var swapchainFormat = swapchain.SwapchainFormat;
+             var swapchainIsSrgb = swapchainFormat is SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB or
+                 SDL3.SDL_GPUTextureFormat.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+@@ -1220,7 +1222,7 @@
+             SDL3.SDL_EndGPUCopyPass(copyPass);
+             copyPass = IntPtr.Zero;
+ 
+-            fence = frameCommands.SubmitAndAcquireFence();
++            fence = gpuFrame.SubmitAndAcquireFence();
+             commandBuffer = IntPtr.Zero;
+             Span<IntPtr> fences = stackalloc IntPtr[1];
+             fences[0] = fence;
+@@ -1473,7 +1475,7 @@
+                 SDL3.SDL_EndGPURenderPass(renderPass);
+             if (copyPass != IntPtr.Zero)
+                 SDL3.SDL_EndGPUCopyPass(copyPass);
+-            try { frameCommands?.Dispose(); }
++            try { gpuFrame?.Dispose(); }
+             catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+             try { uploadBatch?.Dispose(); }
+             catch (Exception cleanupError) { Console.Error.WriteLine(cleanupError.Message); }
+--- a/docs/renderer-roadmap.md
++++ b/docs/renderer-roadmap.md
+@@ -1721,4 +1721,4 @@
+ Patch 2750 adds the first SDL_GPU `IShader` implementation. It owns both stage shader handles, implements uniform-block queries/tags/updates, pushes cached blocks to the active command buffer, and retires the shader handles through the existing queue. The PBR diagnostic uses this class for standard, shadow and alpha-caster variants. Live `RenderContext` backend selection, pipeline binding, broader shader resource binding and draws remain open.
+ 
+ 
+-Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Patch 2756 records each descriptor resource kind in shader bundle format 4, compacts colliding source bindings by type, and resolves sampled-image and storage resource bindings from reflection. A clean Release build regenerated 3,519 shader programs, and a bundle audit parsed every v4 payload with compact per-set slots. Patch 2757 also keys immutable pipelines by primitive topology and translates triangle lists/strips, line lists/strips and points. Separate image/sampler resources are represented in metadata; direct binding for those resource forms and live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
++Patch 2751 extracts SDL_GPU graphics-pipeline creation and queue-fenced ownership from the diagnostic path into `SDL3GpuGraphicsPipeline`. Patch 2752 adds translation for blend factors, color writes, depth compare/write, culling, wireframe and polygon offset into the immutable SDL_GPU descriptor. Patch 2753 adds a render-thread pipeline cache keyed by shaders, target format, translated state and vertex-layout contents. Patch 2754 adds an RAII pass encoder for pass lifetime, dynamic viewport/scissor, pipeline/resource binding and draw commands. Patch 2755 adds reflected original-binding lookup for fragment samplers; the PBR diagnostic now supplies resource handles by their original shader bindings. Patch 2756 records each descriptor resource kind in shader bundle format 4, compacts colliding source bindings by type, and resolves sampled-image and storage resource bindings from reflection. A clean Release build regenerated 3,519 shader programs, and a bundle audit parsed every v4 payload with compact per-set slots. Patch 2757 also keys immutable pipelines by primitive topology and translates triangle lists/strips, line lists/strips and points. Patch 2758 owns swapchain-image and command-buffer acquisition through submit or cancellation in `SDL3GpuFrame`; a missing image on a minimized window cancels the acquired command buffer cleanly. Separate image/sampler resources are represented in metadata; direct binding for those resource forms and live `IRenderContext` state/resource application and frame/target lifetime remain open. See [SDL_GPU pipeline-owner smoke](evidence/renderer/sdl-gpu-pipeline-owner-smoke-20261031.md).
+--- a/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
++++ b/docs/evidence/renderer/sdl-gpu-render-context-contract-audit-20261031.md
+@@ -26,7 +26,7 @@
+ | Device and window | `MakeCurrent`, `SwapWindow`, `GetDrawableSize`, `Init` | Device owner, window claim, swapchain resize/present and drawable-frame handling; the first two ownership primitives exist in the probe only. |
+ | Resource creation | shaders, vertex/index/storage buffers, 2D/cube textures, depth buffers, render targets, multisample targets | `SDL3GpuBuffer` and `SDL3GpuTexture` cover probe buffers plus compressed DDS mip chains with deferred ownership. Version-3 SDL_GPU shader metadata carries each uniform block binding and aligned byte size; version 4 also carries resource kinds, and a clean Release build regenerated 3,519 shader programs whose compact descriptor metadata passed a full bundle audit; `SDL3GpuUniformBlockSet` caches full-sized stage blocks and the PBR probe routes/pushes them through the reflected map. `SDL3GpuShader` now implements `IShader` and handles size-aware block updates/pushes for the probe. `RenderContext`/`IRenderContext` integration, storage-buffer updates, render targets and pipeline state remain. |
+ | State and pipeline | `ApplyState`, viewport/scissor, target, shader, blend, texture/sampler slots, camera | `SDL3GpuUniformPush` validates push-slot indices against reflected stage counts and the SDL limit. `SDL3GpuUniformBindingMap` resolves original UBO bindings and selects the production PBR probe push slots; it rejects gaps, duplicates, and unsupported stage counts. Other production shaders remain readable for catalog audits even when their UBO count exceeds SDL_GPU’s four push slots. `SDL3GpuGraphicsPipeline` owns immutable pipelines and translates supported `GraphicsState` blend, color-write, depth, cull, wireframe and polygon-offset fields. `SDL3GpuGraphicsPipelineCache` reuses them by shader, target, state and structural vertex layout. `SDL3GpuRenderPass` caches dynamic viewport/scissor values and pipeline binds. Stencil, target transitions and full `IRenderContext.ApplyState` remain. |
+-| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. The binding map includes resource kinds and supports resolving sampled-image and storage bindings within mixed descriptor sets; generic resource application remains. Uniform data is pushed before pass begin. Frame command-buffer integration, resolve/copy and presentation remain. |
++| Commands | clear, barriers, draw with/without vertex buffers, readback | `SDL3GpuRenderPass` owns begin/end and exposes cached pipeline/viewport plus vertex/index, sampler and storage bindings and indexed/non-indexed draw encoding; the PBR diagnostic routes fragment samplers and skinned bone storage through it. `SDL3GpuShader` now maps original fragment sampler bindings to compact SDL slots and rejects missing, duplicate or unknown resources. The binding map includes resource kinds and supports resolving sampled-image and storage bindings within mixed descriptor sets; generic resource application remains. Uniform data is pushed before pass begin. `SDL3GpuFrame` now owns one acquired swapchain image and command buffer through submit/fence or cancellation; missing images cancel cleanly for minimized windows. General frame command-buffer integration, target resolve/copy and presentation in the live renderer remain. |
+ | Completion and profiling | fences, `AfterGpuWork`, `CompleteGpuWork`, timer queries | `SDL3GpuWorkQueue` now maps queue fences to ordered deferred callbacks and waits for completion; the diagnostic smoke verifies callback-before-release. The live `IRenderContext` adapter and GPU timer queries remain unimplemented. |
+ | Capabilities and diagnostics | antialiasing, anisotropy, feature query, renderer name, wireframe, RenderDoc markers | Report device-supported capabilities and provide deliberate fallbacks for features or markers unavailable on the selected SDL_GPU driver. |
+ 
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -692,3 +692,4 @@
+ | 2755 | Bind SDL_GPU samplers by reflection |
+ | 2756 | Serialize typed SDL_GPU resource bindings |
+ | 2757 | Translate SDL_GPU primitive topology |
++| 2758 | Own SDL_GPU frame acquisition and submission |
+--- a/patches/series
++++ b/patches/series
+@@ -600,3 +600,4 @@
+ client 2755-bind-sdl-gpu-samplers-by-reflection.patch
+ client 2756-serialize-typed-sdl-gpu-resource-bindings.patch
+ client 2757-translate-sdl-gpu-primitive-topology.patch
++client 2758-own-sdl-gpu-frame-lifecycle.patch

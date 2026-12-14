@@ -1,3 +1,4 @@
+using LibreLancer;
 using System;
 using System.IO;
 using LibreLancer.Media;
@@ -236,7 +237,7 @@ public static class AudioImporter
     }
     public static EditResult<bool> ImportMp3(string mp3Path, Stream outputStream, int manualTrim = 0, int manualSamples = 0)
     {
-        var mp3Bytes = EditResult<byte[]>.TryCatch(() => File.ReadAllBytes(mp3Path));
+        var mp3Bytes = EditResult<byte[]>.TryCatch(() => SDLIOStream.ReadAllBytes(mp3Path));
         if (mp3Bytes.IsError)
             return new EditResult<bool>(false, mp3Bytes.Messages);
         return ImportMp3(mp3Bytes.Data, outputStream, manualTrim, manualSamples);

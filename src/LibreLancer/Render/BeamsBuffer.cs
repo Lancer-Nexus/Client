@@ -14,7 +14,7 @@ namespace LibreLancer.Render
 {
     public unsafe class BeamsBuffer : IDisposable
     {
-        public int MAX_BEAMS = 500;
+        private const int MAX_BEAMS = 500;
 
         private VertexBuffer bufferSpear;
         private VertexBuffer bufferBolt;
@@ -100,7 +100,9 @@ namespace LibreLancer.Render
             10,13,16,
             10,14,16
         ];
-        // TODO: Finish BeamBolt
+        // TODO: Retail's only known call forwards EBX+0x78 / EBX+0x80 as the scale value;
+        // the field meanings and zero case are unresolved, so flash_size mapping is still unknown.
+        // See docs/evidence/renderer/beam-bolt-flash-size-investigation-20261020.md.
         private static ushort[] ConstructIndices(ushort[] source, int vcount, int count)
         {
             var indices = new ushort[source.Length * count];
@@ -141,14 +143,110 @@ namespace LibreLancer.Render
         private int boltCount = 0;
         private int spearCount = 0;
         private bool begun = false;
+        private ICamera camera = null!;
+        private readonly float[] boltPriorities = new float[MAX_BEAMS];
+        private readonly float[] spearPriorities = new float[MAX_BEAMS];
+        private readonly int[] boltPriorityHeap = new int[MAX_BEAMS];
+        private readonly int[] spearPriorityHeap = new int[MAX_BEAMS];
         public void Begin(CommandBuffer commands, ResourceManager res, ICamera cam)
         {
+            if(begun) throw new InvalidOperationException();
             this.commands = commands;
             this.res = res;
+            camera = cam;
             verticesSpear = (VertexPositionColorTexture*)bufferSpear.BeginStreaming();
             verticesBolt = (VertexPositionColorTexture*) bufferBolt.BeginStreaming();
-            if(begun) throw new InvalidOperationException();
             begun = true;
+        }
+
+        private int SelectBeamSlot(float[] priorities, int[] priorityHeap, int count, float priority)
+        {
+            if (!float.IsFinite(priority) || priority <= 0)
+                return -1;
+
+            if (count < MAX_BEAMS)
+                return count;
+
+            var lowestIndex = priorityHeap[0];
+            return priority > priorities[lowestIndex] ? lowestIndex : -1;
+        }
+
+        private static void SiftUp(int[] heap, float[] priorities, int index)
+        {
+            while (index > 0)
+            {
+                var parent = (index - 1) / 2;
+                if (priorities[heap[parent]] <= priorities[heap[index]])
+                    break;
+                (heap[parent], heap[index]) = (heap[index], heap[parent]);
+                index = parent;
+            }
+        }
+
+        private static void SiftDown(int[] heap, float[] priorities, int count, int index)
+        {
+            while (true)
+            {
+                var left = (index * 2) + 1;
+                if (left >= count)
+                    return;
+                var right = left + 1;
+                var smallest = right < count && priorities[heap[right]] < priorities[heap[left]]
+                    ? right
+                    : left;
+                if (priorities[heap[index]] <= priorities[heap[smallest]])
+                    return;
+                (heap[index], heap[smallest]) = (heap[smallest], heap[index]);
+                index = smallest;
+            }
+        }
+
+        private static void CommitBeamSlot(float[] priorities, int[] priorityHeap, int count,
+            int slot, float priority)
+        {
+            priorities[slot] = priority;
+            if (count < MAX_BEAMS)
+            {
+                priorityHeap[count] = slot;
+                SiftUp(priorityHeap, priorities, count);
+            }
+            else
+            {
+                SiftDown(priorityHeap, priorities, count, 0);
+            }
+        }
+
+        private float CalculateBeamPriority(Vector3 position, Vector3 direction,
+            float backwardLength, float forwardLength, float radialRadius)
+        {
+            if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) || !float.IsFinite(position.Z) ||
+                !float.IsFinite(direction.X) || !float.IsFinite(direction.Y) || !float.IsFinite(direction.Z) ||
+                !float.IsFinite(backwardLength) || !float.IsFinite(forwardLength) ||
+                !float.IsFinite(radialRadius))
+                return 0;
+
+            var directionLength = direction.LengthSquared();
+            direction = directionLength > 1e-12f && float.IsFinite(directionLength)
+                ? direction / MathF.Sqrt(directionLength)
+                : Vector3.UnitZ;
+
+            backwardLength = MathF.Abs(backwardLength);
+            forwardLength = MathF.Abs(forwardLength);
+            radialRadius = MathF.Abs(radialRadius);
+            var center = position + direction * ((forwardLength - backwardLength) * 0.5f);
+            var radius = ((forwardLength + backwardLength) * 0.5f) + radialRadius;
+            if (!float.IsFinite(center.X) || !float.IsFinite(center.Y) || !float.IsFinite(center.Z) ||
+                !float.IsFinite(radius) || radius < 0)
+                return 0;
+
+            if (!camera.FrustumCheck(new BoundingSphere(center, radius)))
+                return 0;
+
+            var distance = Vector3.Distance(camera.Position, center);
+            if (!float.IsFinite(distance))
+                return 0;
+
+            return 1f / (1f + MathF.Max(0, distance - radius));
         }
 
         private static Texture2D? code_beam;
@@ -180,102 +278,153 @@ namespace LibreLancer.Render
 
         public void AddBeamBolt(Vector3 p, Vector3 normal, BeamBolt bolt, float maxTrailLen)
         {
+            if (!begun) throw new InvalidOperationException();
+            var coreLen = Math.Min(maxTrailLen, bolt.CoreLength);
+            var tailLength = Math.Min(maxTrailLen, bolt.TailLength + bolt.CoreLength);
+            var radialRadius = Math.Max(Math.Abs(bolt.HeadWidth), Math.Max(Math.Abs(bolt.CoreWidth),
+                Math.Abs(bolt.SecCoreWidth))) * 0.5f;
+            var priority = CalculateBeamPriority(p, normal,
+                Math.Max(Math.Abs(coreLen), Math.Abs(tailLength)), bolt.TipLength, radialRadius);
+            var slot = SelectBeamSlot(boltPriorities, boltPriorityHeap, boltCount, priority);
+            if (slot < 0) return;
+            var isNew = boltCount < MAX_BEAMS;
+            var vertexIndex = slot * 17;
+
             // Head
             CoordsFromTexture(bolt.HeadTexture!, out var tl, out var tr, out var bl, out var br, out var mid);
-            var right = Vector3.Cross(normal, Vector3.UnitY);
-            right.Normalize();
-            var up = Vector3.Cross(right, normal);
-            up.Normalize();
+            GetBeamBasis(normal, out normal, out var right, out var up);
             var hRad = bolt.HeadWidth / 2;
             var cRad = bolt.CoreWidth / 2;
             var secRad = bolt.SecCoreWidth / 2;
+            var headCoreColor = ApplyBeamBrightness(bolt.CoreColor, bolt.HeadBrightness);
+            var headOuterColor = ApplyBeamBrightness(bolt.OuterColor, bolt.HeadBrightness);
+            var trailCoreColor = ApplyBeamBrightness(bolt.CoreColor, bolt.TrailBrightness);
+            var trailOuterColor = ApplyBeamBrightness(bolt.OuterColor, bolt.TrailBrightness);
+            var secondaryCoreColor = ApplyBeamBrightness(bolt.SecCoreColor, bolt.TrailBrightness);
+            var secondaryOuterColor = ApplyBeamBrightness(bolt.SecOuterColor, bolt.TrailBrightness);
             // Quad Center
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p, bolt.CoreColor, mid);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p, headCoreColor, mid);
             // Quad TL
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p + (up * hRad) - (right * hRad), bolt.OuterColor, tl);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p + (up * hRad) - (right * hRad), headOuterColor, tl);
             // Quad TR
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p + (up * hRad) + (right * hRad), bolt.OuterColor, tr);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p + (up * hRad) + (right * hRad), headOuterColor, tr);
             // Quad BL
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p - (up * hRad) - (right * hRad), bolt.OuterColor, bl);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p - (up * hRad) - (right * hRad), headOuterColor, bl);
             // Quad BR
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p - (up * hRad) + (right * hRad), bolt.OuterColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p - (up * hRad) + (right * hRad), headOuterColor, br);
             // Tip and trail
             CoordsFromTexture(bolt.TrailTexture!, out tl, out tr, out bl, out br, out mid);
             // Mid-Mid
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p, bolt.CoreColor, bl);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p, trailCoreColor, bl);
             // Mid-Top
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p + (up * cRad), bolt.CoreColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p + (up * cRad), trailOuterColor, br);
             // Mid-Bottom
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p - (up * cRad), bolt.CoreColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p - (up * cRad), trailOuterColor, br);
             // Mid-Left
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p -(right * cRad), bolt.CoreColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p -(right * cRad), trailOuterColor, br);
             // Mid-Right
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p + (right * cRad), bolt.CoreColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p + (right * cRad), trailOuterColor, br);
 
             // sec
-            var coreLen = Math.Min(maxTrailLen, bolt.CoreLength);
             var p2 = p - (normal * coreLen);
             // Sec-Mid
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p2, bolt.SecCoreColor, bl);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p2, secondaryCoreColor, bl);
             // Sec-Top
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p2 + (up * secRad), bolt.SecOuterColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p2 + (up * secRad), secondaryOuterColor, br);
             // Sec-Bottom
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p2 - (up * secRad), bolt.SecOuterColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p2 - (up * secRad), secondaryOuterColor, br);
             // Sec-Left
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p2 -(right * secRad), bolt.SecOuterColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p2 -(right * secRad), secondaryOuterColor, br);
             // Sec-Right
-            verticesBolt[vertexCountBolt++] = new VertexPositionColorTexture(p2 + (right * secRad), bolt.SecOuterColor, br);
+            verticesBolt[vertexIndex++] = new VertexPositionColorTexture(p2 + (right * secRad), secondaryOuterColor, br);
 
             // Tip
-            verticesBolt[vertexCountBolt++] =
-                new VertexPositionColorTexture(p + (normal * bolt.TipLength), bolt.TipColor, tr);
+            verticesBolt[vertexIndex++] =
+                new VertexPositionColorTexture(p + (normal * bolt.TipLength),
+                    ApplyBeamBrightness(bolt.TipColor, bolt.HeadBrightness), tr);
             // Trail
-            var tailLength = Math.Min(maxTrailLen, bolt.TailLength + bolt.CoreLength);
-            verticesBolt[vertexCountBolt++] =
-                new VertexPositionColorTexture(p - (normal * tailLength), bolt.TailColor, tr);
-            boltCount++;
+            verticesBolt[vertexIndex++] =
+                new VertexPositionColorTexture(p - (normal * tailLength),
+                    ApplyBeamBrightness(bolt.TailColor, bolt.TrailBrightness), tr);
+            CommitBeamSlot(boltPriorities, boltPriorityHeap, boltCount, slot, priority);
+            if (isNew) boltCount++;
+            vertexCountBolt = boltCount * 17;
         }
         public void AddBeamSpear(Vector3 p, Vector3 normal, BeamSpear spear, float maxTrailLen)
         {
             if(!begun) throw new InvalidOperationException();
+            var tailLength = Math.Min(maxTrailLen, spear.TailLength);
+            var radialRadius = Math.Max(Math.Abs(spear.HeadWidth), Math.Abs(spear.CoreWidth)) * 0.5f;
+            var priority = CalculateBeamPriority(p, normal, tailLength, spear.TipLength, radialRadius);
+            var slot = SelectBeamSlot(spearPriorities, spearPriorityHeap, spearCount, priority);
+            if (slot < 0) return;
+            var isNew = spearCount < MAX_BEAMS;
+            var vertexIndex = slot * 12;
+
             // Head
             CoordsFromTexture(spear.HeadTexture!, out var tl, out var tr, out var bl, out var br, out var mid);
-            var right = Vector3.Cross(normal, Vector3.UnitY);
-            right.Normalize();
-            var up = Vector3.Cross(right, normal);
-            up.Normalize();
+            GetBeamBasis(normal, out normal, out var right, out var up);
             var hRad = spear.HeadWidth / 2;
             var cRad = spear.CoreWidth / 2;
+            var headCoreColor = ApplyBeamBrightness(spear.CoreColor, spear.HeadBrightness);
+            var headOuterColor = ApplyBeamBrightness(spear.OuterColor, spear.HeadBrightness);
+            var trailCoreColor = ApplyBeamBrightness(spear.CoreColor, spear.TrailBrightness);
+            var trailOuterColor = ApplyBeamBrightness(spear.OuterColor, spear.TrailBrightness);
             // Quad Center
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p, spear.CoreColor, mid);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p, headCoreColor, mid);
             // Quad TL
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p + (up * hRad) - (right * hRad), spear.OuterColor, tl);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p + (up * hRad) - (right * hRad), headOuterColor, tl);
             // Quad TR
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p + (up * hRad) + (right * hRad), spear.OuterColor, tr);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p + (up * hRad) + (right * hRad), headOuterColor, tr);
             // Quad BL
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p - (up * hRad) - (right * hRad), spear.OuterColor, bl);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p - (up * hRad) - (right * hRad), headOuterColor, bl);
             // Quad BR
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p - (up * hRad) + (right * hRad), spear.OuterColor, br);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p - (up * hRad) + (right * hRad), headOuterColor, br);
             // Tip and trail
             CoordsFromTexture(spear.TrailTexture!, out tl, out tr, out bl, out br, out mid);
             // Mid-Top
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p + (up * cRad), spear.CoreColor, br);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p + (up * cRad), trailOuterColor, br);
             // Mid-Bottom
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p - (up * cRad), spear.CoreColor, br);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p - (up * cRad), trailOuterColor, br);
             // Mid-Left
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p -(right * cRad), spear.CoreColor, br);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p -(right * cRad), trailOuterColor, br);
             // Mid-Right
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p + (right * cRad), spear.CoreColor, br);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p + (right * cRad), trailOuterColor, br);
             // Mid-Mid
-            verticesSpear[vertexCountSpear++] = new VertexPositionColorTexture(p, spear.CoreColor, bl);
+            verticesSpear[vertexIndex++] = new VertexPositionColorTexture(p, trailCoreColor, bl);
             // Tip
-            verticesSpear[vertexCountSpear++] =
-                new VertexPositionColorTexture(p + (normal * spear.TipLength), spear.TipColor, tr);
+            verticesSpear[vertexIndex++] =
+                new VertexPositionColorTexture(p + (normal * spear.TipLength),
+                    ApplyBeamBrightness(spear.TipColor, spear.HeadBrightness), tr);
             // Trail
-            var tailLength = Math.Min(maxTrailLen, spear.TailLength);
-            verticesSpear[vertexCountSpear++] =
-                new VertexPositionColorTexture(p - (normal * tailLength), spear.TailColor, tr);
-            spearCount++;
+            verticesSpear[vertexIndex++] =
+                new VertexPositionColorTexture(p - (normal * tailLength),
+                    ApplyBeamBrightness(spear.TailColor, spear.TrailBrightness), tr);
+            CommitBeamSlot(spearPriorities, spearPriorityHeap, spearCount, slot, priority);
+            if (isNew) spearCount++;
+            vertexCountSpear = spearCount * 12;
+        }
+
+        internal static void GetBeamBasis(Vector3 direction, out Vector3 normalized,
+            out Vector3 right, out Vector3 up)
+        {
+            var lengthSquared = direction.LengthSquared();
+            normalized = lengthSquared > 1e-12f && float.IsFinite(lengthSquared)
+                ? direction / MathF.Sqrt(lengthSquared)
+                : Vector3.UnitZ;
+
+            // Choose an axis that is not parallel to the beam. The fixed Y axis
+            // collapses the cross section for beams traveling along +/-Y.
+            var reference = MathF.Abs(normalized.Y) < 0.99f ? Vector3.UnitY : Vector3.UnitX;
+            right = Vector3.Cross(normalized, reference);
+            right = Vector3.Normalize(right);
+            up = Vector3.Normalize(Vector3.Cross(right, normalized));
+        }
+
+        internal static Color4 ApplyBeamBrightness(Color4 color, float brightness)
+        {
+            color.A *= float.IsFinite(brightness) ? Math.Clamp(brightness, 0f, 1f) : 0f;
+            return color;
         }
 
         private static void CoordsFromTexture(string tex, out Vector2 tl, out Vector2 tr, out Vector2 bl, out Vector2 br, out Vector2 mid)

@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using LibreLancer.Data.Ini;
 using LibreLancer.Data.IO;
+using LibreLancer;
 
 namespace LibreLancer.Data.Schema.Solar;
 
@@ -16,7 +17,7 @@ public class AsteroidArchIni
 
     public void AddFile(string path, FileSystem? vfs, IniStringPool? stringPool = null)
     {
-        using var stream = vfs == null ? File.OpenRead(path) : vfs.Open(path);
+        using var stream = vfs == null ? SDLIOStream.OpenRead(path) : vfs.Open(path);
         foreach (var s in IniFile.ParseFile(path, stream, true, false, stringPool))
             switch (s.Name.ToLowerInvariant())
             {

@@ -22,7 +22,7 @@ public partial class AsteroidField : ZoneReference
     [Section("band")]
     public Band? Band;
     [Section("exclusionband")]
-    public Band? ExclusionBand;
+    public List<Band> ExclusionBands = [];
     [Section("asteroidbillboards")]
     public AsteroidBillboards? AsteroidBillboards;
 

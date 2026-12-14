@@ -1,5 +1,7 @@
-Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
-SamplerState Sampler : register(s0, TEXTURE_SPACE);
+#include "includes/OutputColor.hlsl"
+
+[[vk::combinedImageSampler]] Texture2D<float4> Texture : register(t0, TEXTURE_SPACE);
+[[vk::combinedImageSampler]] SamplerState Sampler : register(s0, TEXTURE_SPACE);
 
 cbuffer NavmapParameters: register(b3, UNIFORM_SPACE)
 {
@@ -16,5 +18,8 @@ float4 main(float4 fragCoord: SV_Position) : SV_Target0
 {
     float2 uv = (fragCoord.xy - Rectangle.xy) / Rectangle.zw;
     uv *= Tiling;
-    return Texture.Sample(Sampler, uv) * Dc;
+    float4 texel = Texture.Sample(Sampler, uv);
+    return ToLinearSceneOutput(float4(
+        LinearizeLegacyInput(texel.rgb) * LinearizeLegacyInput(Dc.rgb),
+        texel.a * Dc.a));
 }

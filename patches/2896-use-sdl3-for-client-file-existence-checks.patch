@@ -1,0 +1,186 @@
+--- a/src/LibreLancer.Base/SDL/SDLIOStream.cs
++++ b/src/LibreLancer.Base/SDL/SDLIOStream.cs
+@@ -108,6 +108,27 @@
+         using var stream = OpenRead(path);
+         using var reader = new StreamReader(stream, encoding, true);
+         return reader.ReadToEnd();
++    }
++
++    /// <summary>
++    /// Checks for a file through SDL3 when available, preserving the normal
++    /// filesystem fallback for tools and deployments without SDL3.
++    /// </summary>
++    public static bool FileExists(string path)
++    {
++        if (SDL3.Supported)
++        {
++            try
++            {
++                if (SDL3.SDL_GetPathInfo(path, out var info))
++                    return info.type == SDL3.SDL_PathType.SDL_PATHTYPE_FILE;
++            }
++            catch (EntryPointNotFoundException)
++            {
++                // Fall back for older SDL3 runtimes without filesystem metadata APIs.
++            }
++        }
++        return File.Exists(path);
+     }
+ 
+     public static bool DirectoryExists(string path)
+--- a/src/LibreLancer.Data/IO/FileSystem.cs
++++ b/src/LibreLancer.Data/IO/FileSystem.cs
+@@ -43,7 +43,7 @@
+                 : new FileSystem(new SysFolder(folder));
+         }
+ 
+-        if (!File.Exists(folder))
++        if (!SDLIOStream.FileExists(folder))
+         {
+             throw new DirectoryNotFoundException(folder);
+         }
+@@ -277,7 +277,7 @@
+         if (caseSensitive)
+         {
+             var ogPath = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
+-            if (File.Exists(ogPath))
++            if (SDLIOStream.FileExists(ogPath))
+             {
+                 return ogPath;
+             }
+@@ -334,7 +334,7 @@
+                 }
+             }
+             //Find file
+-            if (File.Exists(Path.Combine(finaldir, split[split.Length - 1])))
++            if (SDLIOStream.FileExists(Path.Combine(finaldir, split[split.Length - 1])))
+             {
+                 return builder.Append(split[split.Length - 1]).ToString();
+             }
+@@ -353,7 +353,7 @@
+         }
+ 
+         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
+-        if (File.Exists(path))
++        if (SDLIOStream.FileExists(path))
+         {
+             return path;
+         }
+@@ -484,7 +484,7 @@
+     public override bool GetBackingFileName(string path, out string? fileName)
+     {
+         var fullPath = Path.Combine(baseFolder, path.Replace('\\', Path.DirectorySeparatorChar));
+-        if (File.Exists(fullPath) || Directory.Exists(fullPath))
++        if (SDLIOStream.FileExists(fullPath) || Directory.Exists(fullPath))
+         {
+             fileName = fullPath;
+             return true;
+@@ -538,7 +538,7 @@
+     public override bool FileExists(string filename)
+     {
+         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
+-        if (File.Exists(path))
++        if (SDLIOStream.FileExists(path))
+         {
+             return true;
+         }
+@@ -550,7 +550,7 @@
+     public override Stream? Open(string filename)
+     {
+         var path = Path.Combine(baseFolder, filename.Replace('\\', Path.DirectorySeparatorChar));
+-        if (File.Exists(path))
++        if (SDLIOStream.FileExists(path))
+         {
+             return SDLIOStream.OpenRead(path);
+         }
+--- a/src/LibreLancer/Input/InputMap.cs
++++ b/src/LibreLancer/Input/InputMap.cs
+@@ -80,7 +80,7 @@
+ 
+     public void LoadMapping()
+     {
+-        if (!File.Exists(FilePath)) return;
++        if (!SDLIOStream.FileExists(FilePath)) return;
+         using var stream = SDLIOStream.OpenRead(FilePath);
+         for (int i = 0; i < Actions.Length; i++) Actions[i] = new InputBinding();
+         foreach (var section in IniFile.ParseFile(FilePath, stream))
+--- a/src/LibreLancer/GameConfig.cs
++++ b/src/LibreLancer/GameConfig.cs
+@@ -139,7 +139,7 @@
+             }
+ 
+ 			var cfgpath = (filePath ?? DefaultConfigPath)();
+-            if (File.Exists(cfgpath))
++            if (SDLIOStream.FileExists(cfgpath))
+             {
+                 var allS = IniFile.ParseFile(cfgpath, null, false, null).ToArray();
+                 var lS = allS.FirstOrDefault(x => x.Name == "Librelancer");
+--- a/docs/data-client-todo.md
++++ b/docs/data-client-todo.md
+@@ -538,7 +538,11 @@
+   Das `lleditscript`-Werkzeug nutzt SDLIOStream nun auch für Skripte,
+   Assemblies und seinen synchronen Kompiliercache; die Renderer-Diagnose lädt
+   direkte DFM-/VMesh-Dateien über denselben Streampfad. SDL_GPU-Smoke-Captures
+-  werden ebenfalls über SDLIOStream ausgegeben.
++  werden ebenfalls über SDLIOStream ausgegeben. Datei-Existenzprüfungen des
++  losen VFS sowie der Spielkonfiguration und Keymap verwenden unter SDL3 nun
++  `SDL_GetPathInfo`; ohne SDL3 oder bei älteren Laufzeitbibliotheken greifen sie
++  auf .NET zurück. Verzeichnisauflistung und rekursive case-insensitive
++  Indexierung bleiben .NET-Aufgaben.
+ - [x] SDL3-Audio-Machbarkeit für `AudioManager` untersucht: Decoder-Streaming,
+   Loop-Replay, Mehrquellenmix sowie Stream-Gain/Mute sind als SDL3-Proben
+   bestätigt. Die produktive SDL3-Routen-, Loop-, Spatial- und Musikstream-
+--- a/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
++++ b/docs/evidence/renderer/sdl3-data-audio-feasibility-20261101.md
+@@ -5,10 +5,12 @@
+ The initial recommendations below have since been implemented in the Client patch
+ series. Synchronous client, editor and asset-package file streams use
+ `SDLIOStream` when SDL3 is available, with managed stream fallbacks for tools and
+-headless processes. Existing `File.*` operations that remain are primarily
+-metadata/directory operations or require semantics SDLIOStream does not provide,
+-such as asynchronous I/O, exclusive `CreateNew`, atomic rename and durable
+-flush. Those should move only if an SDL3 API can preserve the required contract.
++headless processes. Loose-VFS, game-configuration and keymap file-existence
++checks now use `SDL_GetPathInfo` under SDL3 with .NET fallback. Remaining direct
++`File.*` operations are primarily directory enumeration or require semantics
++SDLIOStream does not provide, such as asynchronous I/O, exclusive `CreateNew`,
++atomic rename and durable flush. Those should move only if an SDL3 API can
++preserve the required contract.
+ 
+ `AudioManager` now routes supported one-shot and looping SFX, spatial SFX and
+ streamed music through SDL3 by default, with OpenAL retained for explicit
+--- a/docs/data-client-plan.md
++++ b/docs/data-client-plan.md
+@@ -632,7 +632,9 @@
+ QA-Paketlauf bestätigte den SDLIOStream bis zum NAP-Payload. Ein synthetischer
+ Warm-Cache-Vergleich zeigt nahezu gleiche sequentielle Durchsatzwerte, aber
+ langsamere zufällige Reads mit SDLIOStream; die Zahlen belegen keine allgemeine
+-Leistungssteigerung. Siehe [SDL3 Daten-/Audio-Machbarkeit](evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
++Leistungssteigerung. Lose-VFS-, Spielkonfigurations- und Keymap-Dateiprüfungen
++nutzen unter SDL3 ebenfalls `SDL_GetPathInfo`, mit .NET-Fallback. Siehe
++[SDL3 Daten-/Audio-Machbarkeit](evidence/renderer/sdl3-data-audio-feasibility-20261101.md).
+ 
+ `AudioManager` nutzt SDL3 nun standardmäßig für Mono-/Stereo-Einmaleffekte und
+ Loop-SFX, einschließlich räumlicher Abstandsdämpfung, Richtwirkung,
+--- a/patches/series
++++ b/patches/series
+@@ -739,3 +739,4 @@
+ client 2893-record-sdl-gpu-offscreen-context-repeat.patch
+ client 2894-record-sdl3-render-context-x11-comparison.patch
+ client 2895-report-sdl3-window-resize-dimensions.patch
++client 2896-use-sdl3-for-client-file-existence-checks.patch
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -28,6 +28,7 @@
+ | 2893 | — | Record a fresh SDL_GPU offscreen renderer-context smoke |
+ | 2894 | — | Record SDL3 OpenGL/Vulkan X11 render-context comparison and ICD resize findings |
+ | 2895 | — | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
++| 2896 | — | Use SDL3 path metadata for client data file-existence checks |
+ 
+ Five `protocol`-target entries mirror guild/alliance, chat, party and documentation
+ contracts and event participant documentation into the Client's pinned Protocol submodule. The patch history table
+@@ -837,3 +838,4 @@
+ | 2893 | Record a fresh SDL_GPU offscreen renderer-context smoke |
+ | 2894 | Record SDL3 OpenGL/Vulkan X11 render-context comparison and ICD resize findings |
+ | 2895 | Report logical, pixel and drawable sizes when SDL3 renderer smoke resize times out |
++| 2896 | Use SDL3 path metadata for client data file-existence checks |

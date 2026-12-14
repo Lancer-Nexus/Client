@@ -1,0 +1,113 @@
+diff --git a/patches/README.md b/patches/README.md
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -1,6 +1,6 @@
+ # Client patch groups
+ 
+-The active series contains 534 Client patches and two native patches. Each
++The active series contains 535 Client patches and two native patches. Each
+ file belongs to one functional bundle; the combined output preserves the
+ integration, upstream compatibility fixes, tests and project documentation.
+ 
+@@ -469,3 +469,4 @@
+ | 2541 | Add cascaded directional shadows and update the PBR smoke |
+ | 2547 | Consolidate stable shadow capture, receiver evidence, and material diagnostics |
+ | 2548 | Reserve a shader light slot for the active directional shadow light |
++| 2549 | Capture paused shadow ON/OFF/ON frames in one runtime session |
+diff --git a/patches/series b/patches/series
+--- a/patches/series
++++ b/patches/series
+@@ -535,3 +535,4 @@
+ client 2541-cascaded-shadow-atlas-and-smoke.patch
+ client 2547-consolidate-shadow-capture-diagnostics.patch
+ client 2548-reserve-shadow-light-in-material-selection.patch
++client 2549-capture-paused-shadow-ab-in-one-session.patch
+diff --git a/src/LibreLancer/FreelancerGame.cs b/src/LibreLancer/FreelancerGame.cs
+--- a/src/LibreLancer/FreelancerGame.cs
++++ b/src/LibreLancer/FreelancerGame.cs
+@@ -23,6 +23,8 @@
+ {
+ 	public class FreelancerGame : Game
+     {
++		private static readonly string? shadowAbCapturePrefix =
++			Environment.GetEnvironmentVariable("LANCER_CAPTURE_SHADOW_AB_PREFIX");
+ 		public GameDataManager GameData = null!;
+         public DebugView Debug = null!;
+         public UiContext Ui = null!;
+@@ -56,6 +58,9 @@
+         public string? ScreenshotOnFirstSpaceFrame { get; set; }
+         private bool screenshotOnFirstSpaceFrameQueued;
+         private int screenshotSpaceFrameDelay;
++        private int shadowAbCaptureStage;
++        private int shadowAbCaptureDelay;
++        private bool shadowAbOriginalShadows;
+         public long DroppedSimulationTicks { get; private set; }
+ 
+         public void RecordDroppedSimulationTicks(long count)
+@@ -236,6 +241,12 @@
+ 			}
+ 			RenderContext.ClearAll ();
+ 			var drawnState = currentState;
++			var shadowAbReady = shadowAbCapturePrefix is not null &&
++				drawnState is SpaceGameplay { IsReadyForSpaceFrameCapture: true } && currentState == drawnState;
++			if (shadowAbReady && shadowAbCaptureStage is 2 or 3)
++				Config.Settings.RenderShadows = false;
++			else if (shadowAbReady && shadowAbCaptureStage == 4)
++				Config.Settings.RenderShadows = shadowAbOriginalShadows;
+ 			if (drawnState != null)
+ 				drawnState.Draw (elapsed);
+             Typewriter.Render();
+@@ -256,9 +267,41 @@
+                     FLLog.Error("Screenshot", $"Could not prepare first space-game frame capture: {e.Message}");
+                 }
+             }
++			if (shadowAbReady && shadowAbCaptureStage < 5 &&
++				(shadowAbCaptureStage > 0 || ++shadowAbCaptureDelay >= 120))
++			{
++				if (shadowAbCaptureStage == 0)
++					shadowAbOriginalShadows = Config.Settings.RenderShadows;
++				var suffix = shadowAbCaptureStage switch
++				{
++					0 => "-on-a.png",
++					1 => "-on-b.png",
++					2 => "-off-a.png",
++					3 => "-off-b.png",
++					_ => "-on-final.png"
++				};
++				CaptureShadowAbFrame(shadowAbCapturePrefix + suffix, (SpaceGameplay)drawnState!);
++				shadowAbCaptureStage++;
++			}
+ 			drawCallsPerFrame = VertexBuffer.TotalDrawcalls;
+ 			VertexBuffer.TotalDrawcalls = 0;
+         }
++
++		private void CaptureShadowAbFrame(string path, SpaceGameplay spaceGameplay)
++		{
++			try
++			{
++				var directory = Path.GetDirectoryName(path);
++				if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
++				FLLog.Info("Screenshot", $"Capturing paused shadow A/B frame to {path}; " +
++					$"renderShadows={Config.Settings.RenderShadows}; shadowMap={spaceGameplay.ShadowMapStatus}");
++				Screenshot(path);
++			}
++			catch (Exception e)
++			{
++				FLLog.Error("Screenshot", $"Could not capture paused shadow A/B frame: {e.Message}");
++			}
++		}
+ 
+         private void FreelancerGame_ScreenshotSave(string? filename, int width, int height, Bgra8[] data)
+ 		{
+diff --git a/src/LibreLancer/GameStates/SpaceGameplay.cs b/src/LibreLancer/GameStates/SpaceGameplay.cs
+--- a/src/LibreLancer/GameStates/SpaceGameplay.cs
++++ b/src/LibreLancer/GameStates/SpaceGameplay.cs
+@@ -298,6 +298,8 @@
+ 
+         public override void OnSettingsChanged() =>
+             sysrender.Settings = Game.Config.Settings;
++
++        public string ShadowMapStatus => sysrender.ShadowMapStatus;
+ 
+         private bool CanRecharge()
+         {

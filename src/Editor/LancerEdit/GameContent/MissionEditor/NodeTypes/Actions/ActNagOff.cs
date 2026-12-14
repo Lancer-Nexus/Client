@@ -1,4 +1,5 @@
-﻿using LibreLancer.Data.Ini;
+﻿using ImGuiNET;
+using LibreLancer.Data.Ini;
 using LibreLancer.Data.Schema.Missions;
 using LibreLancer.ImUI;
 using LibreLancer.ImUI.NodeEditor;
@@ -23,7 +24,11 @@ public sealed class ActNagOff : NodeTriggerEntry
         ref NodePopups nodePopups,
         ref NodeLookups lookups)
     {
-        Controls.InputTextIdUndo("Nag", undoBuffer, () => ref Data.Nag);
+        if (Controls.BeginEditorTable("ActNagOffFields", ImGui.GetContentRegionAvail().X))
+        {
+            Controls.InputTextIdUndo("Nag", undoBuffer, () => ref Data.Nag);
+            Controls.EndEditorTable();
+        }
     }
 
     public override void WriteEntry(IniBuilder.IniSectionBuilder sectionBuilder)
